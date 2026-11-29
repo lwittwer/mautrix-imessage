@@ -3,9 +3,11 @@ package main
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"go.mau.fi/util/dbutil"
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
@@ -118,5 +120,76 @@ func TestHandleMatrixTypingBeforeStartDoesNotPanic(t *testing.T) {
 	portal.HandleMatrixTyping([]id.UserID{"@other:example.com"})
 	if br.user == nil || br.user.MXID != "@alice:example.com" {
 		t.Fatalf("expected HandleMatrixTyping to initialize br.user, got %+v", br.user)
+	}
+}
+
+func TestReadyGateDelaysEarlyHandlersUntilStartupCompletes(t *testing.T) {
+	db := newTestUserDB(t, "ready_gate_test")
+	br := &IMBridge{
+		DB:    db,
+		ready: make(chan struct{}),
+		Config: &config.Config{
+			Bridge: config.BridgeConfig{
+				User: "@alice:example.com",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+
+	portal := &Portal{
+		Portal: &database.Portal{
+			GUID: "iMessage;-;+15551234567",
+		},
+		Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
+		bridge:     br,
+		log:        log.DefaultLogger,
+	}
+
+	userDone := make(chan *User, 1)
+	go func() {
+		userDone <- br.GetIUser("@alice:example.com", true).(*User)
+	}()
+
+	typingDone := make(chan struct{}, 1)
+	go func() {
+		portal.HandleMatrixTyping([]id.UserID{"@other:example.com"})
+		typingDone <- struct{}{}
+	}()
+
+	// Neither handler should proceed before markReady().
+	select {
+	case u := <-userDone:
+		t.Fatalf("GetIUser returned before markReady(): %+v", u)
+	case <-typingDone:
+		t.Fatal("HandleMatrixTyping returned before markReady()")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Simulate Start() loading the user and populating double-puppet state before markReady().
+	user := br.ensureUser()
+	dpIntent := &appservice.IntentAPI{}
+	user.AccessToken = "double-puppet-token"
+	user.DoublePuppetIntent = dpIntent
+	user.Update()
+	br.markReady()
+	// Calling markReady() again (e.g. via defer/Stop) must be idempotent.
+	br.markReady()
+
+	select {
+	case got := <-userDone:
+		if got != user {
+			t.Fatalf("expected primary user %p, got %p", user, got)
+		}
+		if got.AccessToken != "double-puppet-token" || got.DoublePuppetIntent != dpIntent {
+			t.Fatalf("expected double-puppet fields initialized before GetIUser returned, got token=%q intent=%v", got.AccessToken, got.DoublePuppetIntent)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for GetIUser after markReady()")
+	}
+
+	select {
+	case <-typingDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleMatrixTyping after markReady()")
 	}
 }
