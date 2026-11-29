@@ -2569,3 +2569,118 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	default:
 	}
 }
+
+func TestSendCustomEmojiTapbackValidation(t *testing.T) {
+	var requests []SendReactionRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/message/react" {
+			var req SendReactionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode react request: %v", err)
+			}
+			requests = append(requests, req)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SendReactionResponse{
+				Status: 200,
+				Data: Message{
+					GUID:        "react-guid",
+					DateCreated: 1700000000000,
+					Handle:      Handle{Service: "iMessage"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+	bb.supportsCustomEmojiTapbacks.Store(true)
+
+	// Invalid custom emojis must fail before sending any HTTP request.
+	for _, bad := range []string{"", "love", "hello", "-🔥", "🔥 ", " 🔥", "🔥\n", "mxc://example.com/a", strings.Repeat("🔥", 65), string([]byte{0xff})} {
+		if _, err := bb.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 0, bad, false); err == nil {
+			t.Fatalf("expected invalid custom emoji %q to be rejected", bad)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid custom emojis, got %d", len(requests))
+	}
+
+	// Valid Unicode sequences (add and remove) must be sent verbatim (with '-' prefix on remove).
+	if _, err := bb.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 2, "👩🏽‍💻", false); err != nil {
+		t.Fatalf("SendCustomEmojiTapback add failed: %v", err)
+	}
+	if _, err := bb.SendCustomEmojiTapback("iMessage;-;+15551234567", "msg-1", 2, "👩🏽‍💻", true); err != nil {
+		t.Fatalf("SendCustomEmojiTapback remove failed: %v", err)
+	}
+	if len(requests) != 2 || requests[0].Reaction != "👩🏽‍💻" || requests[1].Reaction != "-👩🏽‍💻" || requests[1].PartIndex != 2 {
+		t.Fatalf("unexpected custom reaction requests: %+v", requests)
+	}
+}
+
+func TestConvertBBDirectEmojiTapback(t *testing.T) {
+	bb := &blueBubbles{log: zerolog.Nop()}
+
+	cases := []struct {
+		name       string
+		assocType  string
+		assocEmoji string
+		wantType   imessage.TapbackType
+		wantEmoji  string
+		wantRemove bool
+	}{
+		{name: "direct add fire", assocType: "🔥", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥"},
+		{name: "direct remove fire", assocType: "-🔥", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥", wantRemove: true},
+		{name: "direct blue heart", assocType: "💙", wantType: imessage.TapbackCustomEmoji, wantEmoji: "💙"},
+		{name: "direct remove rofl", assocType: "-🤣", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🤣", wantRemove: true},
+		{name: "direct family zwj", assocType: "👨‍👩‍👧‍👦", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👨‍👩‍👧‍👦"},
+		{name: "direct remove technologist", assocType: "-👩🏽‍💻", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👩🏽‍💻", wantRemove: true},
+		{name: "direct flag", assocType: "🇺🇸", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🇺🇸"},
+		{name: "direct keycap", assocType: "1️⃣", wantType: imessage.TapbackCustomEmoji, wantEmoji: "1️⃣"},
+		{name: "named emoji field", assocType: "emoji", assocEmoji: "👍🏽", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👍🏽"},
+		{name: "named remove emoji field", assocType: "-emoji", assocEmoji: "👩🏽‍💻", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👩🏽‍💻", wantRemove: true},
+		{name: "classic love", assocType: "love", wantType: imessage.TapbackLove, wantEmoji: "❤️"},
+		{name: "classic remove like", assocType: "-like", wantType: imessage.TapbackLike, wantEmoji: "👍️", wantRemove: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawJSON, err := json.Marshal(map[string]any{
+				"guid":                   "tb-guid",
+				"dateCreated":            1700000001000,
+				"chats":                  []map[string]string{{"guid": "iMessage;-;+15551234567"}},
+				"handle":                 map[string]string{"address": "+15551234567", "service": "iMessage"},
+				"associatedMessageGuid":  "p:1/target-msg",
+				"associatedMessageType":  tc.assocType,
+				"associatedMessageEmoji": tc.assocEmoji,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire Message
+			if err := json.Unmarshal(rawJSON, &wire); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			msg, err := bb.convertBBMessageToiMessage(wire)
+			if err != nil {
+				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
+			}
+			if msg.Tapback == nil {
+				t.Fatalf("expected non-nil Tapback for %+v", tc)
+			}
+			if msg.Tapback.Type != tc.wantType || msg.Tapback.Emoji() != tc.wantEmoji || msg.Tapback.Remove != tc.wantRemove || msg.Tapback.TargetPart != 1 || msg.Tapback.TargetGUID != "target-msg" {
+				t.Fatalf("unexpected tapback: got %+v (emoji=%q), want type=%d emoji=%q remove=%v", msg.Tapback, msg.Tapback.Emoji(), tc.wantType, tc.wantEmoji, tc.wantRemove)
+			}
+		})
+	}
+
+	// Unsupported or malformed associatedMessageType values must not produce a Tapback.
+	for _, badType := range []string{"", "sticker", "not-like", "garbage", "1000", "--🔥", " 🔥", "🔥 ", "-"} {
+		tbType, customEmoji := bb.convertBBTapbackToImessageTapback(badType, "")
+		if tbType != 0 || customEmoji != "" {
+			t.Fatalf("convertBBTapbackToImessageTapback(%q, \"\") = (%d, %q), want (0, \"\")", badType, tbType, customEmoji)
+		}
+	}
+}

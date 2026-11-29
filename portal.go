@@ -407,9 +407,10 @@ type Portal struct {
 	userIsTyping bool
 	typingLock   sync.Mutex
 
-	lastSeenService string
-	serviceLoaded   bool
-	serviceLock     sync.RWMutex
+	lastSeenService  string
+	serviceLoaded    bool
+	serviceLock      sync.RWMutex
+	roomFeaturesLock sync.Mutex
 }
 
 var (
@@ -1178,6 +1179,7 @@ func (portal *Portal) UpdateBridgeInfo() {
 	if err != nil {
 		portal.log.Warnln("Failed to update uk.half-shot.bridge:", err)
 	}
+	portal.UpdateRoomFeatures()
 }
 
 func (portal *Portal) GetEncryptionEventContent() (evt *event.EncryptionEventContent) {
@@ -1213,6 +1215,9 @@ func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 		Content:  event.Content{Parsed: bridgeInfo},
 		StateKey: &bridgeInfoStateKey,
 	}}
+	if features := portal.getRoomFeatures(); features != nil {
+		initialState = append(initialState, roomFeatureStateEvents(bridgeInfoStateKey, features)...)
+	}
 	if portal.bridge.Config.Bridge.Encryption.Default {
 		initialState = append(initialState, &event.Event{
 			Type: event.StateEncryption,
@@ -1333,6 +1338,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
 	portal.Update(nil)
+	portal.cacheInitialRoomFeatures(req.InitialState)
 	portal.bridge.portalsLock.Lock()
 	portal.bridge.portalsByMXID[portal.MXID] = portal
 	portal.bridge.portalsLock.Unlock()
@@ -2056,16 +2062,9 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 		return
 	}
 
-	tapbackType := imessage.TapbackFromEmoji(reaction.RelatesTo.Key)
-	var customEmoji string
-	if tapbackType == 0 {
-		if portal.bridge.IM.Capabilities().SendCustomEmojiTapbacks && reaction.RelatesTo.Key != "" {
-			if _, ok := portal.bridge.IM.(imessage.CustomEmojiTapbackAPI); ok {
-				tapbackType = imessage.TapbackCustomEmoji
-				customEmoji = reaction.RelatesTo.Key
-			}
-		}
-	}
+	customAPI, hasCustomAPI := portal.bridge.IM.(imessage.CustomEmojiTapbackAPI)
+	allowCustom := hasCustomAPI && portal.bridge.IM.Capabilities().SendCustomEmojiTapbacks && portal.effectiveService() != "SMS"
+	tapbackType, customEmoji := imessage.ReactionFromEmoji(reaction.RelatesTo.Key, allowCustom)
 	if tapbackType == 0 {
 		doError("Unknown reaction type %s in %s", reaction.RelatesTo.Key, reaction.RelatesTo.EventID)
 		return
@@ -2087,7 +2086,7 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 	var resp *imessage.SendResponse
 	var err error
 	if tapbackType == imessage.TapbackCustomEmoji {
-		resp, err = portal.bridge.IM.(imessage.CustomEmojiTapbackAPI).SendCustomEmojiTapback(targetChatGUID, target.GUID, target.Part, customEmoji, false)
+		resp, err = customAPI.SendCustomEmojiTapback(targetChatGUID, target.GUID, target.Part, customEmoji, false)
 	} else {
 		resp, err = portal.bridge.IM.SendTapback(targetChatGUID, target.GUID, target.Part, tapbackType, false)
 	}

@@ -2598,6 +2598,9 @@ func (bb *blueBubbles) SendCustomEmojiTapback(chatID, targetGUID string, targetP
 	if !bb.supportsCustomEmojiTapbacks.Load() {
 		return nil, fmt.Errorf("%w: BlueBubbles server /api/v1/message/react does not support custom emoji reactions", errors.ErrUnsupported)
 	}
+	if !imessage.IsValidCustomEmoji(emoji) {
+		return nil, fmt.Errorf("invalid custom emoji reaction %q", emoji)
+	}
 	return bb.sendReaction(chatID, targetGUID, targetPart, emoji, remove)
 }
 
@@ -3613,24 +3616,36 @@ func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, 
 	remove := strings.HasPrefix(raw, "-")
 	name := strings.TrimPrefix(raw, "-")
 
-	switch {
-	case strings.Contains(name, "love"):
+	switch name {
+	case "love":
 		tbType = imessage.TapbackLove
-	case strings.Contains(name, "dislike"):
+	case "dislike":
 		tbType = imessage.TapbackDislike
-	case strings.Contains(name, "like"):
+	case "like":
 		tbType = imessage.TapbackLike
-	case strings.Contains(name, "laugh"):
+	case "laugh":
 		tbType = imessage.TapbackLaugh
-	case strings.Contains(name, "emphasize") || strings.Contains(name, "emphasis"):
+	case "emphasize", "emphasis":
 		tbType = imessage.TapbackEmphasis
-	case strings.Contains(name, "question"):
+	case "question":
 		tbType = imessage.TapbackQuestion
-	case name == "emoji" || associatedMessageEmoji != "":
+	case "emoji":
 		tbType = imessage.TapbackCustomEmoji
 		customEmoji = associatedMessageEmoji
 	default:
-		return 0, ""
+		if associatedMessageEmoji != "" {
+			tbType = imessage.TapbackCustomEmoji
+			customEmoji = associatedMessageEmoji
+		} else {
+			// Some BlueBubbles builds send the Unicode emoji directly in
+			// associatedMessageType (e.g. "🔥" or "-🔥").
+			direct := strings.TrimPrefix(associatedMessageType, "-")
+			if !imessage.IsValidCustomEmoji(direct) {
+				return 0, ""
+			}
+			tbType = imessage.TapbackCustomEmoji
+			customEmoji = direct
+		}
 	}
 
 	if remove {

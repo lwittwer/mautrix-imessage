@@ -1788,3 +1788,190 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 		t.Fatal("timed out waiting for queued message to be forwarded to existing target portal")
 	}
 }
+
+type fakeReactionTapbackAPI struct {
+	imessage.API
+	caps         imessage.ConnectorCapabilities
+	classicCalls []imessage.TapbackType
+	customCalls  []string
+	nextGUID     int
+}
+
+func (f *fakeReactionTapbackAPI) Capabilities() imessage.ConnectorCapabilities {
+	return f.caps
+}
+
+func (f *fakeReactionTapbackAPI) SendTapback(chatID, targetGUID string, targetPart int, tapback imessage.TapbackType, remove bool) (*imessage.SendResponse, error) {
+	f.classicCalls = append(f.classicCalls, tapback)
+	f.nextGUID++
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("classic-%d", f.nextGUID),
+		ChatGUID: chatID,
+	}, nil
+}
+
+func (f *fakeReactionTapbackAPI) SendCustomEmojiTapback(chatID, targetGUID string, targetPart int, emoji string, remove bool) (*imessage.SendResponse, error) {
+	f.customCalls = append(f.customCalls, emoji)
+	f.nextGUID++
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("custom-%d", f.nextGUID),
+		ChatGUID: chatID,
+	}, nil
+}
+
+func TestHandleMatrixReactionUnicodeAndSMSFallback(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect(filepath.Join(t.TempDir(), "reactions.db"), "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"event_id":"$redact"}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{AppToken: "token"}
+	as.StateStore.MarkRegistered("@bot:example.com")
+	botClient, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	botIntent := as.NewIntentAPI("bot")
+	botIntent.Client = botClient
+	botIntent.UserID = "@bot:example.com"
+	botIntent.IsCustomPuppet = true
+
+	fakeIM := &fakeReactionTapbackAPI{
+		caps: imessage.ConnectorCapabilities{
+			SendTapbacks:             true,
+			SendCustomEmojiTapbacks:  true,
+			MessageStatusCheckpoints: true,
+		},
+	}
+
+	zlog := zerolog.Nop()
+	base := &bridgeconfig.BaseConfig{}
+	br := &IMBridge{
+		DB:     db,
+		Config: &config.Config{BaseConfig: base},
+		IM:     fakeIM,
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.Bot = botIntent
+
+	setupPortal := func(guid string, roomID id.RoomID, msgGUID string, msgMXID id.EventID) *Portal {
+		as.StateStore.SetMembership(roomID, "@bot:example.com", event.MembershipJoin)
+		dbPortal := db.Portal.New()
+		dbPortal.GUID = guid
+		dbPortal.MXID = roomID
+		dbPortal.Insert(nil)
+
+		dbMsg := db.Message.New()
+		dbMsg.PortalGUID = guid
+		dbMsg.GUID = msgGUID
+		dbMsg.Part = 0
+		dbMsg.MXID = msgMXID
+		dbMsg.SenderGUID = guid
+		dbMsg.Timestamp = 1700000000000
+		dbMsg.Insert(nil)
+
+		return &Portal{
+			Portal:     dbPortal,
+			bridge:     br,
+			log:        log.DefaultLogger,
+			zlog:       zlog,
+			Identifier: imessage.ParseIdentifier(guid),
+		}
+	}
+
+	reactEvent := func(evtID id.EventID, roomID id.RoomID, targetMXID id.EventID, key string) *event.Event {
+		return &event.Event{
+			ID:     evtID,
+			RoomID: roomID,
+			Type:   event.EventReaction,
+			Content: event.Content{
+				Parsed: &event.ReactionEventContent{
+					RelatesTo: event.RelatesTo{
+						Type:    event.RelAnnotation,
+						EventID: targetMXID,
+						Key:     key,
+					},
+				},
+			},
+		}
+	}
+
+	// 1. iMessage group with custom emoji enabled preserves variants and keeps exact classic glyphs classic.
+	imPortal := setupPortal("iMessage;+;grp1", "!im:example.com", "im-msg-1", "$im-msg-1")
+	imPortal.HandleMatrixReaction(reactEvent("$r1", "!im:example.com", "$im-msg-1", "❤️"))
+	if len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLove || len(fakeIM.customCalls) != 0 {
+		t.Fatalf("expected ❤️ to send classic TapbackLove, classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// Replacing ❤️ with 💙 must send custom emoji 💙 (not fold to TapbackLove and be dropped as duplicate).
+	imPortal.HandleMatrixReaction(reactEvent("$r2", "!im:example.com", "$im-msg-1", "💙"))
+	if len(fakeIM.customCalls) != 1 || fakeIM.customCalls[0] != "💙" {
+		t.Fatalf("expected 💙 to send custom emoji tapback, classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+	stored := db.Tapback.GetByGUID(imPortal.GUID, "im-msg-1", 0, "")
+	if stored == nil || stored.Type != imessage.TapbackCustomEmoji || stored.Emoji != "💙" || stored.MXID != "$r2" {
+		t.Fatalf("unexpected stored tapback after 💙: %+v", stored)
+	}
+
+	// Replacing 💙 with 👍🏽 and then ❤️🔥 preserves both exact Unicode sequences.
+	imPortal.HandleMatrixReaction(reactEvent("$r3", "!im:example.com", "$im-msg-1", "👍🏽"))
+	imPortal.HandleMatrixReaction(reactEvent("$r4", "!im:example.com", "$im-msg-1", "❤️🔥"))
+	if len(fakeIM.customCalls) != 3 || fakeIM.customCalls[1] != "👍🏽" || fakeIM.customCalls[2] != "❤️🔥" {
+		t.Fatalf("expected 👍🏽 and ❤️🔥 custom calls, got %v", fakeIM.customCalls)
+	}
+
+	// Invalid custom emoji (ASCII / mxc:// / leading '-') must be rejected without calling connector.
+	imPortal.HandleMatrixReaction(reactEvent("$r5", "!im:example.com", "$im-msg-1", "mxc://example.com/img"))
+	imPortal.HandleMatrixReaction(reactEvent("$r6", "!im:example.com", "$im-msg-1", "-🔥"))
+	if len(fakeIM.customCalls) != 3 || len(fakeIM.classicCalls) != 1 {
+		t.Fatalf("invalid custom reactions should not reach connector: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// 2. Explicit SMS chat must fall back to classic folding and reject non-classic emoji.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	smsPortal := setupPortal("SMS;+;grp2", "!sms:example.com", "sms-msg-1", "$sms-msg-1")
+	smsPortal.HandleMatrixReaction(reactEvent("$sr1", "!sms:example.com", "$sms-msg-1", "💙"))
+	smsPortal.HandleMatrixReaction(reactEvent("$sr2", "!sms:example.com", "$sms-msg-1", "👍🏽"))
+	smsPortal.HandleMatrixReaction(reactEvent("$sr3", "!sms:example.com", "$sms-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 {
+		t.Fatalf("SMS portal must never send custom emoji tapbacks, got %v", fakeIM.customCalls)
+	}
+	if len(fakeIM.classicCalls) != 2 || fakeIM.classicCalls[0] != imessage.TapbackLove || fakeIM.classicCalls[1] != imessage.TapbackLike {
+		t.Fatalf("expected SMS portal to fold 💙->love and 👍🏽->like and drop 🔥, got %v", fakeIM.classicCalls)
+	}
+
+	// 3. Unified "any;+;" chat resolved to SMS via noteMessageService("SMS") also falls back to classic folding.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anySMSPortal := setupPortal("any;+;grp3", "!anysms:example.com", "anysms-msg-1", "$anysms-msg-1")
+	anySMSPortal.noteMessageService("SMS")
+	anySMSPortal.HandleMatrixReaction(reactEvent("$asr1", "!anysms:example.com", "$anysms-msg-1", "🤣"))
+	anySMSPortal.HandleMatrixReaction(reactEvent("$asr2", "!anysms:example.com", "$anysms-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLaugh {
+		t.Fatalf("resolved SMS any-portal should fold 🤣->laugh and reject 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// 4. Unresolved "any;+;" portal keeps custom emoji reactions enabled.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anyPortal := setupPortal("any;+;grp4", "!any:example.com", "any-msg-1", "$any-msg-1")
+	anyPortal.HandleMatrixReaction(reactEvent("$ar1", "!any:example.com", "$any-msg-1", "🤣"))
+	if len(fakeIM.customCalls) != 1 || fakeIM.customCalls[0] != "🤣" || len(fakeIM.classicCalls) != 0 {
+		t.Fatalf("unresolved any-portal should preserve 🤣 as custom emoji: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+}
