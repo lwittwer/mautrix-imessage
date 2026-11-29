@@ -110,8 +110,9 @@ type IMBridge struct {
 	pendingHackyTestRandomID string
 	hackyTestSuccess         bool
 
-	wsOnConnectWait sync.WaitGroup
-	syncInProgress  atomic.Bool
+	wsOnConnectWait        sync.WaitGroup
+	syncInProgress         atomic.Bool
+	contactProfileSyncLock sync.Mutex
 }
 
 func (br *IMBridge) GetExampleConfig() string {
@@ -666,7 +667,10 @@ func (br *IMBridge) Start() {
 	br.Log.Debugln("Starting IPC loop")
 	go br.IPC.Loop()
 
-	go br.StartupSync()
+	go func() {
+		br.syncBlueBubblesContactProfiles()
+		br.StartupSync()
+	}()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()
 }
@@ -750,6 +754,7 @@ func (br *IMBridge) PeriodicSync() {
 			if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 				br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
 			}
+			br.syncBlueBubblesContactProfiles()
 			for _, portal := range br.GetAllPortals() {
 				if len(portal.MXID) > 0 {
 					portal.log.Infoln("Syncing portal (periodic sync, existing portal)")

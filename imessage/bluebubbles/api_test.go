@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2567,5 +2568,218 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	case dup := <-bb.MessageChan():
 		t.Fatalf("expected unsolicited 31-day-old edit to be rejected by TTL guard, got %+v", dup)
 	default:
+	}
+}
+
+func TestRefreshContactListSerializedAndConcurrentReads(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var reqNum atomic.Int32
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/contact" {
+			http.NotFound(w, r)
+			return
+		}
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+
+		n := reqNum.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			_ = json.NewEncoder(w).Encode(ContactResponse{
+				Status: 200,
+				Data: []Contact{{
+					ID:           "c1",
+					FirstName:    "Alice",
+					LastName:     "V2",
+					PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ContactResponse{
+			Status: 200,
+			Data: []Contact{{
+				ID:           "c1",
+				FirstName:    "Alice",
+				LastName:     "V3",
+				PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.contacts = []Contact{{
+		ID:           "c1",
+		FirstName:    "Alice",
+		LastName:     "V1",
+		PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}},
+	}}
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- bb.RefreshContactList()
+	}()
+
+	<-firstStarted
+
+	// Launch a second concurrent refresh; it must wait on contactsRefreshLock.
+	go func() {
+		errCh <- bb.RefreshContactList()
+	}()
+
+	// Concurrent reads must still succeed while refresh HTTP request is in flight.
+	info, err := bb.GetContactInfo("+15551234567")
+	if err != nil {
+		t.Fatalf("concurrent GetContactInfo failed: %v", err)
+	}
+	if info.FirstName != "Alice" || info.LastName != "V1" {
+		t.Fatalf("expected cached V1 contact while refresh in flight, got %+v", info)
+	}
+
+	// Brief wait to verify the second refresh did not enter the server handler concurrently.
+	time.Sleep(30 * time.Millisecond)
+	if got := reqNum.Load(); got != 1 {
+		t.Fatalf("expected second RefreshContactList to serialize behind first, got %d requests", got)
+	}
+
+	close(releaseFirst)
+
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("RefreshContactList call %d failed: %v", i+1, err)
+		}
+	}
+
+	if max := maxInFlight.Load(); max != 1 {
+		t.Fatalf("expected max 1 in-flight /api/v1/contact request, got %d", max)
+	}
+	if got := reqNum.Load(); got != 2 {
+		t.Fatalf("expected 2 total /api/v1/contact requests, got %d", got)
+	}
+
+	info, err = bb.GetContactInfo("+15551234567")
+	if err != nil {
+		t.Fatalf("GetContactInfo after refreshes failed: %v", err)
+	}
+	if info.LastName != "V3" {
+		t.Fatalf("expected final cached contact to be V3, got %+v", info)
+	}
+}
+
+func TestRefreshContactListRetainsCacheOnEmptyAndError(t *testing.T) {
+	var mode atomic.Int32 // 0=empty initial, 1=populated, 2=empty outage, 3=http 500
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/contact" {
+			http.NotFound(w, r)
+			return
+		}
+		switch mode.Load() {
+		case 0, 2:
+			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+		case 1:
+			_ = json.NewEncoder(w).Encode(ContactResponse{
+				Status: 200,
+				Data: []Contact{{
+					ID:           "c1",
+					FirstName:    "Alice",
+					LastName:     "Cached",
+					PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}},
+				}},
+			})
+		case 3:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"status":500,"message":"internal error"}`))
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+
+	// Empty response when cache is initially empty should succeed.
+	mode.Store(0)
+	if err := bb.RefreshContactList(); err != nil {
+		t.Fatalf("expected initial empty contact list refresh to succeed, got %v", err)
+	}
+
+	// Populate cache.
+	mode.Store(1)
+	if err := bb.RefreshContactList(); err != nil {
+		t.Fatalf("expected populated refresh to succeed, got %v", err)
+	}
+	bb.contactsLock.RLock()
+	initialRefreshTime := bb.contactsLastRefresh
+	bb.contactsLock.RUnlock()
+
+	// Empty response when cache is populated must return error and retain cache.
+	mode.Store(2)
+	if err := bb.RefreshContactList(); err == nil {
+		t.Fatal("expected error when BlueBubbles returns empty contact list with populated cache")
+	}
+	info, err := bb.GetContactInfo("+15551234567")
+	if err != nil || info == nil || info.FirstName != "Alice" || info.LastName != "Cached" {
+		t.Fatalf("expected cached contact to be retained after empty response, got info=%+v err=%v", info, err)
+	}
+	bb.contactsLock.RLock()
+	afterEmptyRefreshTime := bb.contactsLastRefresh
+	bb.contactsLock.RUnlock()
+	if !afterEmptyRefreshTime.Equal(initialRefreshTime) {
+		t.Fatalf("expected contactsLastRefresh to remain unchanged on empty response")
+	}
+
+	// HTTP 500 error must return error and retain cache.
+	mode.Store(3)
+	if err := bb.RefreshContactList(); err == nil {
+		t.Fatal("expected error when BlueBubbles returns HTTP 500")
+	}
+	info, err = bb.GetContactInfo("+15551234567")
+	if err != nil || info == nil || info.FirstName != "Alice" || info.LastName != "Cached" {
+		t.Fatalf("expected cached contact to be retained after HTTP error, got info=%+v err=%v", info, err)
+	}
+}
+
+func TestGetContactInfoTraceLogOmitsAvatarPayload(t *testing.T) {
+	bb, _ := newTestConnector(t, "http://127.0.0.1:1")
+	var logBuf bytes.Buffer
+	bb.log = zerolog.New(&logBuf).Level(zerolog.TraceLevel)
+
+	avatarPayload := base64.StdEncoding.EncodeToString([]byte("SENSITIVE_AVATAR_BYTES_BLOB"))
+	bb.contacts = []Contact{{
+		ID:           "c1",
+		FirstName:    "Alice",
+		Avatar:       &avatarPayload,
+		PhoneNumbers: []PhoneNumber{{Address: "+15551234567"}},
+	}}
+
+	contact, err := bb.GetContactInfo("+15551234567")
+	if err != nil || contact == nil {
+		t.Fatalf("expected matched contact, got contact=%+v err=%v", contact, err)
+	}
+	if _, err := bb.GetContactInfo("+15550000000"); err == nil {
+		t.Fatal("expected error for unmatched identifier")
+	}
+
+	logged := logBuf.String()
+	if strings.Contains(logged, avatarPayload) {
+		t.Fatalf("expected trace logs to omit base64 avatar payload, got:\n%s", logged)
+	}
+	if !strings.Contains(logged, `"matched":true`) {
+		t.Fatalf("expected trace logs to contain matched=true, got:\n%s", logged)
+	}
+	if !strings.Contains(logged, `"matched":false`) {
+		t.Fatalf("expected trace logs to contain matched=false, got:\n%s", logged)
 	}
 }

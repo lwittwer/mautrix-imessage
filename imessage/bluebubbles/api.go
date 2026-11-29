@@ -107,6 +107,7 @@ type blueBubbles struct {
 	messageStatusChan  chan *imessage.SendMessageStatus
 	backfillTaskChan   chan *imessage.BackfillTask
 
+	contactsRefreshLock    sync.Mutex
 	contactsLock           sync.RWMutex
 	contactsLastRefresh    time.Time
 	contacts               []Contact
@@ -2170,7 +2171,7 @@ func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact
 
 	contact := bb.matchHandleToContact(identifier)
 
-	bb.log.Trace().Str("identifier", identifier).Interface("contact", contact).Msg("GetContactInfo: found a contact")
+	bb.log.Trace().Str("identifier", identifier).Bool("matched", contact != nil).Msg("GetContactInfo: lookup result")
 
 	if contact != nil {
 		resp, _ = bb.convertBBContactToiMessageContact(contact)
@@ -2200,6 +2201,9 @@ func (bb *blueBubbles) GetContactList() (resp []*imessage.Contact, err error) {
 func (bb *blueBubbles) RefreshContactList() error {
 	bb.log.Trace().Msg("refreshContactsList")
 
+	bb.contactsRefreshLock.Lock()
+	defer bb.contactsRefreshLock.Unlock()
+
 	var contactResponse ContactResponse
 
 	err := bb.apiGet("/api/v1/contact", map[string]string{
@@ -2210,9 +2214,14 @@ func (bb *blueBubbles) RefreshContactList() error {
 	}
 
 	bb.contactsLock.Lock()
+	defer bb.contactsLock.Unlock()
+	if len(contactResponse.Data) == 0 && len(bb.contacts) > 0 {
+		err := errors.New("BlueBubbles returned empty contact list, retaining cached contacts")
+		bb.log.Warn().Int("cachedCount", len(bb.contacts)).Msg(err.Error())
+		return err
+	}
 	bb.contacts = contactResponse.Data
 	bb.contactsLastRefresh = time.Now()
-	bb.contactsLock.Unlock()
 
 	return nil
 }

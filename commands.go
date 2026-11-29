@@ -190,6 +190,7 @@ func fnRefreshContacts(ce *WrappedCommandEvent) {
 	if err != nil {
 		ce.Reply("Failed to refresh contacts: %s", err)
 	} else {
+		ce.Bridge.syncBlueBubblesContactProfiles()
 		ce.Reply("Contacts list updated!")
 	}
 }
@@ -331,6 +332,8 @@ func fnSync(ce *WrappedCommandEvent) {
 		} else {
 			contactStatus = "Contact list refreshed."
 		}
+
+		ce.Bridge.syncBlueBubblesContactProfiles()
 
 		portals := ce.Bridge.GetAllPortals()
 		attempted := 0
