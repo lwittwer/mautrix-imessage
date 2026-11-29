@@ -76,12 +76,23 @@ type IMBridge struct {
 
 	WebsocketHandler *WebsocketCommandHandler
 
+	// user is loaded once via ensureUser() after DB upgrades complete. Direct
+	// reads of br.user / portal.bridge.user are safe from code started after
+	// Start() has initialized the user and double puppeting (including
+	// IMHandler and Matrix handlers gated behind ready); earlier callers must
+	// use ensureUser().
 	user          *User
+	userOnce      sync.Once
+	ready         chan struct{}
+	readyOnce     sync.Once
+	stop          chan struct{}
+	stopOnce      sync.Once
 	portalsByMXID map[id.RoomID]*Portal
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
 	dmBindLock    sync.Mutex
 	userCache     map[id.UserID]*User
+	userCacheLock sync.Mutex
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   *imessage.BridgeStatus
@@ -132,21 +143,83 @@ func (br *IMBridge) GetAllIPortals() (iportals []bridge.Portal) {
 	return iportals
 }
 
-func (br *IMBridge) GetIUser(id id.UserID, create bool) bridge.User {
-	if id == br.user.MXID {
-		return br.user
+func (br *IMBridge) waitReady() bool {
+	if br.stop != nil {
+		select {
+		case <-br.stop:
+			return false
+		default:
+		}
 	}
-	cached, ok := br.userCache[id]
+	if br.ready == nil {
+		return true
+	}
+	select {
+	case <-br.ready:
+		return true
+	case <-br.stop:
+		return false
+	}
+}
+
+func (br *IMBridge) markReady() {
+	br.readyOnce.Do(func() {
+		if br.ready != nil {
+			close(br.ready)
+		}
+	})
+}
+
+func (br *IMBridge) markStopped() {
+	br.stopOnce.Do(func() {
+		if br.stop != nil {
+			close(br.stop)
+		}
+	})
+}
+
+func (br *IMBridge) ensureUser() *User {
+	br.userOnce.Do(func() {
+		// Preserve pre-populated br.user in unit tests that construct IMBridge directly.
+		if br.user != nil {
+			return
+		}
+		if br.ZLog != nil {
+			br.ZLog.Debug().Msg("Finding bridge user")
+		}
+		br.user = br.loadDBUser()
+	})
+	return br.user
+}
+
+func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
+	if !br.waitReady() {
+		if !create {
+			return nil
+		}
+		return blockedUser(userID)
+	}
+	user := br.ensureUser()
+	if userID == user.MXID {
+		return user
+	}
+	br.userCacheLock.Lock()
+	defer br.userCacheLock.Unlock()
+	// Lazily initialize userCache for unit tests that skip main().
+	if br.userCache == nil {
+		br.userCache = make(map[id.UserID]*User)
+	}
+	cached, ok := br.userCache[userID]
 	if !ok {
 		if !create {
 			return nil
 		}
 		cached = &User{
-			User:   &database.User{MXID: id},
+			User:   &database.User{MXID: userID},
 			bridge: br,
-			log:    br.Log.Sub("ExtUser").Sub(id.String()),
+			log:    br.Log.Sub("ExtUser").Sub(userID.String()),
 		}
-		br.userCache[id] = cached
+		br.userCache[userID] = cached
 	}
 	return cached
 }
@@ -212,7 +285,12 @@ func (br *IMBridge) Init() {
 
 	if br.Config.IMessage.Platform == "android" {
 		br.EventProcessor.PrependHandler(event.EventEncrypted, func(evt *event.Event) {
-			go br.IM.NotifyUpcomingMessage(evt.ID)
+			go func() {
+				if !br.waitReady() {
+					return
+				}
+				br.IM.NotifyUpcomingMessage(evt.ID)
+			}()
 		})
 		br.Bridge.BeeperNetworkName = "androidsms"
 		br.Bridge.BeeperServiceName = "androidsms"
@@ -230,6 +308,8 @@ func (br *IMBridge) Init() {
 
 	br.IMHandler = NewiMessageHandler(br)
 	br.WebsocketHandler = NewWebsocketCommandHandler(br)
+	br.ready = make(chan struct{})
+	br.stop = make(chan struct{})
 	br.wsOnConnectWait.Add(1)
 
 	br.CommandProcessor = commands.NewProcessor(&br.Bridge)
@@ -391,7 +471,7 @@ func (br *IMBridge) SendBridgeStatus(state imessage.BridgeStatus) {
 		state.Source = "bridge"
 	}
 	if len(state.UserID) == 0 {
-		state.UserID = br.user.MXID
+		state.UserID = br.ensureUser().MXID
 	}
 	if br.IM.Capabilities().BridgeState {
 		br.latestState = &state
@@ -516,13 +596,14 @@ func (br *IMBridge) isWarmingUp() bool {
 }
 
 func (br *IMBridge) Start() {
-	br.ZLog.Debug().Msg("Finding bridge user")
-	br.user = br.loadDBUser()
-	br.user.initDoublePuppet()
+	defer br.markReady()
+	user := br.ensureUser()
+	user.initDoublePuppet()
 
 	// If this bridge is in OnlyBackfill mode, then only run the backfill
 	// queue and the IPC listener, and not the new message listeners.
 	if br.Config.Bridge.Backfill.OnlyBackfill {
+		br.markReady()
 		br.ZLog.Debug().Msg("Starting IPC loop")
 		go br.IPC.Loop()
 		br.user.runOnlyBackfillMode()
@@ -574,8 +655,13 @@ func (br *IMBridge) Start() {
 
 	br.Log.Debugln("Starting iMessage handler")
 	go br.IMHandler.Start()
-	br.wsOnConnectWait.Done()
 	startupGroup.Wait()
+	// Unblock Matrix event handlers only after user, double puppeting, portal
+	// recovery, and the iMessage connector are ready, but before releasing
+	// OnWebsocketConnect()/WaitWebsocketConnected() so a full event channel
+	// cannot block websocket request/response handling (e.g. start_sync).
+	br.markReady()
+	br.wsOnConnectWait.Done()
 	br.WaitWebsocketConnected()
 	br.Log.Debugln("Starting IPC loop")
 	go br.IPC.Loop()
@@ -704,6 +790,7 @@ func (br *IMBridge) ipcStop(_ json.RawMessage) interface{} {
 }
 
 func (br *IMBridge) Stop() {
+	br.markStopped()
 	br.ZLog.Debug().Msg("Stopping iMessage connector")
 	if br.Config.Bridge.Backfill.OnlyBackfill {
 		return

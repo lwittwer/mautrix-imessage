@@ -55,6 +55,24 @@ type User struct {
 
 var _ bridge.User = (*User)(nil)
 
+// blockedUser is returned by GetIUser(..., true) when the bridge is stopping so
+// callers that assume create=true returns a non-nil bridge.User (such as
+// mautrix-go's crypto allowKeyShare) never panic and cleanly reject the request
+// without reading br.user or relay config.
+type blockedUser id.UserID
+
+var _ bridge.User = blockedUser("")
+
+func (u blockedUser) GetPermissionLevel() bridgeconfig.PermissionLevel {
+	return bridgeconfig.PermissionLevelBlock
+}
+func (u blockedUser) IsLoggedIn() bool                      { return false }
+func (u blockedUser) GetManagementRoomID() id.RoomID        { return "" }
+func (u blockedUser) SetManagementRoom(id.RoomID)           {}
+func (u blockedUser) GetMXID() id.UserID                    { return id.UserID(u) }
+func (u blockedUser) GetIDoublePuppet() bridge.DoublePuppet { return nil }
+func (u blockedUser) GetIGhost() bridge.Ghost               { return nil }
+
 func (user *User) GetPermissionLevel() bridgeconfig.PermissionLevel {
 	if user == user.bridge.user {
 		return bridgeconfig.PermissionLevelAdmin
