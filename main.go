@@ -194,7 +194,10 @@ func (br *IMBridge) ensureUser() *User {
 
 func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
 	if !br.waitReady() {
-		return nil
+		if !create {
+			return nil
+		}
+		return blockedUser(userID)
 	}
 	user := br.ensureUser()
 	if userID == user.MXID {

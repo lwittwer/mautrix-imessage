@@ -9,6 +9,7 @@ import (
 	log "maunium.net/go/maulogger/v2"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
+	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
@@ -241,8 +242,12 @@ func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
 
 	select {
 	case got := <-userDone:
-		if got != nil {
-			t.Fatalf("expected nil from GetIUser after markStopped(), got %+v", got)
+		if got == nil {
+			t.Fatal("expected non-nil blocked user from GetIUser(..., true) after markStopped()")
+		}
+		if got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock || got.IsLoggedIn() || got.GetMXID() != "@alice:example.com" {
+			t.Fatalf("expected blocked user for @alice:example.com, got perm=%v loggedIn=%v mxid=%s",
+				got.GetPermissionLevel(), got.IsLoggedIn(), got.GetMXID())
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for GetIUser after markStopped()")
@@ -256,8 +261,11 @@ func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
 
 	// Even if ready is later closed (e.g. deferred markReady()), stopped stays sticky.
 	br.markReady()
-	if got := br.GetIUser("@alice:example.com", true); got != nil {
-		t.Fatalf("expected nil from GetIUser once stopped, got %+v", got)
+	if got := br.GetIUser("@alice:example.com", false); got != nil {
+		t.Fatalf("expected nil from GetIUser(..., false) once stopped, got %+v", got)
+	}
+	if got := br.GetIUser("@alice:example.com", true); got == nil || got.GetPermissionLevel() != bridgeconfig.PermissionLevelBlock {
+		t.Fatalf("expected blocked user from GetIUser(..., true) once stopped, got %+v", got)
 	}
 	if br.user != nil {
 		t.Fatalf("expected dropped handlers not to load br.user during shutdown, got %+v", br.user)
