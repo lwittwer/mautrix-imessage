@@ -2348,6 +2348,7 @@ func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToP
 		Method:   method,
 		Message:  text,
 		TempGUID: fmt.Sprintf("temp-%s", RandString(8)),
+		DDScan:   privateAPI && textContainsURL(text),
 	}
 	if replyTo != "" {
 		request.SelectedMessageGUID = replyTo
@@ -3587,8 +3588,9 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 	message.GroupActionType = imessage.GroupActionType(bbMessage.GroupActionType)
 	message.NewGroupName = bbMessage.GroupTitle
 
-	// TODO Richlinks
-	// message.RichLink =
+	if parsedRL := parseRichLinkPayload(bbMessage); parsedRL != nil {
+		bb.applyRichLinkAttachments(bbMessage, parsedRL, &message)
+	}
 
 	message.ThreadID = bbMessage.Chats[0].GroupID
 
