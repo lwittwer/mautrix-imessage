@@ -77,11 +77,13 @@ type IMBridge struct {
 	WebsocketHandler *WebsocketCommandHandler
 
 	user          *User
+	userOnce      sync.Once
 	portalsByMXID map[id.RoomID]*Portal
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
 	dmBindLock    sync.Mutex
 	userCache     map[id.UserID]*User
+	userCacheLock sync.Mutex
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   *imessage.BridgeStatus
@@ -132,21 +134,40 @@ func (br *IMBridge) GetAllIPortals() (iportals []bridge.Portal) {
 	return iportals
 }
 
-func (br *IMBridge) GetIUser(id id.UserID, create bool) bridge.User {
-	if id == br.user.MXID {
-		return br.user
+func (br *IMBridge) ensureUser() *User {
+	br.userOnce.Do(func() {
+		if br.user != nil {
+			return
+		}
+		if br.ZLog != nil {
+			br.ZLog.Debug().Msg("Finding bridge user")
+		}
+		br.user = br.loadDBUser()
+	})
+	return br.user
+}
+
+func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
+	user := br.ensureUser()
+	if userID == user.MXID {
+		return user
 	}
-	cached, ok := br.userCache[id]
+	br.userCacheLock.Lock()
+	defer br.userCacheLock.Unlock()
+	if br.userCache == nil {
+		br.userCache = make(map[id.UserID]*User)
+	}
+	cached, ok := br.userCache[userID]
 	if !ok {
 		if !create {
 			return nil
 		}
 		cached = &User{
-			User:   &database.User{MXID: id},
+			User:   &database.User{MXID: userID},
 			bridge: br,
-			log:    br.Log.Sub("ExtUser").Sub(id.String()),
+			log:    br.Log.Sub("ExtUser").Sub(userID.String()),
 		}
-		br.userCache[id] = cached
+		br.userCache[userID] = cached
 	}
 	return cached
 }
@@ -391,7 +412,7 @@ func (br *IMBridge) SendBridgeStatus(state imessage.BridgeStatus) {
 		state.Source = "bridge"
 	}
 	if len(state.UserID) == 0 {
-		state.UserID = br.user.MXID
+		state.UserID = br.ensureUser().MXID
 	}
 	if br.IM.Capabilities().BridgeState {
 		br.latestState = &state
@@ -516,9 +537,8 @@ func (br *IMBridge) isWarmingUp() bool {
 }
 
 func (br *IMBridge) Start() {
-	br.ZLog.Debug().Msg("Finding bridge user")
-	br.user = br.loadDBUser()
-	br.user.initDoublePuppet()
+	user := br.ensureUser()
+	user.initDoublePuppet()
 
 	// If this bridge is in OnlyBackfill mode, then only run the backfill
 	// queue and the IPC listener, and not the new message listeners.

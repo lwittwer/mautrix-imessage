@@ -2005,9 +2005,10 @@ func (portal *Portal) HandleMatrixTyping(userIDs []id.UserID) {
 	portal.typingLock.Lock()
 	defer portal.typingLock.Unlock()
 
+	user := portal.bridge.ensureUser()
 	isTyping := false
 	for _, userID := range userIDs {
-		if userID == portal.bridge.user.MXID {
+		if userID == user.MXID {
 			isTyping = true
 			break
 		}
