@@ -1,10 +1,13 @@
 package bluebubbles
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2566,6 +2569,589 @@ func TestReconnectCatchUpRecoversEditDuring31DayDisconnect(t *testing.T) {
 	select {
 	case dup := <-bb.MessageChan():
 		t.Fatalf("expected unsolicited 31-day-old edit to be rejected by TTL guard, got %+v", dup)
+	default:
+	}
+}
+
+func TestSendReadReceiptUnsupportedWithoutPrivateAPI(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(false)
+
+	err := bb.SendReadReceipt("iMessage;-;+15551234567", "msg-1")
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected errors.ErrUnsupported when Private API is disabled, got %v", err)
+	}
+
+	bb.readReceiptMu.Lock()
+	queued := len(bb.readReceiptOrder)
+	bb.readReceiptMu.Unlock()
+	if queued != 0 {
+		t.Fatalf("expected 0 queued read receipts when Private API is disabled, got %d", queued)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests, got %d", hits.Load())
+	}
+}
+
+func TestSendReadReceiptAsyncDoesNotBlockSendsOrMetadataLookups(t *testing.T) {
+	readStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	readFinished := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat/iMessage;-;+15551234567/read":
+			close(readStarted)
+			select {
+			case <-releaseRead:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			close(readFinished)
+		case "/api/v1/message/text":
+			_ = json.NewEncoder(w).Encode(SendTextResponse{
+				Status: 200,
+				Data:   Message{GUID: "sent-during-stall", DateCreated: time.Now().UnixMilli(), Chats: []Chat{{GUID: "iMessage;-;+15551234567"}}},
+			})
+		case "/api/v1/chat/iMessage;-;+15551234567":
+			_ = json.NewEncoder(w).Encode(ChatResponse{
+				Status: 200,
+				Data: &Chat{
+					GUID:        "iMessage;-;+15551234567",
+					DisplayName: "Alice",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+	go bb.readReceiptLoop()
+	defer bb.Stop()
+
+	// SendReadReceipt must return immediately without blocking on HTTP.
+	start := time.Now()
+	if err := bb.SendReadReceipt("iMessage;-;+15551234567", "msg-1"); err != nil {
+		t.Fatalf("SendReadReceipt failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("SendReadReceipt blocked caller for %v", elapsed)
+	}
+
+	select {
+	case <-readStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async read receipt HTTP request to start")
+	}
+
+	// While the read receipt is stalled in flight, outbound sends and inbound metadata
+	// lookups (both acquiring bbRequestLock) must succeed immediately.
+	sendDone := make(chan error, 1)
+	go func() {
+		resp, err := bb.SendMessage("iMessage;-;+15551234567", "hello", "", 0, nil, nil)
+		if err != nil {
+			sendDone <- err
+			return
+		}
+		if resp == nil || resp.GUID != "sent-during-stall" {
+			sendDone <- fmt.Errorf("unexpected send response: %+v", resp)
+			return
+		}
+		sendDone <- nil
+	}()
+	select {
+	case err := <-sendDone:
+		if err != nil {
+			t.Fatalf("SendMessage failed while read receipt stalled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendMessage was blocked by stalled read receipt")
+	}
+
+	lookupDone := make(chan error, 1)
+	go func() {
+		info, err := bb.GetChatInfo("iMessage;-;+15551234567", "")
+		if err != nil {
+			lookupDone <- err
+			return
+		}
+		if info == nil || info.DisplayName != "Alice" {
+			lookupDone <- fmt.Errorf("unexpected chat info: %+v", info)
+			return
+		}
+		lookupDone <- nil
+	}()
+	select {
+	case err := <-lookupDone:
+		if err != nil {
+			t.Fatalf("GetChatInfo failed while read receipt stalled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("GetChatInfo was blocked by stalled read receipt")
+	}
+
+	close(releaseRead)
+	select {
+	case <-readFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for read receipt to finish after release")
+	}
+}
+
+func TestSendReadReceiptCoalescingAndDeadlineUpdate(t *testing.T) {
+	chatAStarted := make(chan struct{})
+	releaseChatA := make(chan struct{})
+
+	var mu sync.Mutex
+	var receivedPaths []string
+	allDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/chat/iMessage;-;chat-a/read" {
+			close(chatAStarted)
+			<-releaseChatA
+		}
+		mu.Lock()
+		receivedPaths = append(receivedPaths, r.URL.Path)
+		count := len(receivedPaths)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+		if count == 3 {
+			close(allDone)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+	go bb.readReceiptLoop()
+	defer bb.Stop()
+
+	// Stall worker on chat-a so subsequent receipts accumulate in the queue.
+	if err := bb.SendReadReceipt("iMessage;-;chat-a", "m0"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-a) failed: %v", err)
+	}
+	select {
+	case <-chatAStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for chat-a read receipt")
+	}
+
+	if err := bb.SendReadReceipt("iMessage;-;chat-b", "m1"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-b #1) failed: %v", err)
+	}
+	bb.readReceiptMu.Lock()
+	firstDeadline := bb.readReceiptPending["iMessage;-;chat-b"]
+	bb.readReceiptMu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+
+	// Enqueue multiple receipts for chat-b plus one for chat-c.
+	for i := 2; i <= 5; i++ {
+		if err := bb.SendReadReceipt("iMessage;-;chat-b", fmt.Sprintf("m%d", i)); err != nil {
+			t.Fatalf("SendReadReceipt(chat-b #%d) failed: %v", i, err)
+		}
+	}
+	if err := bb.SendReadReceipt("iMessage;-;chat-c", "mc1"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-c) failed: %v", err)
+	}
+
+	bb.readReceiptMu.Lock()
+	orderCopy := append([]string(nil), bb.readReceiptOrder...)
+	updatedDeadline := bb.readReceiptPending["iMessage;-;chat-b"]
+	bb.readReceiptMu.Unlock()
+
+	if len(orderCopy) != 2 || orderCopy[0] != "iMessage;-;chat-b" || orderCopy[1] != "iMessage;-;chat-c" {
+		t.Fatalf("expected coalesced queue [chat-b, chat-c], got %v", orderCopy)
+	}
+	if !updatedDeadline.After(firstDeadline) {
+		t.Fatalf("expected coalesced receipt deadline to update in place: first=%v updated=%v", firstDeadline, updatedDeadline)
+	}
+
+	close(releaseChatA)
+	select {
+	case <-allDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced read receipts to drain")
+	}
+
+	// Ensure no extra duplicate request arrives for chat-b.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	got := append([]string(nil), receivedPaths...)
+	mu.Unlock()
+	want := []string{
+		"/api/v1/chat/iMessage;-;chat-a/read",
+		"/api/v1/chat/iMessage;-;chat-b/read",
+		"/api/v1/chat/iMessage;-;chat-c/read",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d read receipt requests %v, got %d: %v", len(want), want, len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("request[%d]: expected %s, got %s", i, want[i], got[i])
+		}
+	}
+}
+
+func TestSendReadReceiptQueueBoundedAndCoalescesAtCapacity(t *testing.T) {
+	bb, _ := newTestConnector(t, "http://127.0.0.1:1")
+	bb.usingPrivateAPI.Store(true)
+
+	// Fill queue to exact capacity without starting the worker.
+	for i := 0; i < readReceiptQueueSize; i++ {
+		if err := bb.SendReadReceipt(fmt.Sprintf("iMessage;-;chat-%d", i), "m1"); err != nil {
+			t.Fatalf("SendReadReceipt(%d) failed: %v", i, err)
+		}
+	}
+
+	bb.readReceiptMu.Lock()
+	origDeadline := bb.readReceiptPending["iMessage;-;chat-0"]
+	bb.readReceiptMu.Unlock()
+
+	time.Sleep(10 * time.Millisecond)
+
+	// Re-enqueueing an existing chat at full capacity must coalesce in place and refresh deadline.
+	if err := bb.SendReadReceipt("iMessage;-;chat-0", "m2"); err != nil {
+		t.Fatalf("SendReadReceipt(existing at capacity) failed: %v", err)
+	}
+	// A brand new chat beyond capacity must be dropped cleanly.
+	if err := bb.SendReadReceipt("iMessage;-;chat-overflow", "m3"); err != nil {
+		t.Fatalf("SendReadReceipt(overflow) failed: %v", err)
+	}
+
+	bb.readReceiptMu.Lock()
+	defer bb.readReceiptMu.Unlock()
+	if len(bb.readReceiptOrder) != readReceiptQueueSize {
+		t.Fatalf("expected queue size %d, got %d", readReceiptQueueSize, len(bb.readReceiptOrder))
+	}
+	if _, exists := bb.readReceiptPending["iMessage;-;chat-overflow"]; exists {
+		t.Fatal("expected overflow chat to be dropped when queue is full")
+	}
+	if !bb.readReceiptPending["iMessage;-;chat-0"].After(origDeadline) {
+		t.Fatal("expected existing chat deadline to refresh even when queue is full")
+	}
+}
+
+func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
+	var hits atomic.Int32
+	fastDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/api/v1/chat/iMessage;-;slow/read" {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+		close(fastDone)
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+	bb.readReceiptTimeout = 80 * time.Millisecond
+
+	// Expired deadline must be dropped before issuing any HTTP call.
+	err := bb.sendReadReceiptNow(context.Background(), "iMessage;-;expired", time.Now().Add(-time.Second))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded for expired receipt, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for pre-expired receipt, got %d", hits.Load())
+	}
+
+	// An in-flight slow read receipt must time out within its per-receipt deadline (~80ms, not 30s)
+	// and allow subsequent receipts to succeed.
+	go bb.readReceiptLoop()
+	defer bb.Stop()
+
+	start := time.Now()
+	if err := bb.SendReadReceipt("iMessage;-;slow", "m1"); err != nil {
+		t.Fatalf("SendReadReceipt(slow) failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if err := bb.SendReadReceipt("iMessage;-;fast", "m2"); err != nil {
+		t.Fatalf("SendReadReceipt(fast) failed: %v", err)
+	}
+
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fast receipt after slow receipt deadline")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected slow receipt deadline to expire quickly, took %v", elapsed)
+	}
+}
+
+type countingReadCloser struct {
+	r    io.Reader
+	read atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSendReadReceiptSanitizesErrorsChecksStatusAndBoundsBody(t *testing.T) {
+	// 1) Non-2xx status with password in body AND oversized response body (> 16KB).
+	const secret = "super-secret-bb-pw"
+	bigBody := append([]byte("error leaked "+secret+" "), bytes.Repeat([]byte("A"), 64*1024)...)
+	bodyCounter := &countingReadCloser{r: bytes.NewReader(bigBody)}
+
+	bb, fb := newTestConnector(t, "http://bb.local:1234")
+	fb.cfg.BlueBubblesPassword = secret
+	bb.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Status:     "500 Internal Server Error",
+				Body:       bodyCounter,
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	err := bb.sendReadReceiptNow(context.Background(), "iMessage;-;+15551234567", time.Now().Add(time.Second))
+	if err == nil {
+		t.Fatal("expected error for HTTP 500 response")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected password to be redacted from HTTP status error, got: %s", err.Error())
+	}
+	if bodyCounter.read.Load() > maxReadReceiptResponseBytes {
+		t.Fatalf("expected bounded body read <= %d bytes, read %d bytes", maxReadReceiptResponseBytes, bodyCounter.read.Load())
+	}
+
+	// 2) Transport error must redact password query parameter from URL.
+	bb.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed with " + secret)
+		}),
+	}
+	err = bb.sendReadReceiptNow(context.Background(), "iMessage;-;+15551234567", time.Now().Add(time.Second))
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected password to be redacted from transport error, got: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "REDACTED") {
+		t.Fatalf("expected REDACTED marker in sanitized error, got: %s", err.Error())
+	}
+
+	// 3) HTTP 200 with non-200 JSON status payload must return an error.
+	bb.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"status":500,"message":"helper failed"}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}),
+	}
+	if err := bb.sendReadReceiptNow(context.Background(), "iMessage;-;+15551234567", time.Now().Add(time.Second)); err == nil {
+		t.Fatal("expected error for non-200 JSON status")
+	}
+
+	// 4) HTTP 200 with status 200 succeeds.
+	bb.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"status":200,"message":"Successfully marked chat as read!"}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}),
+	}
+	if err := bb.sendReadReceiptNow(context.Background(), "iMessage;-;+15551234567", time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("expected nil error for 200 response, got %v", err)
+	}
+}
+
+func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	firstReadDone := make(chan struct{})
+	secondReadStarted := make(chan struct{})
+	secondReadCancelled := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/server/info":
+			_ = json.NewEncoder(w).Encode(ServerInfoResponse{
+				Status: 200,
+				Data:   ServerInfo{PrivateAPI: true, ServerVersion: "1.9.7"},
+			})
+		case "/api/v1/contact":
+			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+		case "/socket.io/":
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`0{"sid":"abc","pingInterval":25000,"pingTimeout":20000}`))
+			_, _, _ = ws.ReadMessage() // "40"
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`40{"sid":"ns"}`))
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		case "/api/v1/chat/iMessage;-;chat-1/read":
+			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			close(firstReadDone)
+		case "/api/v1/chat/iMessage;-;chat-2/read":
+			close(secondReadStarted)
+			<-r.Context().Done()
+			close(secondReadCancelled)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	ready := make(chan struct{})
+	if err := bb.Start(func() { close(ready) }); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	<-ready
+
+	if err := bb.SendReadReceipt("iMessage;-;chat-1", "m1"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-1) failed: %v", err)
+	}
+	select {
+	case <-firstReadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for read receipt worker started by Start()")
+	}
+
+	if err := bb.SendReadReceipt("iMessage;-;chat-2", "m2"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-2) failed: %v", err)
+	}
+	select {
+	case <-secondReadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second read receipt to start")
+	}
+
+	// Queue one more receipt behind the in-flight one, then Stop().
+	if err := bb.SendReadReceipt("iMessage;-;chat-3", "m3"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-3) failed: %v", err)
+	}
+	bb.Stop()
+
+	select {
+	case <-secondReadCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Stop() to cancel in-flight read receipt request")
+	}
+
+	bb.readReceiptMu.Lock()
+	remaining := len(bb.readReceiptOrder)
+	bb.readReceiptMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected Stop() to clear pending read receipts, got %d remaining", remaining)
+	}
+}
+
+func TestRejectEmptyChatGUID(t *testing.T) {
+	bb, _ := newTestConnector(t, "http://localhost:1234")
+
+	// 1) convertBBMessageToiMessageWithOptions rejects empty Chats and empty Chats[0].GUID.
+	if _, err := bb.convertBBMessageToiMessageWithOptions(Message{
+		GUID:  "msg-no-chats",
+		Text:  "hi",
+		Chats: nil,
+	}, false); err == nil {
+		t.Fatal("expected error when Chats is empty")
+	}
+	if _, err := bb.convertBBMessageToiMessageWithOptions(Message{
+		GUID:  "msg-empty-chat-guid",
+		Text:  "hi",
+		Chats: []Chat{{GUID: ""}},
+	}, false); err == nil {
+		t.Fatal("expected error when Chats[0].GUID is empty")
+	}
+
+	// handleNewMessage and handleMessageUpdated propagate the rejection without enqueueing.
+	emptyChatPayload := json.RawMessage(`{"guid":"msg-empty-guid","text":"hi","dateCreated":1700000000000,"chats":[{"guid":""}]}`)
+	if err := bb.handleNewMessage(emptyChatPayload); err == nil {
+		t.Fatal("expected handleNewMessage error when Chats[0].GUID is empty")
+	}
+	if err := bb.handleMessageUpdated(emptyChatPayload); err == nil {
+		t.Fatal("expected handleMessageUpdated error when Chats[0].GUID is empty")
+	}
+	select {
+	case m := <-bb.MessageChan():
+		t.Fatalf("expected no message enqueued for empty chat GUID, got %+v", m)
+	default:
+	}
+
+	// 2) handleMessageSendError ignores missing Chats and empty Chats[0].GUID.
+	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-1","error":22,"chats":[]}`)); err != nil {
+		t.Fatalf("expected nil error for empty Chats in handleMessageSendError, got %v", err)
+	}
+	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-2","error":22,"chats":[{"guid":""}]}`)); err != nil {
+		t.Fatalf("expected nil error for empty Chats[0].GUID in handleMessageSendError, got %v", err)
+	}
+	select {
+	case st := <-bb.MessageStatusChan():
+		t.Fatalf("expected no status enqueued for empty chat GUID, got %+v", st)
+	default:
+	}
+	// Sanity check: non-empty Chats[0].GUID still produces a failed status.
+	if err := bb.handleMessageSendError(json.RawMessage(`{"guid":"err-3","error":22,"chats":[{"guid":"iMessage;-;+15551234567"}]}`)); err != nil {
+		t.Fatalf("handleMessageSendError with valid chat GUID failed: %v", err)
+	}
+	select {
+	case st := <-bb.MessageStatusChan():
+		if st.GUID != "err-3" || st.ChatGUID != "iMessage;-;+15551234567" || st.Status != "failed" {
+			t.Fatalf("unexpected send error status: %+v", st)
+		}
+	default:
+		t.Fatal("expected send error status for valid chat GUID")
+	}
+
+	// 3) chatRoomUpdate rejects empty Chats and empty Chats[0].GUID.
+	if err := bb.chatRoomUpdate(json.RawMessage(`{"chats":[]}`), "handleParticipantAdded"); err == nil {
+		t.Fatal("expected error from chatRoomUpdate when Chats is empty")
+	}
+	if err := bb.chatRoomUpdate(json.RawMessage(`{"chats":[{"guid":""}]}`), "handleParticipantAdded"); err == nil {
+		t.Fatal("expected error from chatRoomUpdate when Chats[0].GUID is empty")
+	}
+	select {
+	case c := <-bb.ChatChan():
+		t.Fatalf("expected no chat update enqueued for empty chat GUID, got %+v", c)
 	default:
 	}
 }

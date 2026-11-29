@@ -48,6 +48,9 @@ const (
 
 	defaultHTTPTimeout            = 30 * time.Second
 	defaultProbeHTTPTimeout       = 5 * time.Second
+	defaultReadReceiptTimeout     = 5 * time.Second
+	readReceiptQueueSize          = 32
+	maxReadReceiptResponseBytes   = 16 * 1024
 	defaultSendHTTPTimeout        = 2 * time.Minute
 	defaultMediaHTTPTimeout       = 2 * time.Minute
 	defaultWSReadTimeout          = 90 * time.Second
@@ -125,6 +128,12 @@ type blueBubbles struct {
 	mediaHTTPClient *http.Client
 	bbRequestLock   sync.Mutex
 
+	readReceiptTimeout time.Duration
+	readReceiptMu      sync.Mutex
+	readReceiptOrder   []string
+	readReceiptPending map[string]time.Time
+	readReceiptNotify  chan struct{}
+
 	serviceCacheLock       sync.RWMutex
 	resolvedHandleServices map[string]string
 	chatServices           map[string]string
@@ -193,6 +202,10 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
 		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout},
 		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout},
+
+		readReceiptTimeout: defaultReadReceiptTimeout,
+		readReceiptPending: make(map[string]time.Time),
+		readReceiptNotify:  make(chan struct{}, 1),
 
 		resolvedHandleServices: make(map[string]string),
 		chatServices:           make(map[string]string),
@@ -494,6 +507,7 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 	go bb.wsLoop()
 	go bb.contactRefreshLoop()
 	go bb.editKVCleanupLoop()
+	go bb.readReceiptLoop()
 
 	// Notify main this API is fully loaded
 	readyCallback()
@@ -509,6 +523,7 @@ func (bb *blueBubbles) Stop() {
 	if cancel != nil {
 		cancel()
 	}
+	bb.clearPendingReadReceipts()
 	bb.stopListening()
 }
 
@@ -1498,7 +1513,7 @@ func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) (err e
 		return err
 	}
 
-	if data.GUID == "" || len(data.Chats) == 0 {
+	if data.GUID == "" || len(data.Chats) == 0 || data.Chats[0].GUID == "" {
 		return nil
 	}
 
@@ -1647,9 +1662,9 @@ func (bb *blueBubbles) chatRoomUpdate(rawMessage json.RawMessage, eventName stri
 		return err
 	}
 
-	if len(data.Chats) == 0 {
-		bb.log.Error().RawJSON("rawMessage", rawMessage).Str("event", eventName).Msg("Received chat update event without a chat to update")
-		return errors.New("chat update event has no chats")
+	if len(data.Chats) == 0 || data.Chats[0].GUID == "" {
+		bb.log.Error().RawJSON("rawMessage", rawMessage).Str("event", eventName).Msg("Received chat update event without a chat GUID")
+		return errors.New("chat update event has no chat GUID")
 	}
 
 	chat, err := bb.convertBBChatToiMessageChat(data.Chats[0])
@@ -2608,22 +2623,161 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 		bb.log.Warn().Str("chatID", chatID).Msg("The private-api isn't enabled in BlueBubbles, can't send read receipt")
 		return errors.ErrUnsupported
 	}
+	if chatID == "" || bb.context().Err() != nil {
+		return nil
+	}
 
-	var res ReadReceiptResponse
-	err := bb.apiPost(fmt.Sprintf("/api/v1/chat/%s/read", chatID), nil, &res)
+	timeout := bb.readReceiptTimeout
+	if timeout <= 0 {
+		timeout = defaultReadReceiptTimeout
+	}
+	bb.enqueueReadReceipt(chatID, time.Now().Add(timeout))
+	return nil
+}
 
+func (bb *blueBubbles) enqueueReadReceipt(chatID string, deadline time.Time) {
+	bb.readReceiptMu.Lock()
+	if bb.readReceiptPending == nil {
+		bb.readReceiptPending = make(map[string]time.Time)
+	}
+	if _, exists := bb.readReceiptPending[chatID]; exists {
+		bb.readReceiptPending[chatID] = deadline
+		bb.readReceiptMu.Unlock()
+		return
+	}
+	if len(bb.readReceiptOrder) >= readReceiptQueueSize {
+		bb.readReceiptMu.Unlock()
+		bb.log.Warn().Str("chatID", chatID).Int("queueSize", readReceiptQueueSize).Msg("Read receipt queue is full, dropping read receipt")
+		return
+	}
+	bb.readReceiptOrder = append(bb.readReceiptOrder, chatID)
+	bb.readReceiptPending[chatID] = deadline
+	notify := bb.readReceiptNotify
+	bb.readReceiptMu.Unlock()
+
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (bb *blueBubbles) dequeueReadReceipt() (string, time.Time, bool) {
+	bb.readReceiptMu.Lock()
+	defer bb.readReceiptMu.Unlock()
+	if len(bb.readReceiptOrder) == 0 {
+		return "", time.Time{}, false
+	}
+	chatID := bb.readReceiptOrder[0]
+	copy(bb.readReceiptOrder, bb.readReceiptOrder[1:])
+	bb.readReceiptOrder[len(bb.readReceiptOrder)-1] = ""
+	bb.readReceiptOrder = bb.readReceiptOrder[:len(bb.readReceiptOrder)-1]
+	deadline := bb.readReceiptPending[chatID]
+	delete(bb.readReceiptPending, chatID)
+	return chatID, deadline, true
+}
+
+func (bb *blueBubbles) clearPendingReadReceipts() {
+	bb.readReceiptMu.Lock()
+	bb.readReceiptOrder = nil
+	clear(bb.readReceiptPending)
+	bb.readReceiptMu.Unlock()
+}
+
+func (bb *blueBubbles) readReceiptLoop() {
+	ctx := bb.context()
+	for {
+		chatID, deadline, ok := bb.dequeueReadReceipt()
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case <-bb.readReceiptNotify:
+				continue
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		_ = bb.sendReadReceiptNow(ctx, chatID, deadline)
+	}
+}
+
+func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, deadline time.Time) error {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		bb.log.Debug().Str("chatID", chatID).Msg("Dropping expired read receipt before sending")
+		return context.DeadlineExceeded
+	}
+
+	var reqCtx context.Context
+	var cancel context.CancelFunc
+	if !deadline.IsZero() {
+		reqCtx, cancel = context.WithDeadline(ctx, deadline)
+	} else {
+		timeout := bb.readReceiptTimeout
+		if timeout <= 0 {
+			timeout = defaultReadReceiptTimeout
+		}
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+
+	path := fmt.Sprintf("/api/v1/chat/%s/read", chatID)
+	reqURL, err := bb.apiURL(path, nil)
 	if err != nil {
+		err = bb.sanitizeError(err)
+		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to build read receipt URL")
 		return err
 	}
 
-	if res.Status != 200 {
-		bb.log.Error().Any("response", res).Str("chatID", chatID).Msg("Failure when marking a chat as read")
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, reqURL, nil)
+	if err != nil {
+		err = bb.sanitizeError(err)
+		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to create read receipt request")
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
 
-		return errors.New("could not mark chat as read")
+	// Send without holding bbRequestLock so a slow mark-as-read never stalls sends or inbound lookups.
+	response, err := bb.getHTTPClient(clientDefault).Do(req)
+	if err != nil {
+		err = bb.sanitizeError(err)
+		if ctx.Err() != nil {
+			bb.log.Debug().Err(err).Str("chatID", chatID).Msg("Read receipt request cancelled during shutdown")
+			return err
+		}
+		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to send read receipt to BlueBubbles")
+		return err
+	}
+	defer response.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxReadReceiptResponseBytes))
+	if err != nil {
+		err = bb.sanitizeError(err)
+		bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to read read receipt response body")
+		return err
+	}
+
+	if err := checkHTTPStatus(http.MethodPost, path, response, responseBody); err != nil {
+		err = bb.sanitizeError(err)
+		bb.log.Warn().Err(err).Int("status", response.StatusCode).Str("chatID", chatID).Msg("BlueBubbles read receipt request failed")
+		return err
+	}
+
+	if len(bytes.TrimSpace(responseBody)) > 0 {
+		var res ReadReceiptResponse
+		if err := json.Unmarshal(responseBody, &res); err != nil {
+			bb.log.Warn().Err(err).Str("chatID", chatID).Msg("Failed to parse read receipt response")
+			return err
+		}
+		if res.Status != 200 {
+			bb.log.Warn().Any("response", res).Str("chatID", chatID).Msg("Failure when marking a chat as read")
+			return errors.New("could not mark chat as read")
+		}
 	}
 
 	bb.log.Trace().Str("chatID", chatID).Msg("Marked a chat as Read")
-
 	return nil
 }
 
@@ -3465,8 +3619,8 @@ func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.
 }
 
 func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, downloadAttachments bool) (*imessage.Message, error) {
-	if len(bbMessage.Chats) == 0 {
-		return nil, fmt.Errorf("BlueBubbles message %s has no chats", bbMessage.GUID)
+	if len(bbMessage.Chats) == 0 || bbMessage.Chats[0].GUID == "" {
+		return nil, fmt.Errorf("BlueBubbles message %s has no chat GUID", bbMessage.GUID)
 	}
 
 	var message imessage.Message
