@@ -77,13 +77,16 @@ type IMBridge struct {
 	WebsocketHandler *WebsocketCommandHandler
 
 	// user is loaded once via ensureUser() after DB upgrades complete. Direct
-	// reads of br.user / portal.bridge.user are safe once ready is closed
-	// (which Start() closes after user, double puppeting, and the iMessage
-	// connector are initialized); pre-ready callers must use ensureUser().
+	// reads of br.user / portal.bridge.user are safe from code started after
+	// Start() has initialized the user and double puppeting (including
+	// IMHandler and Matrix handlers gated behind ready); earlier callers must
+	// use ensureUser().
 	user          *User
 	userOnce      sync.Once
 	ready         chan struct{}
 	readyOnce     sync.Once
+	stop          chan struct{}
+	stopOnce      sync.Once
 	portalsByMXID map[id.RoomID]*Portal
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
@@ -140,9 +143,22 @@ func (br *IMBridge) GetAllIPortals() (iportals []bridge.Portal) {
 	return iportals
 }
 
-func (br *IMBridge) waitReady() {
-	if br.ready != nil {
-		<-br.ready
+func (br *IMBridge) waitReady() bool {
+	if br.stop != nil {
+		select {
+		case <-br.stop:
+			return false
+		default:
+		}
+	}
+	if br.ready == nil {
+		return true
+	}
+	select {
+	case <-br.ready:
+		return true
+	case <-br.stop:
+		return false
 	}
 }
 
@@ -150,6 +166,14 @@ func (br *IMBridge) markReady() {
 	br.readyOnce.Do(func() {
 		if br.ready != nil {
 			close(br.ready)
+		}
+	})
+}
+
+func (br *IMBridge) markStopped() {
+	br.stopOnce.Do(func() {
+		if br.stop != nil {
+			close(br.stop)
 		}
 	})
 }
@@ -169,7 +193,9 @@ func (br *IMBridge) ensureUser() *User {
 }
 
 func (br *IMBridge) GetIUser(userID id.UserID, create bool) bridge.User {
-	br.waitReady()
+	if !br.waitReady() {
+		return nil
+	}
 	user := br.ensureUser()
 	if userID == user.MXID {
 		return user
@@ -257,7 +283,9 @@ func (br *IMBridge) Init() {
 	if br.Config.IMessage.Platform == "android" {
 		br.EventProcessor.PrependHandler(event.EventEncrypted, func(evt *event.Event) {
 			go func() {
-				br.waitReady()
+				if !br.waitReady() {
+					return
+				}
 				br.IM.NotifyUpcomingMessage(evt.ID)
 			}()
 		})
@@ -278,6 +306,7 @@ func (br *IMBridge) Init() {
 	br.IMHandler = NewiMessageHandler(br)
 	br.WebsocketHandler = NewWebsocketCommandHandler(br)
 	br.ready = make(chan struct{})
+	br.stop = make(chan struct{})
 	br.wsOnConnectWait.Add(1)
 
 	br.CommandProcessor = commands.NewProcessor(&br.Bridge)
@@ -758,7 +787,7 @@ func (br *IMBridge) ipcStop(_ json.RawMessage) interface{} {
 }
 
 func (br *IMBridge) Stop() {
-	br.markReady()
+	br.markStopped()
 	br.ZLog.Debug().Msg("Stopping iMessage connector")
 	if br.Config.Bridge.Backfill.OnlyBackfill {
 		return

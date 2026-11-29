@@ -2002,7 +2002,9 @@ func (portal *Portal) HandleMatrixTyping(userIDs []id.UserID) {
 		portal.log.Debugfln("Dropping typing notification %v", userIDs)
 		return
 	}
-	portal.bridge.waitReady()
+	if !portal.bridge.waitReady() {
+		return
+	}
 	portal.typingLock.Lock()
 	defer portal.typingLock.Unlock()
 

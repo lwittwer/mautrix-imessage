@@ -8,6 +8,7 @@ import (
 	"go.mau.fi/util/dbutil"
 	log "maunium.net/go/maulogger/v2"
 	"maunium.net/go/mautrix/appservice"
+	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
@@ -191,5 +192,74 @@ func TestReadyGateDelaysEarlyHandlersUntilStartupCompletes(t *testing.T) {
 	case <-typingDone:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for HandleMatrixTyping after markReady()")
+	}
+}
+
+func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
+	br := &IMBridge{
+		ready: make(chan struct{}),
+		stop:  make(chan struct{}),
+		Config: &config.Config{
+			Bridge: config.BridgeConfig{
+				User: "@alice:example.com",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+
+	portal := &Portal{
+		Portal: &database.Portal{
+			GUID: "iMessage;-;+15551234567",
+		},
+		Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
+		bridge:     br,
+		log:        log.DefaultLogger,
+	}
+
+	userDone := make(chan bridge.User, 1)
+	go func() {
+		userDone <- br.GetIUser("@alice:example.com", true)
+	}()
+
+	typingDone := make(chan struct{}, 1)
+	go func() {
+		portal.HandleMatrixTyping([]id.UserID{"@alice:example.com"})
+		typingDone <- struct{}{}
+	}()
+
+	select {
+	case u := <-userDone:
+		t.Fatalf("GetIUser returned before markStopped(): %+v", u)
+	case <-typingDone:
+		t.Fatal("HandleMatrixTyping returned before markStopped()")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	br.markStopped()
+	// Calling markStopped() again must be idempotent.
+	br.markStopped()
+
+	select {
+	case got := <-userDone:
+		if got != nil {
+			t.Fatalf("expected nil from GetIUser after markStopped(), got %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for GetIUser after markStopped()")
+	}
+
+	select {
+	case <-typingDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleMatrixTyping after markStopped()")
+	}
+
+	// Even if ready is later closed (e.g. deferred markReady()), stopped stays sticky.
+	br.markReady()
+	if got := br.GetIUser("@alice:example.com", true); got != nil {
+		t.Fatalf("expected nil from GetIUser once stopped, got %+v", got)
+	}
+	if br.user != nil {
+		t.Fatalf("expected dropped handlers not to load br.user during shutdown, got %+v", br.user)
 	}
 }
