@@ -208,7 +208,7 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 		if err != nil {
 			imh.log.Warnfln("Failed to create Matrix room to handle message: %v", err)
 			msg.CleanupTempAttachments()
-			imh.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+			imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
 			return
 		}
 	}
@@ -220,7 +220,7 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 				if err := target.CreateMatrixRoom(nil, nil); err != nil {
 					imh.log.Warnfln("Failed to create Matrix room for redirect target %s: %v", target.GUID, err)
 					msg.CleanupTempAttachments()
-					imh.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+					imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
 					return
 				}
 			}
@@ -236,12 +236,12 @@ func (imh *iMessageHandler) handleMessage(msg *imessage.Message, retried bool) {
 		}
 		imh.log.Debugfln("Portal %s stopped before message %s could be queued", portal.GUID, msg.GUID)
 		msg.CleanupTempAttachments()
-		imh.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+		imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
 		return
 	}
 	imh.log.Errorln("Portal message buffer is still full after 10 seconds, dropping message %s", msg.GUID)
 	msg.CleanupTempAttachments()
-	imh.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+	imessage.ReportMessageBridgeResult(imh.bridge.IM, msg, "", false)
 }
 
 func (imh *iMessageHandler) HandleMessageStatus(status *imessage.SendMessageStatus) {

@@ -3785,3 +3785,277 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 		t.Fatalf("expected at least 1 OnContactsRefreshed call, got %d", got)
 	}
 }
+
+func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. FIFO bridge results: enqueue original then edit, ack original true, ack edit false.
+	orig1 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-1",
+		"isFromMe": false,
+		"text": "original",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	edit1 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-1",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+
+	if err := bb.handleNewMessage(orig1); err != nil {
+		t.Fatalf("handleNewMessage orig1 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("handleMessageUpdated edit1 failed: %v", err)
+	}
+
+	origMsg1 := <-bb.MessageChan()
+	editMsg1 := <-bb.MessageChan()
+	if origMsg1.BridgeOperationID == 0 || editMsg1.BridgeOperationID == 0 || origMsg1.BridgeOperationID == editMsg1.BridgeOperationID {
+		t.Fatalf("expected distinct non-zero operation IDs, got orig=%d edit=%d", origMsg1.BridgeOperationID, editMsg1.BridgeOperationID)
+	}
+
+	// Ack original as successful: MUST NOT consume or persist the queued edit timestamp.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$orig1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
+		t.Fatalf("original message ack must not persist edit timestamp, got %q", gotKV)
+	}
+
+	// Ack edit as failed: edit must remain eligible for replay.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "", false)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
+		t.Fatalf("failed edit must not persist edit timestamp, got %q", gotKV)
+	}
+
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("replay handleMessageUpdated edit1 failed: %v", err)
+	}
+	select {
+	case replayed := <-bb.MessageChan():
+		if replayed.GUID != "msg-orig-edit-1" || replayed.Text != "edited" || !replayed.IsEdited {
+			t.Fatalf("unexpected replayed edit: %+v", replayed)
+		}
+	default:
+		t.Fatal("expected failed edit to remain eligible for replay")
+	}
+
+	// Ack replayed edit as successful: timestamp persists and duplicate update is suppressed.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$edit1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected persisted edit timestamp %d after successful replay, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("duplicate handleMessageUpdated edit1 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected duplicate edit after successful replay to be suppressed, got %+v", dup)
+	default:
+	}
+
+	// 2. Operation-bound ack via imessage.ReportMessageBridgeResult handles out-of-order completion.
+	orig2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-2",
+		"isFromMe": false,
+		"text": "original 2",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	edit2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-2",
+		"isFromMe": false,
+		"text": "edited 2",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+
+	if err := bb.handleNewMessage(orig2); err != nil {
+		t.Fatalf("handleNewMessage orig2 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("handleMessageUpdated edit2 failed: %v", err)
+	}
+	origMsg2 := <-bb.MessageChan()
+	editMsg2 := <-bb.MessageChan()
+
+	// Edit fails before original completes; edit is replayed, then original succeeds.
+	imessage.ReportMessageBridgeResult(bb, editMsg2, "", false)
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("replay handleMessageUpdated edit2 failed: %v", err)
+	}
+	var replayedEdit2 *imessage.Message
+	select {
+	case replayedEdit2 = <-bb.MessageChan():
+	default:
+		t.Fatal("expected edit2 to be replayed after operation-specific failure")
+	}
+	// Original succeeds now: must complete ONLY origMsg2, not replayedEdit2.
+	imessage.ReportMessageBridgeResult(bb, origMsg2, "$orig2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != "" {
+		t.Fatalf("late original ack must not persist replayed edit2 timestamp, got %q", gotKV)
+	}
+	imessage.ReportMessageBridgeResult(bb, replayedEdit2, "$edit2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected persisted edit2 timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("duplicate handleMessageUpdated edit2 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected duplicate edit2 to be suppressed, got %+v", dup)
+	default:
+	}
+
+	// 3. Original + retraction queued together: original ack must not consume retraction.
+	bb.markEdited("msg-orig-retract-1", editTS)
+	orig3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-retract-1",
+		"isFromMe": false,
+		"text": "original 3",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	retract3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-retract-1",
+		"isFromMe": false,
+		"dateCreated": %d,
+		"dateRetracted": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS+1000))
+	if err := bb.handleNewMessage(orig3); err != nil {
+		t.Fatalf("handleNewMessage orig3 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(retract3); err != nil {
+		t.Fatalf("handleMessageUpdated retract3 failed: %v", err)
+	}
+	origMsg3 := <-bb.MessageChan()
+	retractMsg3 := <-bb.MessageChan()
+
+	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("original ack must not delete persisted edit KV for queued retraction, got %q", gotKV)
+	}
+	imessage.ReportMessageBridgeResult(bb, retractMsg3, "", false)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("failed retraction must not delete persisted edit KV, got %q", gotKV)
+	}
+}
+
+func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		gotCreate []CreateChatRequest
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/handle/+15551110002":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110002", Service: "iMessage"},
+			})
+		case "/api/v1/handle/+15551110003":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110003", Service: "RCS"},
+			})
+		case "/api/v1/chat/any;-;+15551110003":
+			_ = json.NewEncoder(w).Encode(ChatResponse{
+				Status: 200,
+				Data:   &Chat{GUID: "any;-;+15551110003"},
+			})
+		case "/api/v1/handle/+15551110004":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110004", Service: "RCS"},
+			})
+		case "/api/v1/handle/+15551110006":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110006", Service: "SMS"},
+			})
+		case "/api/v1/chat/new":
+			var req CreateChatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotCreate = append(gotCreate, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(CreateChatResponse{
+				Status: 200,
+				Data:   Chat{GUID: req.Service + ";+;chat-group-1", GroupID: "grp-1"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+
+	// 1. Explicit RCS;-;<addr> mixed with iMessage -> carrier service "SMS" (not "iMessage").
+	if _, err := bb.CreateGroupWithMessage([]string{"RCS;-;+15551110001", "iMessage;-;+15551110002"}, "Hello explicit RCS"); err != nil {
+		t.Fatalf("explicit RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 2a. any;-;<addr> resolved to RCS via ResolveIdentifier cache -> carrier service "SMS".
+	cachedAnyRCS, err := bb.ResolveIdentifier("+15551110003")
+	if err != nil || cachedAnyRCS != "any;-;+15551110003" {
+		t.Fatalf("expected any;-;+15551110003, got %q (err=%v)", cachedAnyRCS, err)
+	}
+	if _, err := bb.CreateGroupWithMessage([]string{cachedAnyRCS, "iMessage;-;+15551110002"}, "Hello cached any RCS"); err != nil {
+		t.Fatalf("cached any RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 2b. Direct any;-;<addr> probed via /api/v1/handle -> RCS -> carrier service "SMS".
+	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110004", "iMessage;-;+15551110002"}, "Hello direct any RCS"); err != nil {
+		t.Fatalf("direct any RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 3. iMessage-only group -> stays "iMessage".
+	if _, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551110002", "iMessage;-;alice@example.com"}, "Hello iMessage"); err != nil {
+		t.Fatalf("iMessage-only CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 4. Explicit SMS and any;-; resolved to SMS -> "SMS".
+	if _, err := bb.CreateGroupWithMessage([]string{"SMS;-;+15551110005", "iMessage;-;+15551110002"}, "Hello explicit SMS"); err != nil {
+		t.Fatalf("explicit SMS CreateGroupWithMessage failed: %v", err)
+	}
+	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110006", "iMessage;-;+15551110002"}, "Hello any SMS"); err != nil {
+		t.Fatalf("any SMS CreateGroupWithMessage failed: %v", err)
+	}
+
+	wantServices := []string{"SMS", "SMS", "SMS", "iMessage", "SMS", "SMS"}
+	if len(gotCreate) != len(wantServices) {
+		t.Fatalf("expected %d CreateChatRequest calls, got %d: %+v", len(wantServices), len(gotCreate), gotCreate)
+	}
+	for i, want := range wantServices {
+		if gotCreate[i].Service != want {
+			t.Fatalf("case %d (%q): expected service=%q, got %q (req=%+v)", i, gotCreate[i].Message, want, gotCreate[i].Service, gotCreate[i])
+		}
+	}
+}

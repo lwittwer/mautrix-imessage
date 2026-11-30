@@ -109,6 +109,21 @@ type PeriodicSyncConfig interface {
 	IsPeriodicSyncEnabled() bool
 }
 
+type MessageOperationBridgeResultAPI interface {
+	SendMessageOperationBridgeResult(msg *Message, eventID id.EventID, success bool)
+}
+
+func ReportMessageBridgeResult(api API, msg *Message, eventID id.EventID, success bool) {
+	if api == nil || msg == nil {
+		return
+	}
+	if opAPI, ok := api.(MessageOperationBridgeResultAPI); ok {
+		opAPI.SendMessageOperationBridgeResult(msg, eventID, success)
+		return
+	}
+	api.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, eventID, success)
+}
+
 type API interface {
 	Start(readyCallback func()) error
 	Stop()

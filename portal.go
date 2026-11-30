@@ -139,8 +139,8 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 			br.Log.Warnfln("Got chat ID change %s->%s, but portal with new ID already exists. Nuking old portal and not changing ID", portal.GUID, newGUID)
 			portal.stopLoopInto(newPortal)
 			portal.unlockedDelete()
-			if len(portal.MXID) > 0 && portal.bridge.user.DoublePuppetIntent != nil {
-				_, _ = portal.bridge.user.DoublePuppetIntent.LeaveRoom(portal.MXID)
+			if dpIntent := portal.bridge.user.getDoublePuppetIntent(); len(portal.MXID) > 0 && dpIntent != nil {
+				_, _ = dpIntent.LeaveRoom(portal.MXID)
 			}
 			portal.Cleanup(false)
 			return false
@@ -644,7 +644,7 @@ func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal
 	}
 	msg.CleanupTempAttachments()
 	if portal.bridge != nil && portal.bridge.IM != nil {
-		portal.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, "", false)
 	}
 }
 
@@ -822,7 +822,7 @@ func (portal *Portal) markRead(intent *appservice.IntentAPI, eventID id.EventID,
 	}
 
 	var extra CustomReadReceipt
-	if intent == portal.bridge.user.DoublePuppetIntent {
+	if intent.IsCustomPuppet || intent == portal.bridge.user.getDoublePuppetIntent() {
 		extra.DoublePuppetSource = portal.bridge.Name
 	}
 	if !readAt.IsZero() {
@@ -845,7 +845,7 @@ func (portal *Portal) HandleiMessageReadReceipt(rr *imessage.ReadReceipt) {
 	}
 	var intent *appservice.IntentAPI
 	if rr.IsFromMe {
-		intent = portal.bridge.user.DoublePuppetIntent
+		intent = portal.bridge.user.getDoublePuppetIntent()
 	} else if rr.SenderGUID == rr.ChatGUID {
 		intent = portal.MainIntent()
 	} else {
@@ -1641,6 +1641,9 @@ func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, service, hand
 }
 
 func (portal *Portal) addDedup(eventID id.EventID, body string) {
+	if portal.bridge != nil && portal.bridge.IM != nil && portal.bridge.IM.Capabilities().MessageSendResponses {
+		return
+	}
 	portal.messageDedupLock.Lock()
 	if portal.messageDedup != nil {
 		portal.messageDedup[strings.TrimSpace(body)] = SentMessage{
@@ -2723,7 +2726,7 @@ func (portal *Portal) handleIMError(msg *imessage.Message, dbMessage *database.M
 
 func (portal *Portal) getIntentForMessage(msg *imessage.Message, dbMessage *database.Message) *appservice.IntentAPI {
 	if msg.IsFromMe {
-		intent := portal.bridge.user.DoublePuppetIntent
+		intent := portal.bridge.user.getDoublePuppetIntent()
 		if dbMessage != nil && portal.isDuplicate(dbMessage, msg) {
 			return nil
 		} else if intent == nil {
@@ -2769,7 +2772,7 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 		if explicitResult {
 			success = bridgeSuccess
 		}
-		portal.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, eventID, success)
+		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, eventID, success)
 	}()
 
 	// Look up the message in the database
@@ -2874,7 +2877,7 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 	if len(dbMessage.MXID) > 0 {
 		portal.sendDeliveryReceipt(dbMessage.MXID, "", "", false)
 		if !msg.IsFromMe && msg.IsRead {
-			err := portal.markRead(portal.bridge.user.DoublePuppetIntent, dbMessage.MXID, time.Time{})
+			err := portal.markRead(portal.bridge.user.getDoublePuppetIntent(), dbMessage.MXID, time.Time{})
 			if err != nil {
 				portal.log.Warnln("Failed to mark %s as read after bridging: %v", dbMessage.MXID, err)
 			}

@@ -42,7 +42,9 @@ type User struct {
 	bridge *IMBridge
 	log    log.Logger
 
-	DoublePuppetIntent *appservice.IntentAPI
+	DoublePuppetIntent     *appservice.IntentAPI
+	doublePuppetMu         sync.RWMutex
+	doublePuppetSwitchLock sync.Mutex
 
 	mgmtCreateLock sync.Mutex
 
@@ -147,8 +149,22 @@ func (user *User) getDirectChats() map[id.UserID][]id.RoomID {
 	return res
 }
 
+func (user *User) getDoublePuppetIntent() *appservice.IntentAPI {
+	if user == nil {
+		return nil
+	}
+	user.doublePuppetMu.RLock()
+	intent := user.DoublePuppetIntent
+	user.doublePuppetMu.RUnlock()
+	return intent
+}
+
 func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
-	if !user.bridge.Config.Bridge.SyncDirectChatList || user.DoublePuppetIntent == nil {
+	if !user.bridge.Config.Bridge.SyncDirectChatList {
+		return
+	}
+	intent := user.getDoublePuppetIntent()
+	if intent == nil {
 		return
 	}
 	method := http.MethodPatch
@@ -159,8 +175,8 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	user.log.Debugln("Updating m.direct list on homeserver")
 	var err error
 	if user.bridge.Config.Homeserver.Software == "asmux" {
-		url := user.DoublePuppetIntent.BuildClientURL("unstable", "com.beeper.asmux", "dms")
-		_, err = user.DoublePuppetIntent.MakeFullRequest(mautrix.FullRequest{
+		url := intent.BuildClientURL("unstable", "com.beeper.asmux", "dms")
+		_, err = intent.MakeFullRequest(mautrix.FullRequest{
 			Method:      method,
 			URL:         url,
 			RequestJSON: chats,
@@ -168,9 +184,13 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 		})
 	} else {
 		existingChats := make(map[id.UserID][]id.RoomID)
-		err = user.DoublePuppetIntent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
+		err = intent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
 		if err != nil {
 			user.log.Warnln("Failed to get m.direct list to update it:", err)
+			return
+		}
+		if user.getDoublePuppetIntent() != intent {
+			user.log.Debugln("Skipping m.direct update because double puppet intent changed or logged out")
 			return
 		}
 		for userID, rooms := range existingChats {
@@ -182,7 +202,7 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 				chats[userID] = rooms
 			}
 		}
-		err = user.DoublePuppetIntent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
+		err = intent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
 	}
 	if err != nil {
 		user.log.Warnln("Failed to update m.direct list:", err)
@@ -194,7 +214,7 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 	if isDirect {
 		extraContent["is_direct"] = true
 	}
-	if user.DoublePuppetIntent != nil {
+	if user.getDoublePuppetIntent() != nil {
 		extraContent["fi.mau.will_auto_accept"] = true
 	}
 	_, err := intent.InviteUser(roomID, &mautrix.ReqInviteUser{UserID: user.MXID}, extraContent)
@@ -209,8 +229,8 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 		ok = true
 	}
 
-	if user.DoublePuppetIntent != nil {
-		err = user.DoublePuppetIntent.EnsureJoined(roomID)
+	if dpIntent := user.getDoublePuppetIntent(); dpIntent != nil {
+		err = dpIntent.EnsureJoined(roomID)
 		if err != nil {
 			user.log.Warnfln("Failed to auto-join %s as %s: %v", roomID, user.MXID, err)
 		}

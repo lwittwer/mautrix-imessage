@@ -2296,3 +2296,393 @@ func TestHandleMatrixReactionUnicodeAndSMSFallback(t *testing.T) {
 		t.Fatalf("resolved RCS any-portal should fold 👍🏽->like and drop 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
 	}
 }
+
+type timeoutThenSucceedIMAPI struct {
+	fakeTestIMAPI
+	sendCount int
+}
+
+func (f *timeoutThenSucceedIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+	f.sendCount++
+	if f.sendCount == 1 {
+		return nil, imessage.ErrSendTimeout
+	}
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("bb-sent-%d", f.sendCount),
+		Service:  "iMessage",
+		ChatGUID: chatID,
+		Time:     time.Now(),
+	}, nil
+}
+
+func TestTimeoutDedupDoesNotEnableBodyMatchingForSubsequentSends(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:timeout_dedup_regression_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		sentBodies []string
+		nextEvtID  int
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.room.message/") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			nextEvtID++
+			evtID := fmt.Sprintf("$mx-msg-%d", nextEvtID)
+			if msgtype, _ := body["msgtype"].(string); msgtype == string(event.MsgText) {
+				if text, ok := body["body"].(string); ok {
+					sentBodies = append(sentBodies, text)
+				}
+			}
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/") {
+			mu.Lock()
+			nextEvtID++
+			evtID := fmt.Sprintf("$mx-other-%d", nextEvtID)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, roomID id.RoomID, custom bool) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		intent.IsCustomPuppet = custom
+		as.StateStore.MarkRegistered(mxid)
+		as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		return intent
+	}
+
+	roomID := id.RoomID("!timeout-dedup:example.com")
+	dpIntent := makeIntent("@me:example.com", roomID, true)
+	botIntent := makeIntent("@bot:example.com", roomID, false)
+
+	zlog := zerolog.Nop()
+	imAPI := &timeoutThenSucceedIMAPI{}
+	br := &IMBridge{
+		DB:            db,
+		IM:            imAPI,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:             "@me:example.com",
+				UsernameTemplate: "imessage_{{.}}",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = botIntent
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:               &database.User{MXID: "@me:example.com"},
+		bridge:             br,
+		log:                log.DefaultLogger,
+		DoublePuppetIntent: dpIntent,
+	}
+
+	portal := br.GetPortalByGUID("iMessage;-;+15559001111")
+	portal.MXID = roomID
+	portal.Update(nil)
+	br.portalsByMXID[portal.MXID] = portal
+	puppetMXID := id.UserID("@imessage_15559001111:example.com")
+	br.puppets["+15559001111"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15559001111", Displayname: "Friend"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: makeIntent(puppetMXID, roomID, false),
+	}
+
+	makeMatrixEvt := func(evtID id.EventID, body string) *event.Event {
+		return &event.Event{
+			ID:        evtID,
+			RoomID:    portal.MXID,
+			Sender:    "@me:example.com",
+			Type:      event.EventMessage,
+			Timestamp: time.Now().UnixMilli(),
+			Content: event.Content{
+				Parsed: &event.MessageEventContent{
+					MsgType: event.MsgText,
+					Body:    body,
+				},
+			},
+		}
+	}
+
+	// 1. First send times out -> allocates timeout dedup entry.
+	portal.HandleMatrixMessage(makeMatrixEvt("$evt-timeout", "late message"))
+	// Late echo of the timed-out send arrives within expiry window -> must be matched as echo, not re-bridged.
+	portal.HandleiMessage(&imessage.Message{
+		GUID:     "bb-late-echo",
+		ChatGUID: portal.GUID,
+		IsFromMe: true,
+		ItemType: imessage.ItemTypeMessage,
+		Text:     "late message",
+		Time:     time.Now(),
+	})
+	if dbLate := db.Message.GetByGUID(portal.GUID, "bb-late-echo", 0); dbLate == nil || dbLate.MXID != "$evt-timeout" {
+		t.Fatalf("expected late echo of timed-out send to map to $evt-timeout, got %+v", dbLate)
+	}
+	mu.Lock()
+	afterLateCount := len(sentBodies)
+	mu.Unlock()
+	if afterLateCount != 0 {
+		t.Fatalf("expected late echo to be deduplicated without sending Matrix message, got %v", sentBodies)
+	}
+
+	// 2. Subsequent successful send of "OK" from Matrix -> GUID "bb-sent-2" stored in DB.
+	portal.HandleMatrixMessage(makeMatrixEvt("$evt-ok-matrix", "OK"))
+	if dbOK1 := db.Message.GetByGUID(portal.GUID, "bb-sent-2", 0); dbOK1 == nil || dbOK1.MXID != "$evt-ok-matrix" {
+		t.Fatalf("expected successful Matrix send to store bb-sent-2 -> $evt-ok-matrix, got %+v", dbOK1)
+	}
+
+	// 3. Echo of Matrix's "OK" arrives with the matching GUID -> ignored by GUID.
+	portal.HandleiMessage(&imessage.Message{
+		GUID:     "bb-sent-2",
+		ChatGUID: portal.GUID,
+		IsFromMe: true,
+		ItemType: imessage.ItemTypeMessage,
+		Text:     "OK",
+		Time:     time.Now(),
+	})
+	mu.Lock()
+	afterEchoCount := len(sentBodies)
+	mu.Unlock()
+	if afterEchoCount != 0 {
+		t.Fatalf("expected GUID echo of Matrix OK not to emit a new Matrix message, got %v", sentBodies)
+	}
+
+	// 4. Independent "OK" sent from Messages with a different GUID -> MUST be bridged to Matrix.
+	portal.HandleiMessage(&imessage.Message{
+		GUID:     "bb-messages-ok-new",
+		ChatGUID: portal.GUID,
+		IsFromMe: true,
+		ItemType: imessage.ItemTypeMessage,
+		Text:     "OK",
+		Time:     time.Now(),
+	})
+	mu.Lock()
+	gotBodies := append([]string(nil), sentBodies...)
+	mu.Unlock()
+	if len(gotBodies) != 1 || gotBodies[0] != "OK" {
+		t.Fatalf("expected independent Messages \"OK\" to be bridged to Matrix, got sentBodies=%v", gotBodies)
+	}
+	dbOK2 := db.Message.GetByGUID(portal.GUID, "bb-messages-ok-new", 0)
+	if dbOK2 == nil || dbOK2.MXID == "" || dbOK2.MXID == "$evt-ok-matrix" {
+		t.Fatalf("expected distinct DB mapping for independent Messages OK, got %+v", dbOK2)
+	}
+}
+
+func TestForwardBackfillReactionOnlyBatch(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:forward_backfill_reaction_only_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	type sentReaction struct {
+		EventID string
+		Target  string
+		Key     string
+		RelType string
+	}
+	var (
+		mu            sync.Mutex
+		sentReactions []sentReaction
+		nextEvtID     int
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.reaction/") {
+			var payload struct {
+				RelatesTo struct {
+					EventID string `json:"event_id"`
+					Key     string `json:"key"`
+					RelType string `json:"rel_type"`
+				} `json:"m.relates_to"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			nextEvtID++
+			evtID := fmt.Sprintf("$react-%d", nextEvtID)
+			sentReactions = append(sentReactions, sentReaction{
+				EventID: evtID,
+				Target:  payload.RelatesTo.EventID,
+				Key:     payload.RelatesTo.Key,
+				RelType: payload.RelatesTo.RelType,
+			})
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, roomID id.RoomID) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		as.StateStore.MarkRegistered(mxid)
+		as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		return intent
+	}
+
+	roomID := id.RoomID("!backfill-reaction-only:example.com")
+	sender := imessage.ParseIdentifier("iMessage;-;+15558881111")
+	targetTime := time.Now().Add(-2 * time.Minute)
+
+	fakeIM := &fakeTestIMAPI{
+		backfillMessages: []*imessage.Message{
+			{
+				GUID:     "target-msg-1",
+				ChatGUID: "iMessage;-;+15558881111",
+				Sender:   sender,
+				ItemType: imessage.ItemTypeMessage,
+				Text:     "already bridged target",
+				Time:     targetTime,
+			},
+			{
+				GUID:     "tapback-unseen-1",
+				ChatGUID: "iMessage;-;+15558881111",
+				Sender:   sender,
+				ItemType: imessage.ItemTypeMessage,
+				Time:     targetTime.Add(30 * time.Second),
+				Tapback: &imessage.Tapback{
+					TargetGUID: "target-msg-1",
+					TargetPart: 0,
+					Type:       imessage.TapbackLove,
+				},
+			},
+		},
+	}
+
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		DB:            db,
+		IM:            fakeIM,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:             "@me:example.com",
+				UsernameTemplate: "imessage_{{.}}",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = makeIntent("@bot:example.com", roomID)
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:   &database.User{MXID: "@me:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	portal := br.GetPortalByGUID("iMessage;-;+15558881111")
+	portal.MXID = roomID
+	portal.Update(nil)
+	br.portalsByMXID[portal.MXID] = portal
+
+	puppetMXID := id.UserID("@imessage_15558881111:example.com")
+	br.puppets["+15558881111"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15558881111", Displayname: "Friend"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: makeIntent(puppetMXID, roomID),
+	}
+
+	// Seed the stored target message in DB.
+	storedTarget := db.Message.New()
+	storedTarget.PortalGUID = portal.GUID
+	storedTarget.GUID = "target-msg-1"
+	storedTarget.Part = 0
+	storedTarget.MXID = "$target-evt-1"
+	storedTarget.SenderGUID = sender.String()
+	storedTarget.Timestamp = targetTime.UnixMilli()
+	storedTarget.Insert(nil)
+
+	// 1. Forward-backfill batch where ordinary message is already stored and only unseen tapback remains.
+	portal.forwardBackfill()
+
+	mu.Lock()
+	gotAfterFirst := append([]sentReaction(nil), sentReactions...)
+	mu.Unlock()
+	if len(gotAfterFirst) != 1 {
+		t.Fatalf("expected 1 Matrix reaction from reaction-only forward backfill, got %d: %+v", len(gotAfterFirst), gotAfterFirst)
+	}
+	if gotAfterFirst[0].Target != "$target-evt-1" || gotAfterFirst[0].RelType != string(event.RelAnnotation) || gotAfterFirst[0].Key != imessage.TapbackLove.Emoji() {
+		t.Fatalf("unexpected reaction event payload: %+v", gotAfterFirst[0])
+	}
+	storedTapback := db.Tapback.GetByTapbackGUID(portal.GUID, "tapback-unseen-1")
+	if storedTapback == nil || storedTapback.MessageGUID != "target-msg-1" || storedTapback.MXID != id.EventID(gotAfterFirst[0].EventID) {
+		t.Fatalf("expected stored tapback mapping for tapback-unseen-1, got %+v", storedTapback)
+	}
+
+	// 2. Repeat the exact same forward-backfill batch -> room must still contain exactly one reaction.
+	portal.forwardBackfill()
+
+	mu.Lock()
+	gotAfterRepeat := append([]sentReaction(nil), sentReactions...)
+	mu.Unlock()
+	if len(gotAfterRepeat) != 1 {
+		t.Fatalf("expected repeated reaction-only backfill to remain idempotent (1 reaction), got %d: %+v", len(gotAfterRepeat), gotAfterRepeat)
+	}
+}

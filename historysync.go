@@ -165,6 +165,9 @@ func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Ev
 		}
 
 		intent := portal.getIntentForMessage(msg, nil)
+		if intent == nil {
+			continue
+		}
 		converted := portal.convertiMessage(msg, intent)
 		for index, conv := range converted {
 			evt := &event.Event{
@@ -208,6 +211,9 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 		}
 
 		intent := portal.getIntentForMessage(msg, nil)
+		if intent == nil {
+			continue
+		}
 		dbMessage := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Tapback.TargetGUID, msg.Tapback.TargetPart)
 		if dbMessage == nil {
 			//TODO BUG: This occurs when trying to find the target reaction for a rich link, related to #183
@@ -290,15 +296,13 @@ func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Messa
 		return false
 	}
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(messages), len(events))
-	if len(events) == 0 {
-		return true
+	if len(events) > 0 {
+		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
+		if sendErr != nil {
+			return false
+		}
+		portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
 	}
-
-	eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
-	if sendErr != nil {
-		return false
-	}
-	portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
 
 	//We have to process tapbacks after all other messages because we need texts in the DB in order to target them
 	events, metas, metaIndexes, isRead, err = portal.convertTapbacks(validMessages)
@@ -307,15 +311,13 @@ func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Messa
 		return false
 	}
 	portal.log.Debugfln("Converted %d messages into %d tapbacks events to backfill", len(messages), len(events))
-	if len(events) == 0 {
-		return true
+	if len(events) > 0 {
+		eventIDs, sendErr := portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
+		if sendErr != nil {
+			return false
+		}
+		portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
 	}
-
-	eventIDs, sendErr = portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
-	if sendErr != nil {
-		return false
-	}
-	portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
 
 	portal.log.Infofln("Finished backfill %s", backfillID)
 	return true
@@ -373,9 +375,9 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 			}
 			eventIDs[i] = resp.EventID
 		}
-		if (isRead || markAsRead) && portal.bridge.user.DoublePuppetIntent != nil {
+		if dpIntent := portal.bridge.user.getDoublePuppetIntent(); (isRead || markAsRead) && dpIntent != nil {
 			lastReadEvent := eventIDs[len(eventIDs)-1]
-			err := portal.markRead(portal.bridge.user.DoublePuppetIntent, lastReadEvent, time.Time{})
+			err := portal.markRead(dpIntent, lastReadEvent, time.Time{})
 			if err != nil {
 				portal.log.Warnfln("Failed to mark %s as read with double puppet: %v", lastReadEvent, err)
 			}

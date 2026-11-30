@@ -78,6 +78,11 @@ type Message struct {
 	Metadata MessageMetadata `json:"metadata,omitempty"`
 
 	ThreadID string `json:"thread_id,omitempty"`
+
+	// BridgeOperationID optionally identifies this specific queued message
+	// delivery for connectors that track multiple in-flight operations sharing
+	// the same GUID (such as an original message followed by an edit or retraction).
+	BridgeOperationID uint64 `json:"-"`
 }
 
 type MessageMetadata = map[string]interface{}
