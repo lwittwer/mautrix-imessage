@@ -1924,6 +1924,22 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
+	if filename == "" {
+		filename = "file"
+	}
+	detectedMime := mimetype.Detect(data)
+	mimeType := detectedMime.String()
+	if filepath.Ext(filename) == "" {
+		ext := detectedMime.Extension()
+		if ext == ".oga" {
+			ext = ".ogg"
+		}
+		if ext != "" &&
+			(strings.HasPrefix(mimeType, "video/") || strings.HasPrefix(mimeType, "image/") || strings.HasPrefix(mimeType, "audio/")) {
+			filename += ext
+		}
+	}
+
 	var dir, filePath string
 	dir, filePath, err = imessage.SendFilePrepare(filename, data)
 	if err != nil {
@@ -1931,7 +1947,6 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		return
 	}
 	defer portal.bridge.IM.SendFileCleanup(dir)
-	mimeType := mimetype.Detect(data).String()
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
@@ -2574,7 +2589,7 @@ func (portal *Portal) addSourceMetadata(msg *imessage.Message, to map[string]any
 func (portal *Portal) convertiMessage(msg *imessage.Message, intent *appservice.IntentAPI) []*ConvertedMessage {
 	attachments := portal.convertIMAttachments(msg, intent)
 	text := portal.convertIMText(msg)
-	if text != nil && len(attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage {
+	if text != nil && len(attachments) == 1 && portal.bridge.Config.Bridge.CaptionInMessage && attachments[0].Content.MsgType != event.MsgNotice {
 		attach := attachments[0].Content
 		attach.FileName = attach.Body
 		attach.Body = text.Content.Body
