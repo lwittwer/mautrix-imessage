@@ -409,18 +409,15 @@ func (puppet *Puppet) UpdateContactInfo() bool {
 }
 
 func (puppet *Puppet) SyncWithContact(contact *imessage.Contact) {
-	nameUpdated := puppet.UpdateName(contact)
-	avatarUpdated := puppet.UpdateAvatar(contact)
+	puppet.syncWithContact(contact)
+}
+
+func (puppet *Puppet) syncWithContact(contact *imessage.Contact) (nameUpdated, avatarUpdated bool) {
+	nameUpdated = puppet.UpdateName(contact)
+	avatarUpdated = puppet.UpdateAvatar(contact)
 	contactInfoUpdated := puppet.UpdateContactInfo()
 	if nameUpdated || avatarUpdated || contactInfoUpdated {
 		puppet.Update()
 	}
-	if contact != nil {
-		if !nameUpdated && puppet.Displayname != "" {
-			go puppet.updatePortalNameValue(puppet.Displayname)
-		}
-		if !avatarUpdated && !puppet.AvatarURL.IsEmpty() {
-			go puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
-		}
-	}
+	return nameUpdated, avatarUpdated
 }

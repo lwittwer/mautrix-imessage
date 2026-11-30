@@ -668,8 +668,8 @@ func (br *IMBridge) Start() {
 	go br.IPC.Loop()
 
 	go func() {
-		br.syncBlueBubblesContactProfiles()
 		br.StartupSync()
+		br.syncBlueBubblesContactProfiles()
 	}()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()

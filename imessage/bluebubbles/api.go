@@ -2215,10 +2215,12 @@ func (bb *blueBubbles) RefreshContactList() error {
 
 	bb.contactsLock.Lock()
 	defer bb.contactsLock.Unlock()
+	// Intentionally retain a non-empty cache when BlueBubbles returns zero
+	// contacts. This guards against transient macOS Contacts permission outages
+	// at the trade-off that a legitimately emptied contact list won't replace
+	// the cache until restart. Callers log the returned error.
 	if len(contactResponse.Data) == 0 && len(bb.contacts) > 0 {
-		err := errors.New("BlueBubbles returned empty contact list, retaining cached contacts")
-		bb.log.Warn().Int("cachedCount", len(bb.contacts)).Msg(err.Error())
-		return err
+		return fmt.Errorf("BlueBubbles returned empty contact list, retaining %d cached contacts", len(bb.contacts))
 	}
 	bb.contacts = contactResponse.Data
 	bb.contactsLastRefresh = time.Now()

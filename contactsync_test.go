@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/sqlstatestore"
 
 	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/database"
@@ -130,9 +131,16 @@ func newContactSyncTestBridge(t *testing.T, db *database.Database, platform, hom
 		puppets:       make(map[string]*Puppet),
 		user:          &User{User: &database.User{MXID: "@me:example.com"}},
 	}
+	stateStore := sqlstatestore.NewSQLStateStore(db.Database, dbutil.NoopLogger, true)
+	if err := stateStore.Upgrade(); err != nil {
+		t.Fatalf("state store upgrade failed: %v", err)
+	}
+	as.StateStore = stateStore
+
 	br.Log = log.DefaultLogger
 	br.ZLog = &zlog
 	br.Bridge.Config.Bridge = &br.Config.Bridge
+	br.StateStore = stateStore
 	br.AS = as
 	br.Bot = as.BotIntent()
 	br.user.bridge = br
@@ -283,7 +291,12 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 	}))
 	defer mxSrv.Close()
 
-	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, &fakeContactSyncIMAPI{})
+	imAPI := &fakeContactSyncIMAPI{
+		contacts: map[string]*imessage.Contact{
+			"+15553334444": {FirstName: "New", LastName: "Name"},
+		},
+	}
+	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
 
 	// Empty displayname and empty avatar must skip without calling Matrix.
 	insertDBPuppet(db, "+15553334444", "", id.ContentURI{})
@@ -323,17 +336,78 @@ func TestPuppetUpdatePortalMetaSkipsEmptyAndPreservesDBOnFailure(t *testing.T) {
 		t.Fatalf("expected DB portal metadata to remain unchanged on failure, got name=%q avatar=%q", reloaded.Name, reloaded.AvatarURL)
 	}
 
-	// Once homeserver recovers, SyncWithContact with unchanged puppet fields reconciles the DM room!
+	// Once homeserver recovers, syncBlueBubblesContactProfiles reconciles the DM
+	// room synchronously even though the puppet's own fields didn't change.
 	failWrites.Store(false)
-	puppet.SyncWithContact(&imessage.Contact{FirstName: "New", LastName: "Name"})
+	br.syncBlueBubblesContactProfiles()
 
-	waitUntil(t, 2*time.Second, func() bool {
-		reloaded = db.Portal.GetByGUID("iMessage;-;+15553334444")
-		return reloaded.Name == "New Name" && reloaded.AvatarURL == newAvatar
-	}, "expected DM portal metadata to reconcile after recovery")
+	reloaded = db.Portal.GetByGUID("iMessage;-;+15553334444")
+	if reloaded.Name != "New Name" || reloaded.AvatarURL != newAvatar {
+		t.Fatalf("expected DM portal metadata to reconcile synchronously after recovery, got name=%q avatar=%q", reloaded.Name, reloaded.AvatarURL)
+	}
 
 	if nameAttempts.Load() != 2 || avatarAttempts.Load() != 2 {
 		t.Fatalf("expected exactly 1 retry attempt each after recovery, got name=%d avatar=%d", nameAttempts.Load(), avatarAttempts.Load())
+	}
+}
+
+func TestCreateMatrixRoomDMNoRaceOrRedundantMetaUpdates(t *testing.T) {
+	db := newContactSyncTestDB(t)
+
+	var roomNameCalls atomic.Int32
+	var roomAvatarCalls atomic.Int32
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/createRoom"):
+			_, _ = w.Write([]byte(`{"room_id":"!created-dm:example.com"}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/m.room.name"):
+			roomNameCalls.Add(1)
+			_, _ = w.Write([]byte(`{"event_id":"$rn"}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/m.room.avatar"):
+			roomAvatarCalls.Add(1)
+			_, _ = w.Write([]byte(`{"event_id":"$ra"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/displayname"):
+			_, _ = w.Write([]byte(`{"displayname":"Alice"}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/displayname"):
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/avatar_url"):
+			_, _ = w.Write([]byte(`{"avatar_url":"mxc://example.com/alice"}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/avatar_url"):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(r.URL.Path, "/register"):
+			_, _ = w.Write([]byte(`{"user_id":"@ok:example.com"}`))
+		default:
+			_, _ = w.Write([]byte(`{"event_id":"$ok"}`))
+		}
+	}))
+	defer mxSrv.Close()
+
+	imAPI := &fakeContactSyncIMAPI{
+		contacts: map[string]*imessage.Contact{
+			"+15558881234": {FirstName: "Alice"},
+		},
+	}
+	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+
+	avatarURI, _ := id.ParseContentURI("mxc://example.com/alice")
+	insertDBPuppet(db, "+15558881234", "Alice", avatarURI)
+	puppet := br.GetPuppetByLocalID("+15558881234")
+	br.AS.StateStore.MarkRegistered(puppet.MXID)
+
+	portal := br.GetPortalByGUID("iMessage;-;+15558881234")
+	if err := portal.CreateMatrixRoom(nil, nil); err != nil {
+		t.Fatalf("CreateMatrixRoom failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if portal.MXID != "!created-dm:example.com" {
+		t.Fatalf("expected created room ID, got %q", portal.MXID)
+	}
+	if portal.Name != "Alice" || portal.AvatarURL != avatarURI {
+		t.Fatalf("expected portal metadata from puppet, got name=%q avatar=%q", portal.Name, portal.AvatarURL)
+	}
+	if roomNameCalls.Load() != 0 || roomAvatarCalls.Load() != 0 {
+		t.Fatalf("expected zero redundant SetRoomName/SetRoomAvatar calls during CreateMatrixRoom, got name=%d avatar=%d", roomNameCalls.Load(), roomAvatarCalls.Load())
 	}
 }
 
@@ -734,6 +808,10 @@ func TestSyncBlueBubblesGroupProfilesStaleNamePhotoAndExtensionPreservation(t *t
 	if !strings.Contains(logBuf.String(), `"members_updated":1`) {
 		t.Fatalf("expected summary log with members_updated=1, got:\n%s", logBuf.String())
 	}
+	cachedMember := br.AS.StateStore.GetMember("!grp1:example.com", puppet.MXID)
+	if cachedMember == nil || cachedMember.Displayname != "Alice New" || string(cachedMember.AvatarURL) != "mxc://example.com/alice-new" {
+		t.Fatalf("expected appservice StateStore member cache updated, got %+v", cachedMember)
+	}
 }
 
 func TestSyncBlueBubblesGroupProfilesMissingSourcePhotoRetainsExistingAvatar(t *testing.T) {
@@ -985,14 +1063,29 @@ func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 		t.Fatalf("expected no profile sync when RefreshContactList fails, got %d puts", mockMX.statePutCount)
 	}
 
-	// Success in RefreshContactList should sync puppet and group profile.
+	// Success in RefreshContactList should sync puppet and group profile asynchronously.
 	imAPI.refreshErr = nil
 	fnRefreshContacts(ce)
-	if mockMX.statePutCount != 1 {
-		t.Fatalf("expected refresh-contacts to reconcile group member state, got %d puts", mockMX.statePutCount)
+	waitUntil(t, 3*time.Second, func() bool {
+		replyMu.Lock()
+		defer replyMu.Unlock()
+		for _, r := range replies {
+			if strings.Contains(r, "Finished reconciling contact profiles.") {
+				return true
+			}
+		}
+		return false
+	}, "expected refresh-contacts background profile reconciliation to finish")
+
+	mockMX.mu.Lock()
+	putsAfterRefresh := mockMX.statePutCount
+	joinsAfterRefresh := mockMX.joinOrInviteCnt
+	mockMX.mu.Unlock()
+	if putsAfterRefresh != 1 {
+		t.Fatalf("expected refresh-contacts to reconcile group member state, got %d puts", putsAfterRefresh)
 	}
-	if mockMX.joinOrInviteCnt != 0 {
-		t.Fatalf("expected refresh-contacts to make zero join/invite calls, got %d", mockMX.joinOrInviteCnt)
+	if joinsAfterRefresh != 0 {
+		t.Fatalf("expected refresh-contacts to make zero join/invite calls, got %d", joinsAfterRefresh)
 	}
 	if reloaded := db.Puppet.Get("+15557777777"); reloaded.Displayname != "Frank" {
 		t.Fatalf("expected puppet displayname updated to Frank, got %q", reloaded.Displayname)
@@ -1010,17 +1103,21 @@ func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 		return !br.syncInProgress.Load()
 	}, "expected fnSync goroutine to finish")
 
-	if mockMX.statePutCount != 2 {
-		t.Fatalf("expected sync command to reconcile group member state to Franklin, got %d puts", mockMX.statePutCount)
+	mockMX.mu.Lock()
+	putsAfterSync := mockMX.statePutCount
+	lastPutName := mockMX.lastPutBody["displayname"]
+	mockMX.mu.Unlock()
+	if putsAfterSync != 2 {
+		t.Fatalf("expected sync command to reconcile group member state to Franklin, got %d puts", putsAfterSync)
 	}
-	if mockMX.lastPutBody["displayname"] != "Franklin" {
-		t.Fatalf("expected group member displayname updated to Franklin, got %v", mockMX.lastPutBody["displayname"])
+	if lastPutName != "Franklin" {
+		t.Fatalf("expected group member displayname updated to Franklin, got %v", lastPutName)
 	}
 
 	replyMu.Lock()
 	defer replyMu.Unlock()
 	joinedReplies := strings.Join(replies, "\n")
-	for _, want := range []string{"Failed to refresh contacts", "Contacts list updated!", fmt.Sprintf("Attempted sync for %d portal rooms.", 1)} {
+	for _, want := range []string{"Failed to refresh contacts", "Contacts list updated!", "Finished reconciling contact profiles.", fmt.Sprintf("Attempted sync for %d portal rooms.", 1)} {
 		if !strings.Contains(joinedReplies, want) {
 			t.Fatalf("expected command replies to contain %q, got:\n%s", want, joinedReplies)
 		}

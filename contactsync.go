@@ -62,7 +62,16 @@ func (br *IMBridge) syncBlueBubblesContactProfiles() {
 				puppet.log.Warnln("Failed to ensure registered during contact profile sync:", err)
 			}
 		}
-		puppet.SyncWithContact(contact)
+		nameUpdated, avatarUpdated := puppet.syncWithContact(contact)
+		// Reconcile existing DM room metadata synchronously even when the puppet's
+		// own fields didn't change (avoiding duplicate updates when UpdateName or
+		// UpdateAvatar already triggered one).
+		if !nameUpdated && puppet.Displayname != "" {
+			puppet.updatePortalNameValue(puppet.Displayname)
+		}
+		if !avatarUpdated && !puppet.AvatarURL.IsEmpty() {
+			puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
+		}
 		matched = append(matched, puppet)
 	}
 
@@ -228,11 +237,7 @@ func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) groupProfil
 			verifiedName, _ := verifyState["displayname"].(string)
 			verifiedAvatar, _ := verifyState["avatar_url"].(string)
 
-			nameMatched := desiredName == "" || verifiedName == targetName
-			avatarMatched := (desiredAvatar == "" && (currentAvatar == "" || verifiedAvatar == currentAvatar)) ||
-				(desiredAvatar != "" && verifiedAvatar == targetAvatar)
-
-			if verifiedMembership != string(event.MembershipJoin) || !nameMatched || !avatarMatched {
+			if verifiedMembership != string(event.MembershipJoin) || verifiedName != targetName || verifiedAvatar != targetAvatar {
 				stats.ReadbackMismatches++
 				stats.MembersFailed++
 				if br.ZLog != nil {
@@ -248,6 +253,14 @@ func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) groupProfil
 						Msg("Group member profile state readback mismatch after update")
 				}
 				continue
+			}
+
+			if br.AS != nil && br.AS.StateStore != nil {
+				br.AS.StateStore.SetMember(portal.MXID, userID, &event.MemberEventContent{
+					Membership:  event.MembershipJoin,
+					Displayname: verifiedName,
+					AvatarURL:   id.ContentURIString(verifiedAvatar),
+				})
 			}
 
 			stats.MembersUpdated++
