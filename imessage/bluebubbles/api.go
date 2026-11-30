@@ -48,8 +48,8 @@ const (
 
 	defaultHTTPTimeout            = 30 * time.Second
 	defaultProbeHTTPTimeout       = 5 * time.Second
-	defaultReadReceiptTimeout     = 5 * time.Second
-	defaultReadReceiptMaxQueueAge = 30 * time.Second
+	defaultReadReceiptTimeout     = 15 * time.Second
+	defaultReadReceiptMaxQueueAge = 60 * time.Second
 	readReceiptQueueSize          = 32
 	maxReadReceiptResponseBytes   = 16 * 1024
 	defaultSendHTTPTimeout        = 2 * time.Minute
