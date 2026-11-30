@@ -193,7 +193,7 @@ func (puppet *Puppet) UpdateNameDirect(name string) bool {
 		err := puppet.Intent.SetDisplayName(newName)
 		if err == nil {
 			puppet.Displayname = newName
-			go puppet.updatePortalName()
+			go puppet.updatePortalNameValue(newName)
 			return true
 		} else {
 			puppet.log.Warnln("Failed to set display name:", err)
@@ -210,7 +210,7 @@ func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
 }
 
 func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
-	if avatar == nil {
+	if len(avatar) == 0 {
 		return false
 	}
 	avatarHash := sha256.Sum256(avatar)
@@ -229,15 +229,23 @@ func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
 }
 
 func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
-	puppet.AvatarURL = mxc
-	err := puppet.Intent.SetAvatarURL(puppet.AvatarURL)
+	err := puppet.Intent.SetAvatarURL(mxc)
 	if err != nil {
 		puppet.AvatarHash = nil
 		puppet.log.Warnln("Failed to set avatar:", err)
 		return false
 	}
-	go puppet.updatePortalAvatar()
+	puppet.AvatarURL = mxc
+	go puppet.updatePortalAvatarValue(mxc, copyAvatarHash(puppet.AvatarHash))
 	return true
+}
+
+func copyAvatarHash(hash *[32]byte) *[32]byte {
+	if hash == nil {
+		return nil
+	}
+	copied := *hash
+	return &copied
 }
 
 func applyMeta(portal *Portal, meta func(portal *Portal)) {
@@ -250,36 +258,64 @@ func applyMeta(portal *Portal, meta func(portal *Portal)) {
 }
 
 func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal)) {
+	seen := make(map[*Portal]bool)
 	for _, service := range []string{"iMessage", "SMS", "RCS", "any"} {
 		chatID := imessage.Identifier{Service: service, LocalID: puppet.ID}.String()
-		applyMeta(puppet.bridge.GetPortalByGUIDIfExists(chatID), meta)
+		portal := puppet.bridge.GetPortalByGUIDIfExists(chatID)
+		if portal == nil || seen[portal] {
+			continue
+		}
+		seen[portal] = true
+		applyMeta(portal, meta)
 	}
 }
 
 func (puppet *Puppet) updatePortalAvatar() {
+	puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
+}
+
+func (puppet *Puppet) updatePortalAvatarValue(avatarURL id.ContentURI, avatarHash *[32]byte) {
+	if avatarURL.IsEmpty() {
+		return
+	}
 	puppet.updatePortalMeta(func(portal *Portal) {
+		if portal.AvatarURL == avatarURL {
+			return
+		}
 		if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
-			_, err := portal.MainIntent().SetRoomAvatar(portal.MXID, puppet.AvatarURL)
+			_, err := portal.MainIntent().SetRoomAvatar(portal.MXID, avatarURL)
 			if err != nil {
 				portal.log.Warnln("Failed to set avatar:", err)
+				return
 			}
 		}
-		portal.AvatarURL = puppet.AvatarURL
-		portal.AvatarHash = puppet.AvatarHash
+		portal.AvatarURL = avatarURL
+		portal.AvatarHash = copyAvatarHash(avatarHash)
 		portal.Update(nil)
 		portal.UpdateBridgeInfo()
 	})
 }
 
 func (puppet *Puppet) updatePortalName() {
+	puppet.updatePortalNameValue(puppet.Displayname)
+}
+
+func (puppet *Puppet) updatePortalNameValue(displayname string) {
+	if displayname == "" {
+		return
+	}
 	puppet.updatePortalMeta(func(portal *Portal) {
+		if portal.Name == displayname {
+			return
+		}
 		if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
-			_, err := portal.MainIntent().SetRoomName(portal.MXID, puppet.Displayname)
+			_, err := portal.MainIntent().SetRoomName(portal.MXID, displayname)
 			if err != nil {
 				portal.log.Warnln("Failed to set name:", err)
+				return
 			}
 		}
-		portal.Name = puppet.Displayname
+		portal.Name = displayname
 		portal.Update(nil)
 		portal.UpdateBridgeInfo()
 	})
@@ -373,11 +409,15 @@ func (puppet *Puppet) UpdateContactInfo() bool {
 }
 
 func (puppet *Puppet) SyncWithContact(contact *imessage.Contact) {
-	update := false
-	update = puppet.UpdateName(contact) || update
-	update = puppet.UpdateAvatar(contact) || update
-	update = puppet.UpdateContactInfo() || update
-	if update {
+	puppet.syncWithContact(contact)
+}
+
+func (puppet *Puppet) syncWithContact(contact *imessage.Contact) (nameUpdated, avatarUpdated bool) {
+	nameUpdated = puppet.UpdateName(contact)
+	avatarUpdated = puppet.UpdateAvatar(contact)
+	contactInfoUpdated := puppet.UpdateContactInfo()
+	if nameUpdated || avatarUpdated || contactInfoUpdated {
 		puppet.Update()
 	}
+	return nameUpdated, avatarUpdated
 }

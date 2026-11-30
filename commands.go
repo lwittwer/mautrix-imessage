@@ -189,9 +189,17 @@ func fnRefreshContacts(ce *WrappedCommandEvent) {
 	err := ce.Bridge.IM.RefreshContactList()
 	if err != nil {
 		ce.Reply("Failed to refresh contacts: %s", err)
-	} else {
-		ce.Reply("Contacts list updated!")
+		return
 	}
+	if ce.Bridge.Config.IMessage.Platform == "bluebubbles" {
+		ce.Reply("Contacts list updated! Reconciling puppet and group profiles in the background…")
+		go func() {
+			ce.Bridge.syncBlueBubblesContactProfiles()
+			ce.Reply("Finished reconciling contact profiles.")
+		}()
+		return
+	}
+	ce.Reply("Contacts list updated!")
 }
 
 var cmdCreateGroup = &commands.FullHandler{
@@ -331,6 +339,8 @@ func fnSync(ce *WrappedCommandEvent) {
 		} else {
 			contactStatus = "Contact list refreshed."
 		}
+
+		ce.Bridge.syncBlueBubblesContactProfiles()
 
 		portals := ce.Bridge.GetAllPortals()
 		attempted := 0

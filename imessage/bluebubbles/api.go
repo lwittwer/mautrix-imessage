@@ -112,6 +112,7 @@ type blueBubbles struct {
 	messageStatusChan  chan *imessage.SendMessageStatus
 	backfillTaskChan   chan *imessage.BackfillTask
 
+	contactsRefreshLock    sync.Mutex
 	contactsLock           sync.RWMutex
 	contactsLastRefresh    time.Time
 	contacts               []Contact
@@ -525,7 +526,12 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 	bb.sendBridgeState("CONNECTED", "", "")
 
 	go bb.wsLoop()
-	go bb.contactRefreshLoop()
+	// Skip the connector's own hourly contact refresh ticker when bridge-level
+	// PeriodicSync is enabled, since PeriodicSync already calls
+	// RefreshContactList() and reconciles contact profiles on the same cadence.
+	if cfg, ok := bb.bridge.(imessage.PeriodicSyncConfig); !ok || !cfg.IsPeriodicSyncEnabled() {
+		go bb.contactRefreshLoop()
+	}
 	go bb.editKVCleanupLoop()
 	go bb.readReceiptLoop()
 
@@ -2205,7 +2211,7 @@ func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact
 
 	contact := bb.matchHandleToContact(identifier)
 
-	bb.log.Trace().Str("identifier", identifier).Interface("contact", contact).Msg("GetContactInfo: found a contact")
+	bb.log.Trace().Str("identifier", identifier).Bool("matched", contact != nil).Msg("GetContactInfo: lookup result")
 
 	if contact != nil {
 		resp, _ = bb.convertBBContactToiMessageContact(contact)
@@ -2235,6 +2241,9 @@ func (bb *blueBubbles) GetContactList() (resp []*imessage.Contact, err error) {
 func (bb *blueBubbles) RefreshContactList() error {
 	bb.log.Trace().Msg("refreshContactsList")
 
+	bb.contactsRefreshLock.Lock()
+	defer bb.contactsRefreshLock.Unlock()
+
 	var contactResponse ContactResponse
 
 	err := bb.apiGet("/api/v1/contact", map[string]string{
@@ -2245,9 +2254,16 @@ func (bb *blueBubbles) RefreshContactList() error {
 	}
 
 	bb.contactsLock.Lock()
+	defer bb.contactsLock.Unlock()
+	// Intentionally retain a non-empty cache when BlueBubbles returns zero
+	// contacts. This guards against transient macOS Contacts permission outages
+	// at the trade-off that a legitimately emptied contact list won't replace
+	// the cache until restart. Callers log the returned error.
+	if len(contactResponse.Data) == 0 && len(bb.contacts) > 0 {
+		return fmt.Errorf("BlueBubbles returned empty contact list, retaining %d cached contacts", len(bb.contacts))
+	}
 	bb.contacts = contactResponse.Data
 	bb.contactsLastRefresh = time.Now()
-	bb.contactsLock.Unlock()
 
 	return nil
 }
