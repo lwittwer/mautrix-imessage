@@ -2686,3 +2686,259 @@ func TestForwardBackfillReactionOnlyBatch(t *testing.T) {
 		t.Fatalf("expected repeated reaction-only backfill to remain idempotent (1 reaction), got %d: %+v", len(gotAfterRepeat), gotAfterRepeat)
 	}
 }
+
+func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:forward_backfill_replace_reaction_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	type sentReaction struct {
+		EventID string
+		Target  string
+		Key     string
+	}
+	var (
+		mu            sync.Mutex
+		sentReactions []sentReaction
+		redactedIDs   []string
+		nextEvtID     int
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.reaction/") {
+			var payload struct {
+				RelatesTo struct {
+					EventID string `json:"event_id"`
+					Key     string `json:"key"`
+				} `json:"m.relates_to"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			nextEvtID++
+			evtID := fmt.Sprintf("$react-%d", nextEvtID)
+			sentReactions = append(sentReactions, sentReaction{
+				EventID: evtID,
+				Target:  payload.RelatesTo.EventID,
+				Key:     payload.RelatesTo.Key,
+			})
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/") {
+			// Path format: /_matrix/client/v3/rooms/<room>/redact/<eventID>/<txnID>
+			parts := strings.Split(r.URL.Path, "/redact/")
+			if len(parts) == 2 {
+				evAndTxn := strings.SplitN(parts[1], "/", 2)
+				mu.Lock()
+				redactedIDs = append(redactedIDs, evAndTxn[0])
+				nextEvtID++
+				evtID := fmt.Sprintf("$redact-%d", nextEvtID)
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, roomID id.RoomID) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		as.StateStore.MarkRegistered(mxid)
+		as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		return intent
+	}
+
+	roomID := id.RoomID("!backfill-replace-reaction:example.com")
+	sender := imessage.ParseIdentifier("iMessage;-;+15558882222")
+	targetTime := time.Now().Add(-3 * time.Minute)
+
+	fakeIM := &fakeTestIMAPI{}
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		DB:            db,
+		IM:            fakeIM,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:             "@me:example.com",
+				UsernameTemplate: "imessage_{{.}}",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = makeIntent("@bot:example.com", roomID)
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:   &database.User{MXID: "@me:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	portal := br.GetPortalByGUID("iMessage;-;+15558882222")
+	portal.MXID = roomID
+	portal.Update(nil)
+	br.portalsByMXID[portal.MXID] = portal
+
+	puppetMXID := id.UserID("@imessage_15558882222:example.com")
+	br.puppets["+15558882222"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15558882222", Displayname: "Friend"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: makeIntent(puppetMXID, roomID),
+	}
+
+	storedTarget := db.Message.New()
+	storedTarget.PortalGUID = portal.GUID
+	storedTarget.GUID = "target-replace-1"
+	storedTarget.Part = 0
+	storedTarget.MXID = "$target-replace-evt-1"
+	storedTarget.SenderGUID = sender.String()
+	storedTarget.Timestamp = targetTime.UnixMilli()
+	storedTarget.Insert(nil)
+
+	// 1. Backfill initial ❤️ reaction.
+	fakeIM.backfillMessages = []*imessage.Message{
+		{
+			GUID:     "tapback-love-1",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(10 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-1",
+				TargetPart: 0,
+				Type:       imessage.TapbackLove,
+			},
+		},
+	}
+	portal.forwardBackfill()
+
+	mu.Lock()
+	if len(sentReactions) != 1 || sentReactions[0].Key != imessage.TapbackLove.Emoji() {
+		mu.Unlock()
+		t.Fatalf("expected 1 ❤️ reaction after first backfill, got %+v", sentReactions)
+	}
+	loveEventID := sentReactions[0].EventID
+	mu.Unlock()
+
+	// 2. Backfill replacement 👍 reaction from the same sender on the same message.
+	fakeIM.backfillMessages = []*imessage.Message{
+		{
+			GUID:     "tapback-like-1",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(20 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-1",
+				TargetPart: 0,
+				Type:       imessage.TapbackLike,
+			},
+		},
+	}
+	portal.forwardBackfill()
+
+	mu.Lock()
+	afterReplaceReactions := append([]sentReaction(nil), sentReactions...)
+	afterReplaceRedacts := append([]string(nil), redactedIDs...)
+	mu.Unlock()
+	if len(afterReplaceReactions) != 2 || afterReplaceReactions[1].Key != imessage.TapbackLike.Emoji() {
+		t.Fatalf("expected 2 total reactions (❤️ then 👍), got %+v", afterReplaceReactions)
+	}
+	if len(afterReplaceRedacts) != 1 || afterReplaceRedacts[0] != loveEventID {
+		t.Fatalf("expected previous ❤️ event %q to be redacted, got redacts=%v", loveEventID, afterReplaceRedacts)
+	}
+	updated := db.Tapback.GetByGUID(portal.GUID, "target-replace-1", 0, sender.String())
+	if updated == nil || updated.GUID != "tapback-like-1" || updated.Type != imessage.TapbackLike || updated.MXID != id.EventID(afterReplaceReactions[1].EventID) {
+		t.Fatalf("expected DB tapback mapping updated to 👍, got %+v", updated)
+	}
+
+	// 3. Replay the exact 👍 batch: must send NO additional reaction or redaction.
+	portal.forwardBackfill()
+
+	mu.Lock()
+	afterReplayReactions := len(sentReactions)
+	afterReplayRedacts := len(redactedIDs)
+	mu.Unlock()
+	if afterReplayReactions != 2 || afterReplayRedacts != 1 {
+		t.Fatalf("expected replaying replacement batch to send no additional events, got reactions=%d redacts=%d", afterReplayReactions, afterReplayRedacts)
+	}
+
+	// 4. Single batch containing ❤️ followed by 👍 from the same sender collapses to 👍 only.
+	storedTarget2 := db.Message.New()
+	storedTarget2.PortalGUID = portal.GUID
+	storedTarget2.GUID = "target-replace-2"
+	storedTarget2.Part = 0
+	storedTarget2.MXID = "$target-replace-evt-2"
+	storedTarget2.SenderGUID = sender.String()
+	storedTarget2.Timestamp = targetTime.Add(30 * time.Second).UnixMilli()
+	storedTarget2.Insert(nil)
+
+	fakeIM.backfillMessages = []*imessage.Message{
+		{
+			GUID:     "tapback-samebatch-love",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(40 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-2",
+				TargetPart: 0,
+				Type:       imessage.TapbackLove,
+			},
+		},
+		{
+			GUID:     "tapback-samebatch-like",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(50 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-2",
+				TargetPart: 0,
+				Type:       imessage.TapbackLike,
+			},
+		},
+	}
+	portal.forwardBackfill()
+
+	mu.Lock()
+	finalReactions := append([]sentReaction(nil), sentReactions...)
+	mu.Unlock()
+	if len(finalReactions) != 3 || finalReactions[2].Target != "$target-replace-evt-2" || finalReactions[2].Key != imessage.TapbackLike.Emoji() {
+		t.Fatalf("expected same-batch replacement to emit only final 👍 reaction, got %+v", finalReactions)
+	}
+	stored2 := db.Tapback.GetByGUID(portal.GUID, "target-replace-2", 0, sender.String())
+	if stored2 == nil || stored2.GUID != "tapback-samebatch-like" || stored2.Type != imessage.TapbackLike {
+		t.Fatalf("expected DB tapback for target-replace-2 to store final 👍, got %+v", stored2)
+	}
+}

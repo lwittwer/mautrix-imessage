@@ -83,6 +83,11 @@ type Message struct {
 	// delivery for connectors that track multiple in-flight operations sharing
 	// the same GUID (such as an original message followed by an edit or retraction).
 	BridgeOperationID uint64 `json:"-"`
+
+	// BridgeEditTimestamp carries the connector's edit timestamp for a queued
+	// edit delivery so an exact acknowledgment can still persist it even if the
+	// connector's in-flight tracking entry expired or was evicted.
+	BridgeEditTimestamp int64 `json:"-"`
 }
 
 type MessageMetadata = map[string]interface{}

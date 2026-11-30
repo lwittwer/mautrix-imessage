@@ -1491,6 +1491,11 @@ func (bb *blueBubbles) cancelInflightOp(guid string, opID uint64) {
 func (bb *blueBubbles) enqueueIncomingMessage(msg *imessage.Message, kind inflightMessageOpKind, dateEdited int64, blockUntilCtx bool) (bool, error) {
 	opID := bb.registerInflightOp(msg.GUID, kind, dateEdited)
 	msg.BridgeOperationID = opID
+	if kind == inflightOpEdit {
+		msg.BridgeEditTimestamp = dateEdited
+	} else {
+		msg.BridgeEditTimestamp = 0
+	}
 	if blockUntilCtx {
 		select {
 		case bb.messageChan <- msg:
@@ -4216,17 +4221,13 @@ func numericOnly(s string) string {
 
 // These functions are probably not necessary
 
-func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, success bool) {
+func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbackKind inflightMessageOpKind, fallbackEditTS int64, success bool) {
 	if messageID == "" {
 		return
 	}
 	bb.editedLock.Lock()
 	bb.pruneInflightGUIDLocked(messageID, time.Now().Add(-bb.getInflightOpTTL()))
 	queue := bb.inflightOps[messageID]
-	if len(queue) == 0 {
-		bb.editedLock.Unlock()
-		return
-	}
 	idx := -1
 	if opID != 0 {
 		for i, candidate := range queue {
@@ -4235,29 +4236,50 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, success
 				break
 			}
 		}
-	} else {
+	} else if len(queue) > 0 {
 		idx = 0
 	}
-	if idx < 0 {
-		bb.editedLock.Unlock()
-		return
-	}
-	op := queue[idx]
-	if len(queue) == 1 {
-		delete(bb.inflightOps, messageID)
-	} else {
-		copy(queue[idx:], queue[idx+1:])
-		queue[len(queue)-1] = inflightMessageOp{}
-		queue = queue[:len(queue)-1]
-		if success && op.kind == inflightOpRetraction {
+
+	var op inflightMessageOp
+	if idx >= 0 {
+		op = queue[idx]
+		if len(queue) == 1 {
+			delete(bb.inflightOps, messageID)
+		} else {
+			copy(queue[idx:], queue[idx+1:])
+			queue[len(queue)-1] = inflightMessageOp{}
+			queue = queue[:len(queue)-1]
+			if success && op.kind == inflightOpRetraction {
+				for i := range queue {
+					if queue[i].id < op.id && queue[i].kind == inflightOpEdit {
+						queue[i].kind = inflightOpMessage
+						queue[i].dateEdited = 0
+					}
+				}
+			}
+			bb.inflightOps[messageID] = queue
+		}
+	} else if opID != 0 && success && fallbackKind != inflightOpMessage {
+		// Exact operation acknowledgment arrived after the tracking entry expired
+		// or was evicted under cap pressure; honor the operation metadata carried
+		// on the queued delivery itself.
+		op = inflightMessageOp{
+			id:         opID,
+			kind:       fallbackKind,
+			dateEdited: fallbackEditTS,
+		}
+		if op.kind == inflightOpRetraction && len(queue) > 0 {
 			for i := range queue {
 				if queue[i].id < op.id && queue[i].kind == inflightOpEdit {
 					queue[i].kind = inflightOpMessage
 					queue[i].dateEdited = 0
 				}
 			}
+			bb.inflightOps[messageID] = queue
 		}
-		bb.inflightOps[messageID] = queue
+	} else {
+		bb.editedLock.Unlock()
+		return
 	}
 	if success && op.kind == inflightOpRetraction {
 		delete(bb.lastEdited, messageID)
@@ -4279,11 +4301,19 @@ func (bb *blueBubbles) SendMessageOperationBridgeResult(msg *imessage.Message, e
 	if msg == nil || msg.GUID == "" {
 		return
 	}
-	bb.completeInflightOp(msg.GUID, msg.BridgeOperationID, success)
+	fallbackKind := inflightOpMessage
+	var fallbackEditTS int64
+	if msg.IsRetracted {
+		fallbackKind = inflightOpRetraction
+	} else if msg.BridgeEditTimestamp > 0 {
+		fallbackKind = inflightOpEdit
+		fallbackEditTS = msg.BridgeEditTimestamp
+	}
+	bb.completeInflightOp(msg.GUID, msg.BridgeOperationID, fallbackKind, fallbackEditTS, success)
 }
 
 func (bb *blueBubbles) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
-	bb.completeInflightOp(messageID, 0, success)
+	bb.completeInflightOp(messageID, 0, inflightOpMessage, 0, success)
 }
 func (bb *blueBubbles) SendBackfillResult(chatID, backfillID string, success bool, idMap map[string][]id.EventID) {
 }

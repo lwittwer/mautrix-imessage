@@ -4182,3 +4182,133 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 		t.Fatalf("expected live edit preserved and oldest 2 plain entries evicted: edit=%v b0=%v b1=%v", hasBatchEdit, hasOldest0, hasOldest1)
 	}
 }
+
+func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	baseMs := time.Now().Add(-20 * time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. Age a queued edit past the 10-minute default TTL, then report exact success with its BridgeOperationID.
+	editPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-edit-1",
+		"isFromMe": false,
+		"text": "slowly bridged edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated failed: %v", err)
+	}
+	editMsg := <-bb.MessageChan()
+	if editMsg.BridgeOperationID == 0 || editMsg.BridgeEditTimestamp != editTS {
+		t.Fatalf("expected operation metadata on queued edit, got opID=%d editTS=%d", editMsg.BridgeOperationID, editMsg.BridgeEditTimestamp)
+	}
+
+	// Age the tracking entry by 11 minutes (> defaultInflightOpTTL of 10m).
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-aged-edit-1"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
+	bb.editedLock.Unlock()
+
+	imessage.ReportMessageBridgeResult(bb, editMsg, "$evt-aged-1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected aged edit ack to persist timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("replay handleMessageUpdated failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected acknowledged aged edit to be suppressed on replay, got %+v", dup)
+	default:
+	}
+
+	// 2. Even if the tracking entry was already evicted before ack, exact success still persists and suppresses replay.
+	editPayload2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-evicted-edit-2",
+		"isFromMe": false,
+		"text": "evicted tracking edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+		t.Fatalf("handleMessageUpdated 2 failed: %v", err)
+	}
+	editMsg2 := <-bb.MessageChan()
+	bb.editedLock.Lock()
+	delete(bb.inflightOps, "msg-evicted-edit-2")
+	bb.editedLock.Unlock()
+
+	imessage.ReportMessageBridgeResult(bb, editMsg2, "$evt-evicted-2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-evicted-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected evicted edit ack to persist timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+		t.Fatalf("replay handleMessageUpdated 2 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected acknowledged evicted edit to be suppressed on replay, got %+v", dup)
+	default:
+	}
+
+	// 3. An expired plain original ack must NOT disturb a newer queued edit for the same GUID.
+	origPayload3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-orig-3",
+		"isFromMe": false,
+		"text": "original",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	editPayload3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-orig-3",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleNewMessage(origPayload3); err != nil {
+		t.Fatalf("handleNewMessage 3 failed: %v", err)
+	}
+	origMsg3 := <-bb.MessageChan()
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-aged-orig-3"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
+	bb.editedLock.Unlock()
+	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+		t.Fatalf("handleMessageUpdated 3 failed: %v", err)
+	}
+	editMsg3 := <-bb.MessageChan()
+
+	// Expired original acks true -> must NOT persist or pop editMsg3.
+	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-orig-3"); gotKV != "" {
+		t.Fatalf("expired original ack must not persist newer edit timestamp, got %q", gotKV)
+	}
+	// editMsg3 fails -> must remain replayable.
+	imessage.ReportMessageBridgeResult(bb, editMsg3, "", false)
+	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+		t.Fatalf("replay handleMessageUpdated 3 failed: %v", err)
+	}
+	select {
+	case <-bb.MessageChan():
+	default:
+		t.Fatal("expected failed editMsg3 to remain replayable after expired original ack")
+	}
+}
