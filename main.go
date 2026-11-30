@@ -110,8 +110,11 @@ type IMBridge struct {
 	pendingHackyTestRandomID string
 	hackyTestSuccess         bool
 
-	wsOnConnectWait sync.WaitGroup
-	syncInProgress  atomic.Bool
+	wsOnConnectWait     sync.WaitGroup
+	syncInProgress      atomic.Bool
+	roomFeaturesMu      sync.Mutex
+	roomFeaturesRunning bool
+	roomFeaturesDirty   bool
 }
 
 func (br *IMBridge) GetExampleConfig() string {
@@ -666,6 +669,9 @@ func (br *IMBridge) Start() {
 	br.Log.Debugln("Starting IPC loop")
 	go br.IPC.Loop()
 
+	if _, asyncCaps := br.IM.(imessage.CapabilitiesReadyAPI); !asyncCaps {
+		go br.refreshRoomFeatures()
+	}
 	go br.StartupSync()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()

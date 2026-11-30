@@ -299,6 +299,7 @@ type ConnectorCapabilities struct {
 	MessageSendResponses     bool
 	SendTapbacks             bool
 	SendCustomEmojiTapbacks  bool
+	SendReplies              bool
 	SendReadReceipts         bool
 	SendTypingNotifications  bool
 	SendCaptions             bool

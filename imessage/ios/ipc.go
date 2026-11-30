@@ -685,6 +685,7 @@ func (ios *iOSConnector) Capabilities() imessage.ConnectorCapabilities {
 		MessageSendResponses:     true,
 		MessageStatusCheckpoints: ios.isAndroid,
 		SendTapbacks:             !ios.isAndroid,
+		SendReplies:              !ios.isAndroid,
 		SendReadReceipts:         !ios.isAndroid,
 		SendTypingNotifications:  !ios.isAndroid,
 		SendCaptions:             ios.isAndroid,

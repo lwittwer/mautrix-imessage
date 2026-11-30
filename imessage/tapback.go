@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -108,6 +110,59 @@ func TapbackFromEmoji(emoji string) TapbackType {
 		return TapbackQuestion
 	default:
 		return 0
+	}
+}
+
+// IsValidCustomEmoji reports whether emoji is a valid Unicode custom emoji reaction.
+// BlueBubbles's custom reaction API sends the Unicode sequence directly and uses a
+// leading '-' to indicate removal, so ASCII-only strings, leading '-', whitespace,
+// oversized payloads, and invalid UTF-8 are rejected.
+func IsValidCustomEmoji(emoji string) bool {
+	if emoji == "" || len(emoji) > 256 || !utf8.ValidString(emoji) || strings.HasPrefix(emoji, "-") {
+		return false
+	}
+	hasNonASCII := false
+	for _, r := range emoji {
+		if unicode.IsSpace(r) {
+			return false
+		}
+		if r > 127 {
+			hasNonASCII = true
+		}
+	}
+	return hasNonASCII
+}
+
+// ReactionFromEmoji maps a Matrix reaction key to an iMessage TapbackType and optional
+// custom Unicode emoji. When custom is false, it delegates to TapbackFromEmoji for
+// classic folding. When custom is true, only exact classic Tapback glyphs map to
+// classic types while variants (e.g. 💙, 👍🏽, 🤣, ❤️🔥) and arbitrary Unicode emoji
+// map to (TapbackCustomEmoji, emoji).
+func ReactionFromEmoji(emoji string, custom bool) (TapbackType, string) {
+	if emoji == "" {
+		return 0, ""
+	}
+	if !custom {
+		return TapbackFromEmoji(emoji), ""
+	}
+	switch emoji {
+	case "\u2764", "\u2764\ufe0f": // "❤", "❤️"
+		return TapbackLove, ""
+	case "\U0001f44d", "\U0001f44d\ufe0f": // "👍", "👍️"
+		return TapbackLike, ""
+	case "\U0001f44e", "\U0001f44e\ufe0f": // "👎", "👎️"
+		return TapbackDislike, ""
+	case "\U0001f602": // "😂"
+		return TapbackLaugh, ""
+	case "\u203c", "\u203c\ufe0f": // "‼", "‼️"
+		return TapbackEmphasis, ""
+	case "\u2753", "\u2753\ufe0f": // "❓", "❓️"
+		return TapbackQuestion, ""
+	default:
+		if !IsValidCustomEmoji(emoji) {
+			return 0, ""
+		}
+		return TapbackCustomEmoji, emoji
 	}
 }
 
