@@ -31,5 +31,31 @@ export:
 export LIBRARY_PATH=/opt/homebrew/lib CPATH=/opt/homebrew/include
 ```
 
+`./build.sh` enables HEIF support when Homebrew's `libheif` is installed. Set
+`NO_HEIF=1` to build without it.
+
+### Building for another Mac
+To build on one Mac and run the bridge on another (for example an Intel Mac
+running an older macOS), build a static `libolm` for the target once, then pass
+the target to `./build.sh`:
+
+```sh
+./build-olm.sh x86_64 15.0
+GOARCH=amd64 MACOSX_DEPLOYMENT_TARGET=15.0 \
+	OLM_PREFIX=$PWD/build/olm-3.2.16-x86_64-macos15.0 ./build.sh
+```
+
+The resulting binary only links system libraries, so the target Mac does not
+need Homebrew. HEIF support is disabled for these portable builds (any build
+that cross-compiles or sets `OLM_PREFIX` or `MACOSX_DEPLOYMENT_TARGET`),
+because Homebrew's `libheif` is built for the building Mac's macOS and would
+have to be installed on the target. Use `GOARCH=arm64` and
+`./build-olm.sh arm64 <version>` for an Apple Silicon target running an older
+macOS.
+
+The Go toolchain sets a lower bound on `MACOSX_DEPLOYMENT_TARGET`: Go 1.26,
+which this module requires, supports macOS 12 Monterey and later, so binaries
+cannot target anything older.
+
 ## Discussion
 Matrix room: [#imessage:maunium.net](https://matrix.to/#/#imessage:maunium.net)

@@ -20,7 +20,7 @@ package main
 
 import "fmt"
 
-const CanConvertHEIF = true
+const CanConvertHEIF = false
 
 func ConvertHEIF(_ []byte) ([]byte, error) {
 	return nil, fmt.Errorf("mautrix-imessage was compiled without libheif")

@@ -14,7 +14,7 @@ build universal:
   - macos
   - arm64
   variables:
-    MACOSX_DEPLOYMENT_TARGET: "11.0"
+    MACOSX_DEPLOYMENT_TARGET: "12.0"
   before_script:
   - export PATH=/opt/homebrew/bin:$PATH
   - export MAUTRIX_VERSION=$(cat go.mod | grep 'maunium.net/go/mautrix ' | awk '{ print $2 }')
@@ -22,14 +22,14 @@ build universal:
   - export CPATH=$(brew --prefix)/include
   script:
   # Build arm64 binary
-  - MACOSX_DEPLOYMENT_TARGET=11.0 LIBRARY_PATH=/opt/homebrew/lib go build -ldflags "$GO_LDFLAGS" -o $BINARY_NAME-arm64
+  - MACOSX_DEPLOYMENT_TARGET=12.0 LIBRARY_PATH=/opt/homebrew/lib go build -ldflags "$GO_LDFLAGS" -o $BINARY_NAME-arm64
   - install_name_tool -change /opt/homebrew/opt/libolm/lib/libolm.3.dylib @rpath/libolm.3.dylib $BINARY_NAME-arm64
   - install_name_tool -add_rpath @executable_path $BINARY_NAME-arm64
   - install_name_tool -add_rpath /opt/homebrew/opt/libolm/lib $BINARY_NAME-arm64
   - install_name_tool -add_rpath /usr/local/opt/libolm/lib $BINARY_NAME-arm64
   - install_name_tool -add_rpath /usr/local/lib $BINARY_NAME-arm64
   # Build amd64 binary
-  - MACOSX_DEPLOYMENT_TARGET=10.13 LIBRARY_PATH=/usr/local/lib CGO_ENABLED=1 GOARCH=amd64 go build -ldflags "$GO_LDFLAGS" -o $BINARY_NAME-amd64
+  - MACOSX_DEPLOYMENT_TARGET=12.0 LIBRARY_PATH=/usr/local/lib CGO_ENABLED=1 GOARCH=amd64 go build -ldflags "$GO_LDFLAGS" -o $BINARY_NAME-amd64
   - install_name_tool -change /usr/local/lib/libolm.3.dylib @rpath/libolm.3.dylib $BINARY_NAME-amd64
   - install_name_tool -add_rpath @executable_path $BINARY_NAME-amd64
   - install_name_tool -add_rpath /usr/local/opt/libolm/lib $BINARY_NAME-amd64

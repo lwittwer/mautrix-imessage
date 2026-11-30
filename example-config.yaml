@@ -232,6 +232,8 @@ bridge:
         template: "Full size attachment: %s"
     # Should we convert heif images to jpeg before re-uploading? This increases
     # compatibility, but adds generation loss (reduces quality).
+    # Only takes effect when the bridge was built with libheif; otherwise heif
+    # images are always sent as-is.
     convert_heif: true
     # Should we convert tiff images to jpeg before re-uploading? This increases
     # compatibility, but adds generation loss (reduces quality).
