@@ -18,12 +18,12 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"image"
-	"io/ioutil"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"net/http"
-	"time"
 
 	"github.com/tidwall/gjson"
 	"maunium.net/go/mautrix/crypto/attachment"
@@ -128,6 +128,7 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 		MatchedURL:   richLink.OriginalURL,
 		CanonicalURL: richLink.URL,
 		Title:        richLink.Title,
+		Type:         richLink.ItemType,
 		Description:  description,
 	}
 
@@ -136,27 +137,15 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 			output.ImageWidth = int(richLink.Image.Size.Width)
 			output.ImageHeight = int(richLink.Image.Size.Height)
 		}
-		output.ImageType = richLink.ItemType
+		output.ImageType = richLink.Image.MimeType
 
-		if richLink.Image.Source != nil {
+		if richLink.Image.Source != nil && len(richLink.Image.Source.Data) > 0 {
 			thumbnailData := richLink.Image.Source.Data
-			if thumbnailData == nil {
-				if url := richLink.Image.Source.URL; url != "" {
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-					defer cancel()
-					req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-					if err != nil {
-						return
-					}
-					thumbnailData, _ = ioutil.ReadAll(req.Body)
-				}
-			}
 
 			if output.ImageHeight == 0 || output.ImageWidth == 0 {
-				src, _, err := image.Decode(bytes.NewReader(thumbnailData))
+				cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnailData))
 				if err == nil {
-					imageBounds := src.Bounds()
-					output.ImageWidth, output.ImageHeight = imageBounds.Max.X, imageBounds.Max.Y
+					output.ImageWidth, output.ImageHeight = cfg.Width, cfg.Height
 				}
 			}
 
@@ -166,24 +155,24 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 			}
 
 			uploadData, uploadMime := thumbnailData, output.ImageType
+			var encryptedFile *event.EncryptedFileInfo
 			if portal.Encrypted {
+				uploadData = append([]byte(nil), thumbnailData...)
 				crypto := attachment.NewEncryptedFile()
 				crypto.EncryptInPlace(uploadData)
 				uploadMime = "application/octet-stream"
-				output.ImageEncryption = &event.EncryptedFileInfo{EncryptedFile: *crypto}
+				encryptedFile = &event.EncryptedFileInfo{EncryptedFile: *crypto}
 			}
 			resp, err := portal.bridge.Bot.UploadBytes(uploadData, uploadMime)
 			if err != nil {
 				portal.log.Warnfln("Failed to reupload thumbnail for link preview: %v", err)
+			} else if encryptedFile != nil {
+				encryptedFile.URL = resp.ContentURI.CUString()
+				output.ImageEncryption = encryptedFile
 			} else {
-				if output.ImageEncryption != nil {
-					output.ImageEncryption.URL = resp.ContentURI.CUString()
-				} else {
-					output.ImageURL = resp.ContentURI.CUString()
-				}
+				output.ImageURL = resp.ContentURI.CUString()
 			}
 		}
-
 	}
 
 	return

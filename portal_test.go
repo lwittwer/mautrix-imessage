@@ -439,13 +439,16 @@ func TestPortalPowerLevelsGroupAdmin(t *testing.T) {
 
 type fakeTestIMAPI struct {
 	imessage.API
-	resolvedGUID      string
-	backfillMessages  []*imessage.Message
-	lastSendFileMime  string
-	lastSendFileVoice bool
-	sendFileCalled    bool
-	lastSendMsgChatID string
-	lastSendMsgText   string
+	resolvedGUID       string
+	backfillMessages   []*imessage.Message
+	lastSendFileName   string
+	lastSendFilePath   string
+	lastSendFileExists bool
+	lastSendFileMime   string
+	lastSendFileVoice  bool
+	sendFileCalled     bool
+	lastSendMsgChatID  string
+	lastSendMsgText    string
 }
 
 func (f *fakeTestIMAPI) Capabilities() imessage.ConnectorCapabilities {
@@ -476,6 +479,10 @@ func (f *fakeTestIMAPI) SendMessage(chatID, text string, replyTo string, replyTo
 
 func (f *fakeTestIMAPI) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
 	f.sendFileCalled = true
+	f.lastSendFileName = filename
+	f.lastSendFilePath = pathOnDisk
+	_, statErr := os.Stat(pathOnDisk)
+	f.lastSendFileExists = statErr == nil
 	f.lastSendFileMime = mimeType
 	f.lastSendFileVoice = voiceMemo
 	return &imessage.SendResponse{GUID: "sent-file-1", Service: "SMS", ChatGUID: chatID, Time: time.Now()}, nil
@@ -1786,5 +1793,506 @@ func TestReIDIntoNukedOldPortalForwardsQueuedMessages(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for queued message to be forwarded to existing target portal")
+	}
+}
+
+func TestConvertiMessageFailedAttachmentDoesNotSwallowCaption(t *testing.T) {
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/_matrix/media/") {
+			_, _ = w.Write([]byte(`{"content_uri":"mxc://example.com/uploaded123"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	mxClient, err := mautrix.NewClient(mxSrv.URL, "@imessage_15551234567:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := &appservice.IntentAPI{Client: mxClient, UserID: "@imessage_15551234567:example.com"}
+
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				CaptionInMessage: true,
+			},
+		},
+		IM: &fakeTestIMAPI{},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+
+	portal := &Portal{
+		Portal: &database.Portal{GUID: "iMessage;-;+15551234567", MXID: "!room:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	// 1) Failed attachment + caption with CaptionInMessage=true must NOT merge caption into m.notice.
+	failedMsg := &imessage.Message{
+		GUID:     "failed-att-with-caption",
+		ChatGUID: portal.GUID,
+		Text:     "Here is the important caption",
+		Attachments: []*imessage.Attachment{
+			{GUID: "att-err-1", FileName: "photo.jpg", DownloadError: "BlueBubbles 404 not found"},
+		},
+	}
+	parts := portal.convertiMessage(failedMsg, intent)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 separate parts (m.notice + m.text), got %d", len(parts))
+	}
+	if parts[0].Content.MsgType != event.MsgNotice {
+		t.Fatalf("expected part 0 to be m.notice, got %s", parts[0].Content.MsgType)
+	}
+	if !strings.Contains(parts[0].Content.Body, "BlueBubbles 404 not found") {
+		t.Fatalf("expected part 0 body to preserve error notice, got %q", parts[0].Content.Body)
+	}
+	if parts[0].Content.FileName != "" {
+		t.Fatalf("expected part 0 notice FileName to stay empty, got %q", parts[0].Content.FileName)
+	}
+	if parts[1].Content.MsgType != event.MsgText || parts[1].Content.Body != "Here is the important caption" {
+		t.Fatalf("expected part 1 to be m.text with caption, got type=%s body=%q", parts[1].Content.MsgType, parts[1].Content.Body)
+	}
+
+	// 2) Failed attachment + subject + text preserves formatted text as separate m.text.
+	failedWithSubject := &imessage.Message{
+		GUID:     "failed-att-with-subject",
+		ChatGUID: portal.GUID,
+		Subject:  "Update",
+		Text:     "See details",
+		Attachments: []*imessage.Attachment{
+			{GUID: "att-err-2", FileName: "doc.pdf", DownloadError: "timeout"},
+		},
+	}
+	parts = portal.convertiMessage(failedWithSubject, intent)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts for failed attachment with subject+text, got %d", len(parts))
+	}
+	if parts[0].Content.MsgType != event.MsgNotice || parts[1].Content.MsgType != event.MsgText {
+		t.Fatalf("unexpected msgtypes: [0]=%s [1]=%s", parts[0].Content.MsgType, parts[1].Content.MsgType)
+	}
+	if parts[1].Content.Format != event.FormatHTML || !strings.Contains(parts[1].Content.FormattedBody, "<strong>Update</strong>") {
+		t.Fatalf("expected part 1 to preserve formatted subject, got format=%s formatted=%q", parts[1].Content.Format, parts[1].Content.FormattedBody)
+	}
+
+	// 3) Failed attachment without text still yields only the single m.notice.
+	failedNoText := &imessage.Message{
+		GUID:     "failed-att-no-text",
+		ChatGUID: portal.GUID,
+		Attachments: []*imessage.Attachment{
+			{GUID: "att-err-3", FileName: "photo.jpg", DownloadError: "missing"},
+		},
+	}
+	parts = portal.convertiMessage(failedNoText, intent)
+	if len(parts) != 1 || parts[0].Content.MsgType != event.MsgNotice {
+		t.Fatalf("expected 1 m.notice part when no caption text, got %d parts", len(parts))
+	}
+
+	// 4) Control: successful single attachment + caption with CaptionInMessage=true still merges into 1 event.
+	tmpFile := filepath.Join(t.TempDir(), "photo.png")
+	// Minimal valid PNG header so mimetype.Detect identifies image/png.
+	pngBytes := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	if err := os.WriteFile(tmpFile, pngBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	okMsg := &imessage.Message{
+		GUID:     "ok-att-with-caption",
+		ChatGUID: portal.GUID,
+		Text:     "Combined caption",
+		Attachments: []*imessage.Attachment{
+			{GUID: "att-ok-1", FileName: "photo.png", PathOnDisk: tmpFile, MimeType: "image/png"},
+		},
+	}
+	parts = portal.convertiMessage(okMsg, intent)
+	if len(parts) != 1 {
+		t.Fatalf("expected 1 merged part for successful attachment + caption, got %d", len(parts))
+	}
+	if parts[0].Content.MsgType != event.MsgImage {
+		t.Fatalf("expected merged part to be m.image, got %s", parts[0].Content.MsgType)
+	}
+	if parts[0].Content.FileName != "photo.png" || parts[0].Content.Body != "Combined caption" {
+		t.Fatalf("expected FileName='photo.png' Body='Combined caption', got FileName=%q Body=%q", parts[0].Content.FileName, parts[0].Content.Body)
+	}
+}
+
+func TestHandleMatrixMediaDirectExtensionInference(t *testing.T) {
+	pngBytes := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	// QuickTime ISO BMFF header ("ftypqt  ") -> mimetype.Detect returns video/quicktime with Extension ".mov".
+	qtBytes := []byte{
+		0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p',
+		'q', 't', ' ', ' ', 0x00, 0x00, 0x02, 0x00,
+		'q', 't', ' ', ' ',
+	}
+	// MP4 ISO BMFF header ("ftypisom") -> video/mp4 with Extension ".mp4".
+	mp4Bytes := []byte{
+		0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
+		'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	}
+	// Ogg Opus header -> audio/ogg with Extension ".ogg".
+	oggBytes := []byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x13OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00")
+	// PDF header -> application/pdf (not image/video/audio, must NOT append extension).
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n")
+
+	mediaPayloads := map[string][]byte{
+		"png": pngBytes,
+		"qt":  qtBytes,
+		"mp4": mp4Bytes,
+		"ogg": oggBytes,
+		"pdf": pdfBytes,
+	}
+
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
+		fileID := parts[len(parts)-1]
+		data, ok := mediaPayloads[fileID]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer mediaSrv.Close()
+
+	mxClient, err := mautrix.NewClient(mediaSrv.URL, "@imessage_15551234567:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zlog := zerolog.Nop()
+	tests := []struct {
+		name         string
+		fileID       string
+		inFilename   string
+		wantFilename string
+		wantMime     string
+	}{
+		{
+			name:         "extensionless image appends .png",
+			fileID:       "png",
+			inFilename:   "image",
+			wantFilename: "image.png",
+			wantMime:     "image/png",
+		},
+		{
+			name:         "extensionless quicktime video appends .mov not .quicktime",
+			fileID:       "qt",
+			inFilename:   "clip",
+			wantFilename: "clip.mov",
+			wantMime:     "video/quicktime",
+		},
+		{
+			name:         "extensionless mp4 video appends .mp4",
+			fileID:       "mp4",
+			inFilename:   "movie",
+			wantFilename: "movie.mp4",
+			wantMime:     "video/mp4",
+		},
+		{
+			name:         "extensionless audio/ogg appends .ogg instead of .oga",
+			fileID:       "ogg",
+			inFilename:   "recording",
+			wantFilename: "recording.ogg",
+			wantMime:     "audio/ogg",
+		},
+		{
+			name:         "empty filename with image uses file.png fallback",
+			fileID:       "png",
+			inFilename:   "",
+			wantFilename: "file.png",
+			wantMime:     "image/png",
+		},
+		{
+			name:         "empty filename with non-media uses file fallback",
+			fileID:       "pdf",
+			inFilename:   "",
+			wantFilename: "file",
+			wantMime:     "application/pdf",
+		},
+		{
+			name:         "filename with existing extension is unchanged",
+			fileID:       "png",
+			inFilename:   "photo.jpeg",
+			wantFilename: "photo.jpeg",
+			wantMime:     "image/png",
+		},
+		{
+			name:         "extensionless non-media (application/pdf) is unchanged",
+			fileID:       "pdf",
+			inFilename:   "document",
+			wantFilename: "document",
+			wantMime:     "application/pdf",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeIM := &fakeTestIMAPI{}
+			br := &IMBridge{
+				Config:        &config.Config{BaseConfig: &bridgeconfig.BaseConfig{}},
+				portalsByGUID: make(map[string]*Portal),
+				portalsByMXID: make(map[id.RoomID]*Portal),
+				puppets:       make(map[string]*Puppet),
+				IM:            fakeIM,
+			}
+			br.Log = log.DefaultLogger
+			br.ZLog = &zlog
+			br.puppets["+15551234567"] = &Puppet{
+				Puppet: &database.Puppet{ID: "+15551234567"},
+				bridge: br,
+				MXID:   "@imessage_15551234567:example.com",
+				Intent: &appservice.IntentAPI{Client: mxClient, UserID: "@imessage_15551234567:example.com"},
+			}
+			portal := &Portal{
+				Portal:     &database.Portal{GUID: "iMessage;-;+15551234567", MXID: "!room:example.com"},
+				Identifier: imessage.ParseIdentifier("iMessage;-;+15551234567"),
+				bridge:     br,
+				log:        log.DefaultLogger,
+			}
+
+			evt := &event.Event{
+				ID:      id.EventID("$media-ext-" + tc.fileID),
+				Content: event.Content{Raw: map[string]any{}},
+			}
+			mxc := id.ContentURI{Homeserver: "example.com", FileID: tc.fileID}
+			if _, err := portal.handleMatrixMediaDirect(mxc, nil, tc.inFilename, "", evt, "", 0, nil); err != nil {
+				t.Fatalf("handleMatrixMediaDirect failed: %v", err)
+			}
+			if !fakeIM.sendFileCalled {
+				t.Fatal("expected SendFile to be called")
+			}
+			if !fakeIM.lastSendFileExists {
+				t.Fatalf("expected temp file %q to exist on disk during SendFile", fakeIM.lastSendFilePath)
+			}
+			if fakeIM.lastSendFileName != tc.wantFilename {
+				t.Fatalf("expected filename %q, got %q", tc.wantFilename, fakeIM.lastSendFileName)
+			}
+			if gotBase := filepath.Base(fakeIM.lastSendFilePath); gotBase != tc.wantFilename {
+				t.Fatalf("expected prepared file basename %q, got %q (path=%q)", tc.wantFilename, gotBase, fakeIM.lastSendFilePath)
+			}
+			if fakeIM.lastSendFileMime != tc.wantMime {
+				t.Fatalf("expected mime %q, got %q", tc.wantMime, fakeIM.lastSendFileMime)
+			}
+		})
+	}
+}
+
+type fakeReactionTapbackAPI struct {
+	imessage.API
+	caps         imessage.ConnectorCapabilities
+	classicCalls []imessage.TapbackType
+	customCalls  []string
+	nextGUID     int
+}
+
+func (f *fakeReactionTapbackAPI) Capabilities() imessage.ConnectorCapabilities {
+	return f.caps
+}
+
+func (f *fakeReactionTapbackAPI) SendTapback(chatID, targetGUID string, targetPart int, tapback imessage.TapbackType, remove bool) (*imessage.SendResponse, error) {
+	f.classicCalls = append(f.classicCalls, tapback)
+	f.nextGUID++
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("classic-%d", f.nextGUID),
+		ChatGUID: chatID,
+	}, nil
+}
+
+func (f *fakeReactionTapbackAPI) SendCustomEmojiTapback(chatID, targetGUID string, targetPart int, emoji string, remove bool) (*imessage.SendResponse, error) {
+	f.customCalls = append(f.customCalls, emoji)
+	f.nextGUID++
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("custom-%d", f.nextGUID),
+		ChatGUID: chatID,
+	}, nil
+}
+
+func TestHandleMatrixReactionUnicodeAndSMSFallback(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect(filepath.Join(t.TempDir(), "reactions.db"), "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"event_id":"$redact"}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{AppToken: "token"}
+	as.StateStore.MarkRegistered("@bot:example.com")
+	botClient, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	botIntent := as.NewIntentAPI("bot")
+	botIntent.Client = botClient
+	botIntent.UserID = "@bot:example.com"
+	botIntent.IsCustomPuppet = true
+
+	fakeIM := &fakeReactionTapbackAPI{
+		caps: imessage.ConnectorCapabilities{
+			SendTapbacks:             true,
+			SendCustomEmojiTapbacks:  true,
+			MessageStatusCheckpoints: true,
+		},
+	}
+
+	zlog := zerolog.Nop()
+	base := &bridgeconfig.BaseConfig{}
+	br := &IMBridge{
+		DB:     db,
+		Config: &config.Config{BaseConfig: base},
+		IM:     fakeIM,
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.Bot = botIntent
+
+	setupPortal := func(guid string, roomID id.RoomID, msgGUID string, msgMXID id.EventID) *Portal {
+		as.StateStore.SetMembership(roomID, "@bot:example.com", event.MembershipJoin)
+		dbPortal := db.Portal.New()
+		dbPortal.GUID = guid
+		dbPortal.MXID = roomID
+		dbPortal.Insert(nil)
+
+		dbMsg := db.Message.New()
+		dbMsg.PortalGUID = guid
+		dbMsg.GUID = msgGUID
+		dbMsg.Part = 0
+		dbMsg.MXID = msgMXID
+		dbMsg.SenderGUID = guid
+		dbMsg.Timestamp = 1700000000000
+		dbMsg.Insert(nil)
+
+		return &Portal{
+			Portal:     dbPortal,
+			bridge:     br,
+			log:        log.DefaultLogger,
+			zlog:       zlog,
+			Identifier: imessage.ParseIdentifier(guid),
+		}
+	}
+
+	reactEvent := func(evtID id.EventID, roomID id.RoomID, targetMXID id.EventID, key string) *event.Event {
+		return &event.Event{
+			ID:     evtID,
+			RoomID: roomID,
+			Type:   event.EventReaction,
+			Content: event.Content{
+				Parsed: &event.ReactionEventContent{
+					RelatesTo: event.RelatesTo{
+						Type:    event.RelAnnotation,
+						EventID: targetMXID,
+						Key:     key,
+					},
+				},
+			},
+		}
+	}
+
+	// 1. iMessage group with custom emoji enabled preserves variants and keeps exact classic glyphs classic.
+	imPortal := setupPortal("iMessage;+;grp1", "!im:example.com", "im-msg-1", "$im-msg-1")
+	imPortal.HandleMatrixReaction(reactEvent("$r1", "!im:example.com", "$im-msg-1", "❤️"))
+	if len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLove || len(fakeIM.customCalls) != 0 {
+		t.Fatalf("expected ❤️ to send classic TapbackLove, classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// Replacing ❤️ with 💙 must send custom emoji 💙 (not fold to TapbackLove and be dropped as duplicate).
+	imPortal.HandleMatrixReaction(reactEvent("$r2", "!im:example.com", "$im-msg-1", "💙"))
+	if len(fakeIM.customCalls) != 1 || fakeIM.customCalls[0] != "💙" {
+		t.Fatalf("expected 💙 to send custom emoji tapback, classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+	stored := db.Tapback.GetByGUID(imPortal.GUID, "im-msg-1", 0, "")
+	if stored == nil || stored.Type != imessage.TapbackCustomEmoji || stored.Emoji != "💙" || stored.MXID != "$r2" {
+		t.Fatalf("unexpected stored tapback after 💙: %+v", stored)
+	}
+
+	// Replacing 💙 with 👍🏽 and then ❤️🔥 preserves both exact Unicode sequences.
+	imPortal.HandleMatrixReaction(reactEvent("$r3", "!im:example.com", "$im-msg-1", "👍🏽"))
+	imPortal.HandleMatrixReaction(reactEvent("$r4", "!im:example.com", "$im-msg-1", "❤️🔥"))
+	if len(fakeIM.customCalls) != 3 || fakeIM.customCalls[1] != "👍🏽" || fakeIM.customCalls[2] != "❤️🔥" {
+		t.Fatalf("expected 👍🏽 and ❤️🔥 custom calls, got %v", fakeIM.customCalls)
+	}
+
+	// Invalid custom emoji (ASCII / mxc:// / leading '-') must be rejected without calling connector.
+	imPortal.HandleMatrixReaction(reactEvent("$r5", "!im:example.com", "$im-msg-1", "mxc://example.com/img"))
+	imPortal.HandleMatrixReaction(reactEvent("$r6", "!im:example.com", "$im-msg-1", "-🔥"))
+	if len(fakeIM.customCalls) != 3 || len(fakeIM.classicCalls) != 1 {
+		t.Fatalf("invalid custom reactions should not reach connector: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// 2. Explicit SMS chat must fall back to classic folding and reject non-classic emoji.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	smsPortal := setupPortal("SMS;+;grp2", "!sms:example.com", "sms-msg-1", "$sms-msg-1")
+	smsPortal.HandleMatrixReaction(reactEvent("$sr1", "!sms:example.com", "$sms-msg-1", "💙"))
+	smsPortal.HandleMatrixReaction(reactEvent("$sr2", "!sms:example.com", "$sms-msg-1", "👍🏽"))
+	smsPortal.HandleMatrixReaction(reactEvent("$sr3", "!sms:example.com", "$sms-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 {
+		t.Fatalf("SMS portal must never send custom emoji tapbacks, got %v", fakeIM.customCalls)
+	}
+	if len(fakeIM.classicCalls) != 2 || fakeIM.classicCalls[0] != imessage.TapbackLove || fakeIM.classicCalls[1] != imessage.TapbackLike {
+		t.Fatalf("expected SMS portal to fold 💙->love and 👍🏽->like and drop 🔥, got %v", fakeIM.classicCalls)
+	}
+
+	// 3. Unified "any;+;" chat resolved to SMS via noteMessageService("SMS") also falls back to classic folding.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anySMSPortal := setupPortal("any;+;grp3", "!anysms:example.com", "anysms-msg-1", "$anysms-msg-1")
+	anySMSPortal.noteMessageService("SMS")
+	anySMSPortal.HandleMatrixReaction(reactEvent("$asr1", "!anysms:example.com", "$anysms-msg-1", "🤣"))
+	anySMSPortal.HandleMatrixReaction(reactEvent("$asr2", "!anysms:example.com", "$anysms-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLaugh {
+		t.Fatalf("resolved SMS any-portal should fold 🤣->laugh and reject 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// 4. Unresolved "any;+;" portal keeps custom emoji reactions enabled.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anyPortal := setupPortal("any;+;grp4", "!any:example.com", "any-msg-1", "$any-msg-1")
+	anyPortal.HandleMatrixReaction(reactEvent("$ar1", "!any:example.com", "$any-msg-1", "🤣"))
+	if len(fakeIM.customCalls) != 1 || fakeIM.customCalls[0] != "🤣" || len(fakeIM.classicCalls) != 0 {
+		t.Fatalf("unresolved any-portal should preserve 🤣 as custom emoji: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	// 5. Explicit RCS and resolved-RCS "any;+;" chats fall back to classic folding like SMS.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	rcsPortal := setupPortal("RCS;+;grp5", "!rcs:example.com", "rcs-msg-1", "$rcs-msg-1")
+	rcsPortal.HandleMatrixReaction(reactEvent("$rcsr1", "!rcs:example.com", "$rcs-msg-1", "💙"))
+	rcsPortal.HandleMatrixReaction(reactEvent("$rcsr2", "!rcs:example.com", "$rcs-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLove {
+		t.Fatalf("RCS portal should fold 💙->love and drop 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anyRCSPortal := setupPortal("any;+;grp6", "!anyrcs:example.com", "anyrcs-msg-1", "$anyrcs-msg-1")
+	anyRCSPortal.noteMessageService("RCS")
+	anyRCSPortal.HandleMatrixReaction(reactEvent("$arcsr1", "!anyrcs:example.com", "$anyrcs-msg-1", "👍🏽"))
+	anyRCSPortal.HandleMatrixReaction(reactEvent("$arcsr2", "!anyrcs:example.com", "$anyrcs-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLike {
+		t.Fatalf("resolved RCS any-portal should fold 👍🏽->like and drop 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
 	}
 }

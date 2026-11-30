@@ -112,6 +112,9 @@ type IMBridge struct {
 
 	wsOnConnectWait        sync.WaitGroup
 	syncInProgress         atomic.Bool
+	roomFeaturesMu         sync.Mutex
+	roomFeaturesRunning    bool
+	roomFeaturesDirty      bool
 	contactProfileSyncLock sync.Mutex
 }
 
@@ -674,6 +677,9 @@ func (br *IMBridge) Start() {
 	br.Log.Debugln("Starting IPC loop")
 	go br.IPC.Loop()
 
+	if _, asyncCaps := br.IM.(imessage.CapabilitiesReadyAPI); !asyncCaps {
+		go br.refreshRoomFeatures()
+	}
 	go func() {
 		br.StartupSync()
 		br.syncBlueBubblesContactProfiles()

@@ -318,6 +318,7 @@ func (mac *MacNoSIPConnector) Capabilities() imessage.ConnectorCapabilities {
 	return imessage.ConnectorCapabilities{
 		MessageSendResponses:     true,
 		SendTapbacks:             true,
+		SendReplies:              true,
 		SendReadReceipts:         true,
 		SendTypingNotifications:  true,
 		SendCaptions:             true,
