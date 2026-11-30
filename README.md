@@ -46,10 +46,16 @@ GOARCH=amd64 MACOSX_DEPLOYMENT_TARGET=15.0 \
 ```
 
 The resulting binary only links system libraries, so the target Mac does not
-need Homebrew. HEIF support is disabled when cross-compiling, because
-`libheif` would have to be installed on the target. Use `GOARCH=arm64` and
+need Homebrew. HEIF support is disabled for these portable builds (any build
+that cross-compiles or sets `OLM_PREFIX` or `MACOSX_DEPLOYMENT_TARGET`),
+because Homebrew's `libheif` is built for the building Mac's macOS and would
+have to be installed on the target. Use `GOARCH=arm64` and
 `./build-olm.sh arm64 <version>` for an Apple Silicon target running an older
 macOS.
+
+The Go toolchain sets a lower bound on `MACOSX_DEPLOYMENT_TARGET`: Go 1.26,
+which this module requires, supports macOS 12 Monterey and later, so binaries
+cannot target anything older.
 
 ## Discussion
 Matrix room: [#imessage:maunium.net](https://matrix.to/#/#imessage:maunium.net)

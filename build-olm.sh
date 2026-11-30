@@ -46,10 +46,11 @@ make -C "$src" static -j"$(sysctl -n hw.ncpu)" \
 	CC="clang -arch $arch -mmacosx-version-min=$minos" \
 	CXX="clang++ -arch $arch -mmacosx-version-min=$minos" >/dev/null
 
-rm -rf "$prefix"
-mkdir -p "$prefix/lib"
-cp "$src/build/libolm.a" "$prefix/lib/"
-cp -R "$src/include" "$prefix/include"
+# Only replace libolm's own files, so a shared prefix keeps everything else.
+mkdir -p "$prefix/lib" "$prefix/include"
+cp "$src/build/libolm.a" "$prefix/lib/libolm.a"
+rm -rf "$prefix/include/olm"
+cp -R "$src/include/olm" "$prefix/include/olm"
 
 echo "Done. Build the bridge with:"
 echo "  OLM_PREFIX=$prefix ./build.sh"
