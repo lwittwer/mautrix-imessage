@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1343,37 +1344,60 @@ func (bb *blueBubbles) enforceInflightCapLocked(now time.Time) {
 	for guid := range bb.inflightOps {
 		bb.pruneInflightGUIDLocked(guid, cutoff)
 	}
-	// If still at capacity, evict the oldest plain-message-only GUIDs first,
-	// preserving live edit/retraction operations whenever possible.
-	for len(bb.inflightOps) >= capLimit {
-		var victimGUID string
-		var victimID uint64
-		var victimPlainOnly bool
-		for guid, queue := range bb.inflightOps {
-			if len(queue) == 0 {
-				delete(bb.inflightOps, guid)
-				continue
-			}
-			plainOnly := true
-			for _, op := range queue {
-				if op.kind != inflightOpMessage {
-					plainOnly = false
-					break
-				}
-			}
-			oldestID := queue[0].id
-			if victimGUID == "" ||
-				(plainOnly && !victimPlainOnly) ||
-				(plainOnly == victimPlainOnly && oldestID < victimID) {
-				victimGUID = guid
-				victimID = oldestID
-				victimPlainOnly = plainOnly
+	if len(bb.inflightOps) < capLimit {
+		return
+	}
+	// Evict a batch (~10%, minimum 1) in a single pass so sustained pressure at
+	// capacity amortizes to O(1) per insert instead of scanning on every message.
+	// Prefer oldest plain-message-only GUIDs before touching live edit/retraction ops.
+	evictBatch := capLimit / 10
+	if evictBatch < 1 {
+		evictBatch = 1
+	}
+	targetLen := capLimit - evictBatch
+	if targetLen < 0 {
+		targetLen = 0
+	}
+	toEvict := len(bb.inflightOps) - targetLen
+	if toEvict <= 0 {
+		return
+	}
+
+	type inflightEvictCandidate struct {
+		guid      string
+		oldestID  uint64
+		plainOnly bool
+	}
+	candidates := make([]inflightEvictCandidate, 0, len(bb.inflightOps))
+	for guid, queue := range bb.inflightOps {
+		if len(queue) == 0 {
+			delete(bb.inflightOps, guid)
+			continue
+		}
+		plainOnly := true
+		for _, op := range queue {
+			if op.kind != inflightOpMessage {
+				plainOnly = false
+				break
 			}
 		}
-		if victimGUID == "" {
-			break
+		candidates = append(candidates, inflightEvictCandidate{
+			guid:      guid,
+			oldestID:  queue[0].id,
+			plainOnly: plainOnly,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].plainOnly != candidates[j].plainOnly {
+			return candidates[i].plainOnly
 		}
-		delete(bb.inflightOps, victimGUID)
+		return candidates[i].oldestID < candidates[j].oldestID
+	})
+	if toEvict > len(candidates) {
+		toEvict = len(candidates)
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(bb.inflightOps, candidates[i].guid)
 	}
 }
 

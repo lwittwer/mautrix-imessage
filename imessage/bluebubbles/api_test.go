@@ -4144,4 +4144,41 @@ func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
 	if gotKV := fb.GetKV(kvEditedPrefix + "msg-ttl-fifo"); gotKV != strconv.FormatInt(editTS, 10) {
 		t.Fatalf("expected expired orphan to be pruned so fresh edit is acked, got KV=%q", gotKV)
 	}
+
+	// 3. Batch eviction at cap=20 evicts 10% (2 oldest plain entries) in one pass while keeping live edits.
+	bb.editedLock.Lock()
+	bb.inflightOps = make(map[string][]inflightMessageOp)
+	bb.inflightOpCap = 20
+	bb.editedLock.Unlock()
+
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated batch test failed: %v", err)
+	}
+	<-bb.MessageChan()
+	for i := 0; i < 20; i++ {
+		plain := json.RawMessage(fmt.Sprintf(`{
+			"guid": "msg-batch-%d",
+			"isFromMe": false,
+			"text": "plain",
+			"dateCreated": %d,
+			"chats": [{"guid": "iMessage;-;+15551234567"}],
+			"handle": {"address": "+15551234567", "service": "iMessage"}
+		}`, i, baseMs))
+		if err := bb.handleNewMessage(plain); err != nil {
+			t.Fatalf("handleNewMessage batch %d failed: %v", i, err)
+		}
+		<-bb.MessageChan()
+	}
+	bb.editedLock.Lock()
+	batchLen := len(bb.inflightOps)
+	_, hasBatchEdit := bb.inflightOps["msg-live-edit"]
+	_, hasOldest0 := bb.inflightOps["msg-batch-0"]
+	_, hasOldest1 := bb.inflightOps["msg-batch-1"]
+	bb.editedLock.Unlock()
+	if batchLen != 19 {
+		t.Fatalf("expected 10%% batch eviction (20 -> 18 + 1 new = 19), got %d", batchLen)
+	}
+	if !hasBatchEdit || hasOldest0 || hasOldest1 {
+		t.Fatalf("expected live edit preserved and oldest 2 plain entries evicted: edit=%v b0=%v b1=%v", hasBatchEdit, hasOldest0, hasOldest1)
+	}
 }

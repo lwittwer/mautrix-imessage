@@ -181,6 +181,10 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	if !user.bridge.Config.Bridge.SyncDirectChatList {
 		return
 	}
+	// Hold the read lock across the homeserver read-modify-write so a concurrent
+	// logout or token switch waits for this update instead of letting an old token
+	// write after logout. Wait time is bounded by the HTTP client timeout, and new
+	// m.direct updates queue behind any pending writer via RWMutex fairness.
 	user.doublePuppetSwitchLock.RLock()
 	defer user.doublePuppetSwitchLock.RUnlock()
 
