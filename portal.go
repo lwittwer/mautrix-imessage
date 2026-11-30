@@ -1918,10 +1918,17 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
+	if filename == "" {
+		filename = "file"
+	}
 	detectedMime := mimetype.Detect(data)
 	mimeType := detectedMime.String()
 	if filepath.Ext(filename) == "" {
-		if ext := detectedMime.Extension(); ext != "" &&
+		ext := detectedMime.Extension()
+		if ext == ".oga" {
+			ext = ".ogg"
+		}
+		if ext != "" &&
 			(strings.HasPrefix(mimeType, "video/") || strings.HasPrefix(mimeType, "image/") || strings.HasPrefix(mimeType, "audio/")) {
 			filename += ext
 		}

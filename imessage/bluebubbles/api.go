@@ -49,6 +49,7 @@ const (
 	defaultHTTPTimeout            = 30 * time.Second
 	defaultProbeHTTPTimeout       = 5 * time.Second
 	defaultReadReceiptTimeout     = 5 * time.Second
+	defaultReadReceiptMaxQueueAge = 30 * time.Second
 	readReceiptQueueSize          = 32
 	maxReadReceiptResponseBytes   = 16 * 1024
 	defaultSendHTTPTimeout        = 2 * time.Minute
@@ -128,11 +129,12 @@ type blueBubbles struct {
 	mediaHTTPClient *http.Client
 	bbRequestLock   sync.Mutex
 
-	readReceiptTimeout time.Duration
-	readReceiptMu      sync.Mutex
-	readReceiptOrder   []string
-	readReceiptPending map[string]time.Time
-	readReceiptNotify  chan struct{}
+	readReceiptTimeout     time.Duration
+	readReceiptMaxQueueAge time.Duration
+	readReceiptMu          sync.Mutex
+	readReceiptOrder       []string
+	readReceiptPending     map[string]time.Time
+	readReceiptNotify      chan struct{}
 
 	serviceCacheLock       sync.RWMutex
 	resolvedHandleServices map[string]string
@@ -203,9 +205,10 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 		sendHTTPClient:  &http.Client{Timeout: defaultSendHTTPTimeout},
 		mediaHTTPClient: &http.Client{Timeout: defaultMediaHTTPTimeout},
 
-		readReceiptTimeout: defaultReadReceiptTimeout,
-		readReceiptPending: make(map[string]time.Time),
-		readReceiptNotify:  make(chan struct{}, 1),
+		readReceiptTimeout:     defaultReadReceiptTimeout,
+		readReceiptMaxQueueAge: defaultReadReceiptMaxQueueAge,
+		readReceiptPending:     make(map[string]time.Time),
+		readReceiptNotify:      make(chan struct{}, 1),
 
 		resolvedHandleServices: make(map[string]string),
 		chatServices:           make(map[string]string),
@@ -2616,6 +2619,9 @@ func (bb *blueBubbles) SendCustomEmojiTapback(chatID, targetGUID string, targetP
 	return bb.sendReaction(chatID, targetGUID, targetPart, emoji, remove)
 }
 
+// SendReadReceipt enqueues a best-effort asynchronous mark-as-read request for chatID.
+// Because delivery happens on the background worker, this method returns errors.ErrUnsupported
+// only when Private API is disabled; HTTP/timeout failures and queue drops are logged by the worker.
 func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 	bb.log.Trace().Str("chatID", chatID).Str("readUpTo", readUpTo).Msg("SendReadReceipt")
 
@@ -2627,21 +2633,21 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 		return nil
 	}
 
-	timeout := bb.readReceiptTimeout
-	if timeout <= 0 {
-		timeout = defaultReadReceiptTimeout
+	maxQueueAge := bb.readReceiptMaxQueueAge
+	if maxQueueAge <= 0 {
+		maxQueueAge = defaultReadReceiptMaxQueueAge
 	}
-	bb.enqueueReadReceipt(chatID, time.Now().Add(timeout))
+	bb.enqueueReadReceipt(chatID, time.Now().Add(maxQueueAge))
 	return nil
 }
 
-func (bb *blueBubbles) enqueueReadReceipt(chatID string, deadline time.Time) {
+func (bb *blueBubbles) enqueueReadReceipt(chatID string, queueDeadline time.Time) {
 	bb.readReceiptMu.Lock()
 	if bb.readReceiptPending == nil {
 		bb.readReceiptPending = make(map[string]time.Time)
 	}
 	if _, exists := bb.readReceiptPending[chatID]; exists {
-		bb.readReceiptPending[chatID] = deadline
+		bb.readReceiptPending[chatID] = queueDeadline
 		bb.readReceiptMu.Unlock()
 		return
 	}
@@ -2651,7 +2657,7 @@ func (bb *blueBubbles) enqueueReadReceipt(chatID string, deadline time.Time) {
 		return
 	}
 	bb.readReceiptOrder = append(bb.readReceiptOrder, chatID)
-	bb.readReceiptPending[chatID] = deadline
+	bb.readReceiptPending[chatID] = queueDeadline
 	notify := bb.readReceiptNotify
 	bb.readReceiptMu.Unlock()
 
@@ -2673,9 +2679,9 @@ func (bb *blueBubbles) dequeueReadReceipt() (string, time.Time, bool) {
 	copy(bb.readReceiptOrder, bb.readReceiptOrder[1:])
 	bb.readReceiptOrder[len(bb.readReceiptOrder)-1] = ""
 	bb.readReceiptOrder = bb.readReceiptOrder[:len(bb.readReceiptOrder)-1]
-	deadline := bb.readReceiptPending[chatID]
+	queueDeadline := bb.readReceiptPending[chatID]
 	delete(bb.readReceiptPending, chatID)
-	return chatID, deadline, true
+	return chatID, queueDeadline, true
 }
 
 func (bb *blueBubbles) clearPendingReadReceipts() {
@@ -2687,40 +2693,49 @@ func (bb *blueBubbles) clearPendingReadReceipts() {
 
 func (bb *blueBubbles) readReceiptLoop() {
 	ctx := bb.context()
+	notify := make(chan struct{}, 1)
+	bb.readReceiptMu.Lock()
+	bb.readReceiptNotify = notify
+	hasPending := len(bb.readReceiptOrder) > 0
+	bb.readReceiptMu.Unlock()
+	if hasPending {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+
 	for {
-		chatID, deadline, ok := bb.dequeueReadReceipt()
+		if ctx.Err() != nil {
+			return
+		}
+		chatID, queueDeadline, ok := bb.dequeueReadReceipt()
 		if !ok {
 			select {
 			case <-ctx.Done():
 				return
-			case <-bb.readReceiptNotify:
+			case <-notify:
 				continue
 			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		_ = bb.sendReadReceiptNow(ctx, chatID, deadline)
+		_ = bb.sendReadReceiptNow(ctx, chatID, queueDeadline)
 	}
 }
 
-func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, deadline time.Time) error {
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		bb.log.Debug().Str("chatID", chatID).Msg("Dropping expired read receipt before sending")
+func (bb *blueBubbles) sendReadReceiptNow(ctx context.Context, chatID string, queueDeadline time.Time) error {
+	if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+		bb.log.Warn().Str("chatID", chatID).Msg("Dropping expired read receipt before sending")
 		return context.DeadlineExceeded
 	}
 
-	var reqCtx context.Context
-	var cancel context.CancelFunc
-	if !deadline.IsZero() {
-		reqCtx, cancel = context.WithDeadline(ctx, deadline)
-	} else {
-		timeout := bb.readReceiptTimeout
-		if timeout <= 0 {
-			timeout = defaultReadReceiptTimeout
-		}
-		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+	timeout := bb.readReceiptTimeout
+	if timeout <= 0 {
+		timeout = defaultReadReceiptTimeout
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	path := fmt.Sprintf("/api/v1/chat/%s/read", chatID)

@@ -2859,6 +2859,10 @@ func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
 				return
 			}
 		}
+		if r.URL.Path == "/api/v1/chat/iMessage;-;fast/read" {
+			// Verify fast still gets its own per-request timeout after slow timed out.
+			time.Sleep(30 * time.Millisecond)
+		}
 		_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
 		close(fastDone)
 	}))
@@ -2867,8 +2871,9 @@ func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
 	bb, _ := newTestConnector(t, srv.URL)
 	bb.usingPrivateAPI.Store(true)
 	bb.readReceiptTimeout = 80 * time.Millisecond
+	bb.readReceiptMaxQueueAge = 500 * time.Millisecond
 
-	// Expired deadline must be dropped before issuing any HTTP call.
+	// Expired queue deadline must be dropped before issuing any HTTP call.
 	err := bb.sendReadReceiptNow(context.Background(), "iMessage;-;expired", time.Now().Add(-time.Second))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded for expired receipt, got %v", err)
@@ -2877,8 +2882,8 @@ func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
 		t.Fatalf("expected 0 HTTP requests for pre-expired receipt, got %d", hits.Load())
 	}
 
-	// An in-flight slow read receipt must time out within its per-receipt deadline (~80ms, not 30s)
-	// and allow subsequent receipts to succeed.
+	// Queue BOTH slow and fast at t=0: slow stalls for its full 80ms send timeout,
+	// yet fast must NOT expire behind slow and must still get its own 80ms send budget.
 	go bb.readReceiptLoop()
 	defer bb.Stop()
 
@@ -2886,7 +2891,6 @@ func TestSendReadReceiptDeadlineAndExpiredDrop(t *testing.T) {
 	if err := bb.SendReadReceipt("iMessage;-;slow", "m1"); err != nil {
 		t.Fatalf("SendReadReceipt(slow) failed: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
 	if err := bb.SendReadReceipt("iMessage;-;fast", "m2"); err != nil {
 		t.Fatalf("SendReadReceipt(fast) failed: %v", err)
 	}
@@ -3002,6 +3006,7 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 	firstReadDone := make(chan struct{})
 	secondReadStarted := make(chan struct{})
 	secondReadCancelled := make(chan struct{})
+	restartedReadDone := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -3033,6 +3038,9 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 			close(secondReadStarted)
 			<-r.Context().Done()
 			close(secondReadCancelled)
+		case "/api/v1/chat/iMessage;-;chat-restarted/read":
+			_ = json.NewEncoder(w).Encode(ReadReceiptResponse{Status: 200, Message: "ok"})
+			close(restartedReadDone)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3081,6 +3089,23 @@ func TestSendReadReceiptWorkerLifecycleStartAndStop(t *testing.T) {
 	bb.readReceiptMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected Stop() to clear pending read receipts, got %d remaining", remaining)
+	}
+
+	// Restarting after Stop() must deliver new receipts cleanly without losing them to the old worker.
+	ready2 := make(chan struct{})
+	if err := bb.Start(func() { close(ready2) }); err != nil {
+		t.Fatalf("second Start failed: %v", err)
+	}
+	defer bb.Stop()
+	<-ready2
+
+	if err := bb.SendReadReceipt("iMessage;-;chat-restarted", "m4"); err != nil {
+		t.Fatalf("SendReadReceipt(chat-restarted) failed: %v", err)
+	}
+	select {
+	case <-restartedReadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for read receipt after Stop()/Start() restart")
 	}
 }
 

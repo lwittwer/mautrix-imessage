@@ -2002,11 +2002,25 @@ func TestHandleMatrixMediaDirectExtensionInference(t *testing.T) {
 			wantMime:     "video/mp4",
 		},
 		{
-			name:         "extensionless audio appends .oga",
+			name:         "extensionless audio/ogg appends .ogg instead of .oga",
 			fileID:       "ogg",
 			inFilename:   "recording",
-			wantFilename: "recording.oga",
+			wantFilename: "recording.ogg",
 			wantMime:     "audio/ogg",
+		},
+		{
+			name:         "empty filename with image uses file.png fallback",
+			fileID:       "png",
+			inFilename:   "",
+			wantFilename: "file.png",
+			wantMime:     "image/png",
+		},
+		{
+			name:         "empty filename with non-media uses file fallback",
+			fileID:       "pdf",
+			inFilename:   "",
+			wantFilename: "file",
+			wantMime:     "application/pdf",
 		},
 		{
 			name:         "filename with existing extension is unchanged",
