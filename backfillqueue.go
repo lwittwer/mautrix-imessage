@@ -297,7 +297,7 @@ func (user *User) getRoomsForBackfillAndEnqueue(ctx context.Context) {
 		if roomInfoResp.Status == RoomCreationForBackfillStatusDone {
 			break
 		} else if roomInfoResp.Status == RoomCreationForBackfillStatusError {
-			user.setBackfillError(log, fmt.Errorf(roomInfoResp.Error), "Error requesting backfill room IDs")
+			user.setBackfillError(log, errors.New(roomInfoResp.Error), "Error requesting backfill room IDs")
 			return
 		} else if roomInfoResp.Status == RoomCreationForBackfillStatusInProgress {
 			log.Info().Msg("Backfill room creation still in progress, waiting 5 seconds")
