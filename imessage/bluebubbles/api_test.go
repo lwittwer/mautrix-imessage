@@ -3646,3 +3646,142 @@ func TestStartSkipsContactRefreshLoopWhenPeriodicSyncEnabled(t *testing.T) {
 		t.Fatalf("expected connector contactRefreshLoop to run when PeriodicSync is disabled, got %d hits", hits)
 	}
 }
+
+type contactsRefreshedListenerBridge struct {
+	*fakeBridge
+	refreshed atomic.Int32
+	notify    chan struct{}
+}
+
+func (b *contactsRefreshedListenerBridge) OnContactsRefreshed() {
+	b.refreshed.Add(1)
+	select {
+	case b.notify <- struct{}{}:
+	default:
+	}
+}
+
+func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var failContacts atomic.Bool
+	var contactHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/server/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 200,
+				"data":   map[string]any{"private_api": false, "server_version": "1.9.7"},
+			})
+		case "/api/v1/contact":
+			contactHits.Add(1)
+			if failContacts.Load() {
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+		case "/socket.io/":
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`0{"sid":"s","pingInterval":25000,"pingTimeout":20000}`))
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`40{"sid":"ns"}`))
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. PeriodicSync enabled: Start() preloads contacts once, but never runs
+	// contactRefreshLoop or triggers OnContactsRefreshed.
+	lbEnabled := &contactsRefreshedListenerBridge{
+		fakeBridge: newFakeBridge(srv.URL, "secret"),
+		notify:     make(chan struct{}, 8),
+	}
+	lbEnabled.periodicSyncEnabled = true
+	apiEnabled, err := NewBlueBubblesConnector(lbEnabled)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bbEnabled := apiEnabled.(*blueBubbles)
+	bbEnabled.contactRefreshInterval = 15 * time.Millisecond
+
+	readyEnabled := make(chan struct{})
+	if err := bbEnabled.Start(func() { close(readyEnabled) }); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	<-readyEnabled
+	time.Sleep(60 * time.Millisecond)
+	bbEnabled.Stop()
+	if got := lbEnabled.refreshed.Load(); got != 0 {
+		t.Fatalf("expected 0 OnContactsRefreshed calls when PeriodicSync is enabled, got %d", got)
+	}
+
+	// 2. PeriodicSync disabled + failing contact refresh: listener is NOT called.
+	failContacts.Store(true)
+	contactHits.Store(0)
+	lbFailing := &contactsRefreshedListenerBridge{
+		fakeBridge: newFakeBridge(srv.URL, "secret"),
+		notify:     make(chan struct{}, 8),
+	}
+	apiFailing, err := NewBlueBubblesConnector(lbFailing)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bbFailing := apiFailing.(*blueBubbles)
+	bbFailing.contactRefreshInterval = 15 * time.Millisecond
+
+	readyFailing := make(chan struct{})
+	if err := bbFailing.Start(func() { close(readyFailing) }); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	<-readyFailing
+	time.Sleep(60 * time.Millisecond)
+	bbFailing.Stop()
+	if hits := contactHits.Load(); hits < 2 {
+		t.Fatalf("expected contactRefreshLoop to attempt refresh while failing, got %d hits", hits)
+	}
+	if got := lbFailing.refreshed.Load(); got != 0 {
+		t.Fatalf("expected 0 OnContactsRefreshed calls when RefreshContactList fails, got %d", got)
+	}
+
+	// 3. PeriodicSync disabled + successful refresh: listener IS called after loop tick.
+	failContacts.Store(false)
+	lbSuccess := &contactsRefreshedListenerBridge{
+		fakeBridge: newFakeBridge(srv.URL, "secret"),
+		notify:     make(chan struct{}, 8),
+	}
+	apiSuccess, err := NewBlueBubblesConnector(lbSuccess)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bbSuccess := apiSuccess.(*blueBubbles)
+	bbSuccess.contactRefreshInterval = 15 * time.Millisecond
+
+	readySuccess := make(chan struct{})
+	if err := bbSuccess.Start(func() { close(readySuccess) }); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	<-readySuccess
+
+	select {
+	case <-lbSuccess.notify:
+	case <-time.After(time.Second):
+		bbSuccess.Stop()
+		t.Fatal("timed out waiting for OnContactsRefreshed notification")
+	}
+	bbSuccess.Stop()
+	if got := lbSuccess.refreshed.Load(); got < 1 {
+		t.Fatalf("expected at least 1 OnContactsRefreshed call, got %d", got)
+	}
+}

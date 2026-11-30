@@ -568,6 +568,13 @@ func (bb *blueBubbles) contactRefreshLoop() {
 		case <-ticker.C:
 			if err := bb.RefreshContactList(); err != nil {
 				bb.log.Warn().Err(err).Msg("Failed to periodically refresh contacts from BlueBubbles")
+				continue
+			}
+			if bb.context().Err() != nil {
+				return
+			}
+			if listener, ok := bb.bridge.(imessage.ContactsRefreshedListener); ok && listener != nil {
+				listener.OnContactsRefreshed()
 			}
 		}
 	}

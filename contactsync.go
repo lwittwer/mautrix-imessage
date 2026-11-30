@@ -19,7 +19,11 @@ package main
 import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
+
+var _ imessage.ContactsRefreshedListener = (*IMBridge)(nil)
 
 type groupProfileSyncStats struct {
 	RoomsChecked       int
@@ -30,6 +34,15 @@ type groupProfileSyncStats struct {
 	MembersSkipped     int
 	MembersFailed      int
 	ReadbackMismatches int
+}
+
+// OnContactsRefreshed reconciles existing puppet profiles and room metadata
+// after a connector refreshes its contact cache outside of PeriodicSync.
+func (br *IMBridge) OnContactsRefreshed() {
+	if br == nil || !br.waitReady() {
+		return
+	}
+	br.syncBlueBubblesContactProfiles()
 }
 
 // syncBlueBubblesContactProfiles reconciles existing puppet profiles, their DM

@@ -1123,3 +1123,59 @@ func TestRefreshContactsAndSyncCommandsReconcileProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestOnContactsRefreshedReconcilesProfiles(t *testing.T) {
+	db := newContactSyncTestDB(t)
+	mockMX := newMockGroupMatrixServer()
+	mxSrv := httptest.NewServer(mockMX.handler())
+	defer mxSrv.Close()
+
+	imAPI := &fakeContactSyncIMAPI{
+		contacts: map[string]*imessage.Contact{
+			"+15558888888": {FirstName: "Grace"},
+		},
+	}
+	br, _ := newContactSyncTestBridge(t, db, "bluebubbles", mxSrv.URL, imAPI)
+	br.ready = make(chan struct{})
+	br.stop = make(chan struct{})
+	br.AS.StateStore.SetMembership("!grp8:example.com", br.Bot.UserID, event.MembershipJoin)
+	br.AS.StateStore.SetMembership("!grp8:example.com", br.user.MXID, event.MembershipJoin)
+
+	insertDBPuppet(db, "+15558888888", "+15558888888", id.ContentURI{})
+	insertDBPortal(db, "iMessage;+;group8", "!grp8:example.com", "Team", id.ContentURI{})
+	graceMXID := br.FormatPuppetMXID("+15558888888")
+	mockMX.setMember("!grp8:example.com", graceMXID, true, map[string]any{
+		"membership":  "join",
+		"displayname": "+15558888888",
+	})
+
+	// When stopped before ready, OnContactsRefreshed exits without syncing.
+	br.markStopped()
+	br.OnContactsRefreshed()
+	mockMX.mu.Lock()
+	putsWhileStopped := mockMX.statePutCount
+	mockMX.mu.Unlock()
+	if putsWhileStopped != 0 {
+		t.Fatalf("expected no state updates when bridge is stopped before ready, got %d", putsWhileStopped)
+	}
+
+	// Once ready, OnContactsRefreshed reconciles puppet and group member profiles.
+	br.stop = make(chan struct{})
+	br.stopOnce = sync.Once{}
+	br.markReady()
+	br.OnContactsRefreshed()
+
+	mockMX.mu.Lock()
+	putsAfterReady := mockMX.statePutCount
+	lastPutName := mockMX.lastPutBody["displayname"]
+	mockMX.mu.Unlock()
+	if putsAfterReady != 1 {
+		t.Fatalf("expected OnContactsRefreshed to reconcile group member state once, got %d puts", putsAfterReady)
+	}
+	if lastPutName != "Grace" {
+		t.Fatalf("expected group member displayname updated to Grace, got %v", lastPutName)
+	}
+	if reloaded := db.Puppet.Get("+15558888888"); reloaded.Displayname != "Grace" {
+		t.Fatalf("expected puppet displayname updated to Grace, got %q", reloaded.Displayname)
+	}
+}

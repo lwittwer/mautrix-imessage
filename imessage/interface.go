@@ -87,6 +87,13 @@ type CapabilitiesListener interface {
 	OnCapabilitiesChanged()
 }
 
+// ContactsRefreshedListener is optionally implemented by the bridge to react
+// after a connector refreshes its contact cache in the background (e.g. when
+// bridge-level periodic sync is disabled).
+type ContactsRefreshedListener interface {
+	OnContactsRefreshed()
+}
+
 type KVStore interface {
 	GetKV(key string) string
 	SetKV(key, value string)
