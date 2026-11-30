@@ -31,5 +31,25 @@ export:
 export LIBRARY_PATH=/opt/homebrew/lib CPATH=/opt/homebrew/include
 ```
 
+`./build.sh` enables HEIF support when Homebrew's `libheif` is installed. Set
+`NO_HEIF=1` to build without it.
+
+### Building for another Mac
+To build on one Mac and run the bridge on another (for example an Intel Mac
+running an older macOS), build a static `libolm` for the target once, then pass
+the target to `./build.sh`:
+
+```sh
+./build-olm.sh x86_64 15.0
+GOARCH=amd64 MACOSX_DEPLOYMENT_TARGET=15.0 \
+	OLM_PREFIX=$PWD/build/olm-3.2.16-x86_64-macos15.0 ./build.sh
+```
+
+The resulting binary only links system libraries, so the target Mac does not
+need Homebrew. HEIF support is disabled when cross-compiling, because
+`libheif` would have to be installed on the target. Use `GOARCH=arm64` and
+`./build-olm.sh arm64 <version>` for an Apple Silicon target running an older
+macOS.
+
 ## Discussion
 Matrix room: [#imessage:maunium.net](https://matrix.to/#/#imessage:maunium.net)
