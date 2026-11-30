@@ -13,21 +13,33 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-var roomFeaturesEvent = event.Type{Type: "com.beeper.room_features", Class: event.StateEventType}
+var (
+	roomFeaturesEvent                               = event.Type{Type: "com.beeper.room_features", Class: event.StateEventType}
+	_                 imessage.CapabilitiesListener = (*IMBridge)(nil)
+)
+
+// isSMSLikeService reports whether service lacks iMessage-only features such as
+// message editing, unsending, inline replies, and custom emoji tapbacks.
+func isSMSLikeService(service string) bool {
+	return service == "SMS" || service == "RCS"
+}
 
 // blueBubblesRoomFeatures builds the client-facing com.beeper.room_features
 // capability payload used by Beeper clients. It is distinct from the
 // connector's internal capabilities and BlueBubbles server info.
 func blueBubblesRoomFeatures(caps imessage.ConnectorCapabilities, unicodeEmoji bool, service string) map[string]any {
-	// Explicit or resolved SMS rooms retain conservative transport restrictions,
+	// Explicit or resolved SMS/RCS rooms retain conservative transport restrictions,
 	// while iMessage and unresolved "any" rooms retain full connector capabilities.
-	if service == "SMS" {
+	if isSMSLikeService(service) {
 		caps.EditMessages = false
 		caps.UnsendMessages = false
 		caps.SendCaptions = false
-		caps.SendReadReceipts = false
-		caps.SendTypingNotifications = false
+		caps.SendReplies = false
 		unicodeEmoji = false
+		if service == "SMS" {
+			caps.SendReadReceipts = false
+			caps.SendTypingNotifications = false
+		}
 	}
 	level := func(supported bool) int {
 		if supported {
@@ -45,7 +57,7 @@ func blueBubblesRoomFeatures(caps imessage.ConnectorCapabilities, unicodeEmoji b
 	features := map[string]any{
 		"file":            files,
 		"max_text_length": 20000,
-		"reply":           level(caps.SendTapbacks && service != "SMS"),
+		"reply":           level(caps.SendReplies),
 		"edit":            level(caps.EditMessages),
 		"delete":          level(caps.UnsendMessages),
 		"reaction":        level(caps.SendTapbacks),
@@ -56,7 +68,14 @@ func blueBubblesRoomFeatures(caps imessage.ConnectorCapabilities, unicodeEmoji b
 		"typing_notifications":   caps.SendTypingNotifications,
 	}
 	if !unicodeEmoji || !caps.SendTapbacks {
-		features["allowed_reactions"] = []string{"\u2764\ufe0f", "\U0001f44d\ufe0f", "\U0001f44e\ufe0f", "\U0001f602", "\u203c\ufe0f", "\u2753"}
+		features["allowed_reactions"] = []string{
+			imessage.TapbackLove.Emoji(),
+			imessage.TapbackLike.Emoji(),
+			imessage.TapbackDislike.Emoji(),
+			imessage.TapbackLaugh.Emoji(),
+			imessage.TapbackEmphasis.Emoji(),
+			imessage.TapbackQuestion.Emoji(),
+		}
 	}
 	encoded, _ := json.Marshal(features)
 	digest := sha256.Sum256(encoded)
@@ -71,9 +90,12 @@ func (portal *Portal) getRoomFeatures() map[string]any {
 	if portal.bridge.Config.IMessage.Platform != "bluebubbles" {
 		return nil
 	}
+	if readyAPI, ok := portal.bridge.IM.(imessage.CapabilitiesReadyAPI); ok && !readyAPI.CapabilitiesKnown() {
+		return nil
+	}
 	service := portal.effectiveService()
 	caps := portal.bridge.IM.Capabilities()
-	unicodeEmoji := caps.SendCustomEmojiTapbacks && service != "SMS"
+	unicodeEmoji := caps.SendCustomEmojiTapbacks && !isSMSLikeService(service)
 	return blueBubblesRoomFeatures(caps, unicodeEmoji, service)
 }
 
@@ -207,8 +229,18 @@ func (portal *Portal) UpdateRoomFeatures() {
 	}
 }
 
+func (br *IMBridge) OnCapabilitiesChanged() {
+	if br == nil || !br.waitReady() {
+		return
+	}
+	br.refreshRoomFeatures()
+}
+
 func (br *IMBridge) refreshRoomFeatures() {
 	if br == nil || br.Config == nil || br.Config.IMessage.Platform != "bluebubbles" || br.DB == nil || br.DB.Portal == nil {
+		return
+	}
+	if readyAPI, ok := br.IM.(imessage.CapabilitiesReadyAPI); ok && !readyAPI.CapabilitiesKnown() {
 		return
 	}
 	for _, portal := range br.GetAllPortals() {

@@ -35,6 +35,25 @@ func (f *fakeRoomFeaturesAPI) Capabilities() imessage.ConnectorCapabilities {
 	return f.caps
 }
 
+type fakeReadyRoomFeaturesAPI struct {
+	imessage.API
+	mu    sync.RWMutex
+	known bool
+	caps  imessage.ConnectorCapabilities
+}
+
+func (f *fakeReadyRoomFeaturesAPI) Capabilities() imessage.ConnectorCapabilities {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.caps
+}
+
+func (f *fakeReadyRoomFeaturesAPI) CapabilitiesKnown() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.known
+}
+
 func TestRoomFeaturesAvailableToAndroidRoomStateRefresh(t *testing.T) {
 	features := blueBubblesRoomFeatures(imessage.ConnectorCapabilities{SendTapbacks: true}, true, "any")
 	bridgeKey := "fi.mau.imessage://any/any;-;test"
@@ -69,6 +88,7 @@ func TestBlueBubblesRoomFeatures(t *testing.T) {
 	caps := imessage.ConnectorCapabilities{
 		SendTapbacks:            true,
 		SendCustomEmojiTapbacks: true,
+		SendReplies:             true,
 		SendCaptions:            true,
 		EditMessages:            true,
 		UnsendMessages:          true,
@@ -98,10 +118,26 @@ func TestBlueBubblesRoomFeatures(t *testing.T) {
 		t.Fatalf("Lost read_receipts/typing_notifications: %+v", wire)
 	}
 
+	// SendReplies controls reply independently of SendTapbacks.
+	noReplyCaps := caps
+	noReplyCaps.SendReplies = false
+	noReply := blueBubblesRoomFeatures(noReplyCaps, true, "iMessage")
+	if noReply["reply"] != -2 || noReply["reaction"] != 2 {
+		t.Fatalf("expected reply=-2 when SendReplies=false even with SendTapbacks=true, got %+v", noReply)
+	}
+
 	classic := blueBubblesRoomFeatures(caps, false, "iMessage")
+	wantClassic := []string{
+		imessage.TapbackLove.Emoji(),
+		imessage.TapbackLike.Emoji(),
+		imessage.TapbackDislike.Emoji(),
+		imessage.TapbackLaugh.Emoji(),
+		imessage.TapbackEmphasis.Emoji(),
+		imessage.TapbackQuestion.Emoji(),
+	}
 	allowed, ok := classic["allowed_reactions"].([]string)
-	if !ok || len(allowed) != 6 || classic["id"] == unicode["id"] {
-		t.Fatalf("Classic mode must retain six reactions and a distinct capability ID: %+v", classic)
+	if !ok || !reflect.DeepEqual(allowed, wantClassic) || classic["id"] == unicode["id"] {
+		t.Fatalf("Classic mode must retain six canonical Tapback emojis and a distinct capability ID: got %+v", classic)
 	}
 
 	unified := blueBubblesRoomFeatures(caps, true, "any")
@@ -122,7 +158,18 @@ func TestBlueBubblesRoomFeatures(t *testing.T) {
 		t.Fatalf("SMS must not inherit iMessage-only capabilities: %+v", sms)
 	}
 
+	// RCS disables iMessage-only edit/delete/reply/caption/custom-emoji while preserving read receipts and typing.
+	rcs := blueBubblesRoomFeatures(caps, true, "RCS")
+	rcsAllowed, ok := rcs["allowed_reactions"].([]string)
+	if !ok || len(rcsAllowed) != 6 || rcs["reaction"] != 2 || rcs["reaction_count"] != 1 {
+		t.Fatalf("RCS must use classic 6-emoji reactions: %+v", rcs)
+	}
+	if rcs["reply"] != -2 || rcs["edit"] != -2 || rcs["delete"] != -2 || rcs["read_receipts"] != true || rcs["typing_notifications"] != true {
+		t.Fatalf("unexpected RCS capabilities: %+v", rcs)
+	}
+
 	caps.SendTapbacks = false
+	caps.SendReplies = false
 	disabled := blueBubblesRoomFeatures(caps, true, "iMessage")
 	if disabled["reaction"] != -2 || disabled["reply"] != -2 {
 		t.Fatalf("Advertised reactions/replies without private API: %+v", disabled)
@@ -151,6 +198,7 @@ func TestPortalGetRoomFeaturesUsesEffectiveService(t *testing.T) {
 	caps := imessage.ConnectorCapabilities{
 		SendTapbacks:            true,
 		SendCustomEmojiTapbacks: true,
+		SendReplies:             true,
 		EditMessages:            true,
 		UnsendMessages:          true,
 		SendCaptions:            true,
@@ -177,6 +225,16 @@ func TestPortalGetRoomFeaturesUsesEffectiveService(t *testing.T) {
 	}
 	if _, restricted := f1["allowed_reactions"]; restricted {
 		t.Fatalf("expected unrestricted Unicode reactions for unresolved any;-; portal, got %+v", f1)
+	}
+
+	// Once any;-; resolves to RCS, getRoomFeatures drops iMessage-only features and custom emoji.
+	anyPortal.noteMessageService("RCS")
+	fRCS := anyPortal.getRoomFeatures()
+	if fRCS == nil || fRCS["reply"] != -2 || fRCS["edit"] != -2 || fRCS["delete"] != -2 || fRCS["read_receipts"] != true || fRCS["typing_notifications"] != true {
+		t.Fatalf("expected conservative RCS features for resolved RCS any;-; portal, got %+v", fRCS)
+	}
+	if allowed, ok := fRCS["allowed_reactions"].([]string); !ok || len(allowed) != 6 {
+		t.Fatalf("expected 6-emoji allowlist for resolved RCS any;-; portal, got %+v", fRCS)
 	}
 
 	// Once any;-; resolves to SMS, getRoomFeatures must switch to conservative SMS capabilities.
@@ -282,6 +340,7 @@ func TestPortalRoomFeaturesPublishCacheAndCreateContent(t *testing.T) {
 		caps: imessage.ConnectorCapabilities{
 			SendTapbacks:            true,
 			SendCustomEmojiTapbacks: true,
+			SendReplies:             true,
 			SendCaptions:            true,
 			EditMessages:            true,
 			UnsendMessages:          true,
@@ -478,6 +537,133 @@ func TestPortalRoomFeaturesPublishCacheAndCreateContent(t *testing.T) {
 	if len(sent) != 0 {
 		mu.Unlock()
 		t.Fatalf("expected no sends when Bot or Bot.Client is nil, got %d", len(sent))
+	}
+	mu.Unlock()
+}
+
+func TestRoomFeaturesSkipsUnknownCapabilitiesAndRepublishesOnChange(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect(filepath.Join(t.TempDir(), "roomfeatures_caps.db"), "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	var sentBodies []map[string]any
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/com.beeper.room_features") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sentBodies = append(sentBodies, body)
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"event_id":"$state-evt"}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{AppToken: "token"}
+	as.StateStore.MarkRegistered("@bot:example.com")
+	roomID := id.RoomID("!caps:example.com")
+	as.StateStore.SetMembership(roomID, "@bot:example.com", event.MembershipJoin)
+	botClient, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	botIntent := as.NewIntentAPI("bot")
+	botIntent.Client = botClient
+	botIntent.UserID = "@bot:example.com"
+	botIntent.IsCustomPuppet = true
+
+	readyAPI := &fakeReadyRoomFeaturesAPI{known: false}
+	zlog := zerolog.Nop()
+	base := &bridgeconfig.BaseConfig{}
+	br := &IMBridge{
+		DB: db,
+		Config: &config.Config{
+			BaseConfig: base,
+			IMessage:   imessage.PlatformConfig{Platform: "bluebubbles"},
+		},
+		IM:            readyAPI,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.Bot = botIntent
+
+	dbPortal := db.Portal.New()
+	dbPortal.GUID = "iMessage;+;caps1"
+	dbPortal.MXID = roomID
+	dbPortal.Insert(nil)
+	portal := &Portal{
+		Portal:     dbPortal,
+		bridge:     br,
+		log:        log.DefaultLogger,
+		zlog:       zlog,
+		Identifier: imessage.ParseIdentifier(dbPortal.GUID),
+	}
+	br.portalsByGUID[dbPortal.GUID] = portal
+
+	// 1. Startup server-info fetch failed (CapabilitiesKnown == false): must NOT publish or cache bogus -2 features.
+	if got := portal.getRoomFeatures(); got != nil {
+		t.Fatalf("expected nil room features while CapabilitiesKnown() is false, got %+v", got)
+	}
+	br.refreshRoomFeatures()
+	mu.Lock()
+	if len(sentBodies) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 state sends while CapabilitiesKnown() is false, got %d", len(sentBodies))
+	}
+	mu.Unlock()
+	if got := db.KV.Get(database.KVRoomFeaturesPrefix + string(roomID)); got != "" {
+		t.Fatalf("expected empty KV cache while CapabilitiesKnown() is false, got %q", got)
+	}
+
+	// 2. Reconnect fetches server info with Private API enabled -> OnCapabilitiesChanged publishes full features.
+	readyAPI.mu.Lock()
+	readyAPI.known = true
+	readyAPI.caps = imessage.ConnectorCapabilities{
+		SendTapbacks:            true,
+		SendCustomEmojiTapbacks: true,
+		SendReplies:             true,
+		EditMessages:            true,
+		UnsendMessages:          true,
+		SendCaptions:            true,
+	}
+	readyAPI.mu.Unlock()
+
+	br.OnCapabilitiesChanged()
+	mu.Lock()
+	if len(sentBodies) != 2 || sentBodies[0]["edit"] != float64(2) || sentBodies[0]["reply"] != float64(2) {
+		mu.Unlock()
+		t.Fatalf("expected 2 full-feature state events after OnCapabilitiesChanged, got %+v", sentBodies)
+	}
+	if _, restricted := sentBodies[0]["allowed_reactions"]; restricted {
+		mu.Unlock()
+		t.Fatalf("expected unrestricted Unicode reactions after Private API enabled, got %+v", sentBodies[0])
+	}
+	sentBodies = nil
+	mu.Unlock()
+
+	// 3. Private API later flips off -> OnCapabilitiesChanged republishes disabled features.
+	readyAPI.mu.Lock()
+	readyAPI.caps = imessage.ConnectorCapabilities{SendCaptions: true}
+	readyAPI.mu.Unlock()
+
+	br.OnCapabilitiesChanged()
+	mu.Lock()
+	if len(sentBodies) != 2 || sentBodies[0]["edit"] != float64(-2) || sentBodies[0]["reaction"] != float64(-2) || sentBodies[0]["reply"] != float64(-2) {
+		mu.Unlock()
+		t.Fatalf("expected 2 disabled-feature state events after Private API flipped off, got %+v", sentBodies)
 	}
 	mu.Unlock()
 }

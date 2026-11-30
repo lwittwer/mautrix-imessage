@@ -89,6 +89,7 @@ var (
 	_ imessage.GroupCreationWithMessageAPI = (*blueBubbles)(nil)
 	_ imessage.GroupAdminAPI               = (*blueBubbles)(nil)
 	_ imessage.HealthAPI                   = (*blueBubbles)(nil)
+	_ imessage.CapabilitiesReadyAPI        = (*blueBubbles)(nil)
 )
 
 type blueBubbles struct {
@@ -395,20 +396,36 @@ func serverVersionAtLeast(serverVersion, minVersion string) bool {
 	return compareSemverPrerelease(got.prerelease, want.prerelease) >= 0
 }
 
+func (bb *blueBubbles) CapabilitiesKnown() bool {
+	bb.healthMu.RLock()
+	known := bb.hasServerInfo
+	bb.healthMu.RUnlock()
+	return known
+}
+
 func (bb *blueBubbles) applyServerInfo(info ServerInfo) {
+	bb.healthMu.Lock()
+	hadServerInfo := bb.hasServerInfo
+	prevCaps := bb.Capabilities()
 	bb.usingPrivateAPI.Store(info.PrivateAPI)
 	bb.supportsCustomEmojiTapbacks.Store(
 		bb.customEmojiTapbacksConfigured() || serverVersionAtLeast(info.ServerVersion, minCustomEmojiTapbacksServerVersion),
 	)
-	bb.healthMu.Lock()
 	bb.serverInfo = info
 	bb.hasServerInfo = true
+	newCaps := bb.Capabilities()
 	bb.healthMu.Unlock()
+
 	if info.PrivateAPI && info.HelperConnected != nil && !*info.HelperConnected {
 		bb.log.Warn().
 			Str("serverVersion", info.ServerVersion).
 			Str("osVersion", info.OSVersion).
 			Msg("BlueBubbles reports Private API enabled, but helper_connected is false; Private API actions may fail until the helper reconnects to Messages.app")
+	}
+	if !hadServerInfo || newCaps != prevCaps {
+		if listener, ok := bb.bridge.(imessage.CapabilitiesListener); ok && listener != nil {
+			go listener.OnCapabilitiesChanged()
+		}
 	}
 }
 
@@ -3599,7 +3616,8 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 }
 
 func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, associatedMessageEmoji string) (tbType imessage.TapbackType, customEmoji string) {
-	raw := strings.TrimSpace(strings.ToLower(associatedMessageType))
+	trimmed := strings.TrimSpace(associatedMessageType)
+	raw := strings.ToLower(trimmed)
 
 	// Numeric associated message types (2000-2006 add, 3000-3006 remove)
 	if n, err := strconv.Atoi(raw); err == nil {
@@ -3617,17 +3635,17 @@ func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, 
 	name := strings.TrimPrefix(raw, "-")
 
 	switch name {
-	case "love":
+	case "love", "loved":
 		tbType = imessage.TapbackLove
-	case "dislike":
+	case "dislike", "disliked":
 		tbType = imessage.TapbackDislike
-	case "like":
+	case "like", "liked":
 		tbType = imessage.TapbackLike
-	case "laugh":
+	case "laugh", "laughed":
 		tbType = imessage.TapbackLaugh
-	case "emphasize", "emphasis":
+	case "emphasize", "emphasized", "emphasis":
 		tbType = imessage.TapbackEmphasis
-	case "question":
+	case "question", "questioned":
 		tbType = imessage.TapbackQuestion
 	case "emoji":
 		tbType = imessage.TapbackCustomEmoji
@@ -3639,7 +3657,7 @@ func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, 
 		} else {
 			// Some BlueBubbles builds send the Unicode emoji directly in
 			// associatedMessageType (e.g. "🔥" or "-🔥").
-			direct := strings.TrimPrefix(associatedMessageType, "-")
+			direct := strings.TrimPrefix(trimmed, "-")
 			if !imessage.IsValidCustomEmoji(direct) {
 				return 0, ""
 			}
@@ -3886,6 +3904,7 @@ func (bb *blueBubbles) Capabilities() imessage.ConnectorCapabilities {
 		MessageSendResponses:     true,
 		SendTapbacks:             privateAPI,
 		SendCustomEmojiTapbacks:  privateAPI && bb.supportsCustomEmojiTapbacks.Load(),
+		SendReplies:              privateAPI,
 		UnsendMessages:           privateAPI,
 		EditMessages:             privateAPI,
 		GroupAdmin:               privateAPI,

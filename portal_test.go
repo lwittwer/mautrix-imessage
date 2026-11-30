@@ -1974,4 +1974,24 @@ func TestHandleMatrixReactionUnicodeAndSMSFallback(t *testing.T) {
 	if len(fakeIM.customCalls) != 1 || fakeIM.customCalls[0] != "🤣" || len(fakeIM.classicCalls) != 0 {
 		t.Fatalf("unresolved any-portal should preserve 🤣 as custom emoji: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
 	}
+
+	// 5. Explicit RCS and resolved-RCS "any;+;" chats fall back to classic folding like SMS.
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	rcsPortal := setupPortal("RCS;+;grp5", "!rcs:example.com", "rcs-msg-1", "$rcs-msg-1")
+	rcsPortal.HandleMatrixReaction(reactEvent("$rcsr1", "!rcs:example.com", "$rcs-msg-1", "💙"))
+	rcsPortal.HandleMatrixReaction(reactEvent("$rcsr2", "!rcs:example.com", "$rcs-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLove {
+		t.Fatalf("RCS portal should fold 💙->love and drop 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
+
+	fakeIM.classicCalls = nil
+	fakeIM.customCalls = nil
+	anyRCSPortal := setupPortal("any;+;grp6", "!anyrcs:example.com", "anyrcs-msg-1", "$anyrcs-msg-1")
+	anyRCSPortal.noteMessageService("RCS")
+	anyRCSPortal.HandleMatrixReaction(reactEvent("$arcsr1", "!anyrcs:example.com", "$anyrcs-msg-1", "👍🏽"))
+	anyRCSPortal.HandleMatrixReaction(reactEvent("$arcsr2", "!anyrcs:example.com", "$anyrcs-msg-1", "🔥"))
+	if len(fakeIM.customCalls) != 0 || len(fakeIM.classicCalls) != 1 || fakeIM.classicCalls[0] != imessage.TapbackLike {
+		t.Fatalf("resolved RCS any-portal should fold 👍🏽->like and drop 🔥: classic=%v custom=%v", fakeIM.classicCalls, fakeIM.customCalls)
+	}
 }

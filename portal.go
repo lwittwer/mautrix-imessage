@@ -2063,7 +2063,7 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 	}
 
 	customAPI, hasCustomAPI := portal.bridge.IM.(imessage.CustomEmojiTapbackAPI)
-	allowCustom := hasCustomAPI && portal.bridge.IM.Capabilities().SendCustomEmojiTapbacks && portal.effectiveService() != "SMS"
+	allowCustom := hasCustomAPI && portal.bridge.IM.Capabilities().SendCustomEmojiTapbacks && !isSMSLikeService(portal.effectiveService())
 	tapbackType, customEmoji := imessage.ReactionFromEmoji(reaction.RelatesTo.Key, allowCustom)
 	if tapbackType == 0 {
 		doError("Unknown reaction type %s in %s", reaction.RelatesTo.Key, reaction.RelatesTo.EventID)

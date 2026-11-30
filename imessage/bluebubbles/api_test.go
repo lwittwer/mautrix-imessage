@@ -2633,6 +2633,8 @@ func TestConvertBBDirectEmojiTapback(t *testing.T) {
 	}{
 		{name: "direct add fire", assocType: "🔥", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥"},
 		{name: "direct remove fire", assocType: "-🔥", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥", wantRemove: true},
+		{name: "direct trimmed add fire", assocType: " 🔥 ", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥"},
+		{name: "direct trimmed remove fire", assocType: " -🔥 ", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🔥", wantRemove: true},
 		{name: "direct blue heart", assocType: "💙", wantType: imessage.TapbackCustomEmoji, wantEmoji: "💙"},
 		{name: "direct remove rofl", assocType: "-🤣", wantType: imessage.TapbackCustomEmoji, wantEmoji: "🤣", wantRemove: true},
 		{name: "direct family zwj", assocType: "👨‍👩‍👧‍👦", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👨‍👩‍👧‍👦"},
@@ -2642,7 +2644,9 @@ func TestConvertBBDirectEmojiTapback(t *testing.T) {
 		{name: "named emoji field", assocType: "emoji", assocEmoji: "👍🏽", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👍🏽"},
 		{name: "named remove emoji field", assocType: "-emoji", assocEmoji: "👩🏽‍💻", wantType: imessage.TapbackCustomEmoji, wantEmoji: "👩🏽‍💻", wantRemove: true},
 		{name: "classic love", assocType: "love", wantType: imessage.TapbackLove, wantEmoji: "❤️"},
+		{name: "classic loved", assocType: "loved", wantType: imessage.TapbackLove, wantEmoji: "❤️"},
 		{name: "classic remove like", assocType: "-like", wantType: imessage.TapbackLike, wantEmoji: "👍️", wantRemove: true},
+		{name: "classic remove emphasized", assocType: "-emphasized", wantType: imessage.TapbackEmphasis, wantEmoji: "‼️", wantRemove: true},
 	}
 
 	for _, tc := range cases {
@@ -2677,10 +2681,80 @@ func TestConvertBBDirectEmojiTapback(t *testing.T) {
 	}
 
 	// Unsupported or malformed associatedMessageType values must not produce a Tapback.
-	for _, badType := range []string{"", "sticker", "not-like", "garbage", "1000", "--🔥", " 🔥", "🔥 ", "-"} {
+	for _, badType := range []string{"", "sticker", "not-like", "garbage", "1000", "--🔥", "- 🔥", "🔥 🔥", "-"} {
 		tbType, customEmoji := bb.convertBBTapbackToImessageTapback(badType, "")
 		if tbType != 0 || customEmoji != "" {
 			t.Fatalf("convertBBTapbackToImessageTapback(%q, \"\") = (%d, %q), want (0, \"\")", badType, tbType, customEmoji)
 		}
+	}
+}
+
+type capabilityListenerBridge struct {
+	*fakeBridge
+	changed chan struct{}
+}
+
+func (b *capabilityListenerBridge) OnCapabilitiesChanged() {
+	select {
+	case b.changed <- struct{}{}:
+	default:
+	}
+}
+
+func TestApplyServerInfoNotifiesCapabilitiesListener(t *testing.T) {
+	fb := newFakeBridge("http://127.0.0.1:1234", "secret")
+	lb := &capabilityListenerBridge{
+		fakeBridge: fb,
+		changed:    make(chan struct{}, 4),
+	}
+	api, err := NewBlueBubblesConnector(lb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	if bb.CapabilitiesKnown() {
+		t.Fatal("expected CapabilitiesKnown() to be false before first applyServerInfo")
+	}
+
+	// First server info fetch marks capabilities known and notifies listener.
+	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true})
+	if !bb.CapabilitiesKnown() {
+		t.Fatal("expected CapabilitiesKnown() to be true after applyServerInfo")
+	}
+	if !bb.Capabilities().SendReplies {
+		t.Fatal("expected SendReplies to be true when PrivateAPI is enabled")
+	}
+	select {
+	case <-lb.changed:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnCapabilitiesChanged after initial applyServerInfo")
+	}
+
+	// Re-applying identical server info must NOT fire another notification.
+	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true})
+	select {
+	case <-lb.changed:
+		t.Fatal("did not expect OnCapabilitiesChanged when capabilities are unchanged")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Flipping PrivateAPI off must trigger notification and disable SendReplies/SendTapbacks.
+	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: false})
+	if bb.Capabilities().SendReplies || bb.Capabilities().SendTapbacks {
+		t.Fatalf("expected SendReplies/SendTapbacks false when PrivateAPI is false, got %+v", bb.Capabilities())
+	}
+	select {
+	case <-lb.changed:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnCapabilitiesChanged when PrivateAPI flipped to false")
+	}
+
+	// Flipping PrivateAPI back on must trigger notification again.
+	bb.applyServerInfo(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true})
+	select {
+	case <-lb.changed:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnCapabilitiesChanged when PrivateAPI flipped back to true")
 	}
 }

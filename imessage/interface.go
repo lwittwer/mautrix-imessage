@@ -74,6 +74,19 @@ type HealthAPI interface {
 	GetHealth() *ConnectorHealth
 }
 
+// CapabilitiesReadyAPI is optionally implemented by connectors whose runtime
+// capabilities depend on an initial server probe.
+type CapabilitiesReadyAPI interface {
+	CapabilitiesKnown() bool
+}
+
+// CapabilitiesListener is optionally implemented by the bridge to react when a
+// connector's runtime capabilities become known or change (e.g. after reconnect
+// or a server info refresh).
+type CapabilitiesListener interface {
+	OnCapabilitiesChanged()
+}
+
 type KVStore interface {
 	GetKV(key string) string
 	SetKV(key, value string)
