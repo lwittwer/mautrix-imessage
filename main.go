@@ -372,6 +372,13 @@ func (br *IMBridge) IsCaptionInMessage() bool {
 	return br.Config.Bridge.CaptionInMessage
 }
 
+func (br *IMBridge) IsPeriodicSyncEnabled() bool {
+	if br == nil || br.Config == nil {
+		return false
+	}
+	return br.Config.Bridge.PeriodicSync
+}
+
 func (br *IMBridge) ipcResetEncryption(_ json.RawMessage) interface{} {
 	br.Crypto.Reset(true)
 	return PingResponse{true}

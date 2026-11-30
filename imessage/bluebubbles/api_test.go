@@ -32,8 +32,9 @@ type fakeBridge struct {
 	mu               sync.Mutex
 	statuses         []imessage.BridgeStatus
 	messagesSince    map[string][]string
-	kv               map[string]string
-	captionInMessage bool
+	kv                  map[string]string
+	captionInMessage    bool
+	periodicSyncEnabled bool
 }
 
 func newFakeBridge(url, password string) *fakeBridge {
@@ -112,6 +113,9 @@ func (f *fakeBridge) DeleteKVPrefixOlderThan(prefix string, cutoff int64) (int64
 }
 func (f *fakeBridge) IsCaptionInMessage() bool {
 	return f.captionInMessage
+}
+func (f *fakeBridge) IsPeriodicSyncEnabled() bool {
+	return f.periodicSyncEnabled
 }
 
 func (f *fakeBridge) getStatuses() []imessage.BridgeStatus {
@@ -2781,5 +2785,65 @@ func TestGetContactInfoTraceLogOmitsAvatarPayload(t *testing.T) {
 	}
 	if !strings.Contains(logged, `"matched":false`) {
 		t.Fatalf("expected trace logs to contain matched=false, got:\n%s", logged)
+	}
+}
+
+func TestStartSkipsContactRefreshLoopWhenPeriodicSyncEnabled(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	runCase := func(t *testing.T, periodicSyncEnabled bool) int32 {
+		t.Helper()
+		var contactHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/server/info":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": 200,
+					"data":   map[string]any{"private_api": false, "server_version": "1.9.7"},
+				})
+			case "/api/v1/contact":
+				contactHits.Add(1)
+				_ = json.NewEncoder(w).Encode(ContactResponse{Status: 200, Data: []Contact{}})
+			case "/socket.io/":
+				ws, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				_ = ws.WriteMessage(websocket.TextMessage, []byte(`0{"sid":"s","pingInterval":25000,"pingTimeout":20000}`))
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+				_ = ws.WriteMessage(websocket.TextMessage, []byte(`40{"sid":"ns"}`))
+				for {
+					if _, _, err := ws.ReadMessage(); err != nil {
+						return
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		bb, bridge := newTestConnector(t, srv.URL)
+		bridge.periodicSyncEnabled = periodicSyncEnabled
+		bb.contactRefreshInterval = 15 * time.Millisecond
+
+		ready := make(chan struct{})
+		if err := bb.Start(func() { close(ready) }); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		<-ready
+		time.Sleep(80 * time.Millisecond)
+		bb.Stop()
+		return contactHits.Load()
+	}
+
+	if hits := runCase(t, true); hits != 1 {
+		t.Fatalf("expected only initial Start() contact fetch (1) when PeriodicSync is enabled, got %d", hits)
+	}
+	if hits := runCase(t, false); hits < 2 {
+		t.Fatalf("expected connector contactRefreshLoop to run when PeriodicSync is disabled, got %d hits", hits)
 	}
 }

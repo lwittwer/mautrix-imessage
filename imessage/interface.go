@@ -85,6 +85,10 @@ type CaptionConfig interface {
 	IsCaptionInMessage() bool
 }
 
+type PeriodicSyncConfig interface {
+	IsPeriodicSyncEnabled() bool
+}
+
 type API interface {
 	Start(readyCallback func()) error
 	Stop()

@@ -493,7 +493,12 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 	bb.sendBridgeState("CONNECTED", "", "")
 
 	go bb.wsLoop()
-	go bb.contactRefreshLoop()
+	// Skip the connector's own hourly contact refresh ticker when bridge-level
+	// PeriodicSync is enabled, since PeriodicSync already calls
+	// RefreshContactList() and reconciles contact profiles on the same cadence.
+	if cfg, ok := bb.bridge.(imessage.PeriodicSyncConfig); !ok || !cfg.IsPeriodicSyncEnabled() {
+		go bb.contactRefreshLoop()
+	}
 	go bb.editKVCleanupLoop()
 
 	// Notify main this API is fully loaded
