@@ -667,3 +667,129 @@ func TestRoomFeaturesSkipsUnknownCapabilitiesAndRepublishesOnChange(t *testing.T
 	}
 	mu.Unlock()
 }
+
+func TestRoomFeaturesCoalescedRefreshConvergesToLatestCapabilities(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect(filepath.Join(t.TempDir(), "roomfeatures_coalesce.db"), "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	firstSendStarted := make(chan struct{})
+	releaseFirstSend := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var lastSent map[string]any
+
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/com.beeper.room_features") {
+			firstOnce.Do(func() {
+				close(firstSendStarted)
+				<-releaseFirstSend
+			})
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastSent = body
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"event_id":"$state-evt"}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{AppToken: "token"}
+	as.StateStore.MarkRegistered("@bot:example.com")
+	roomID := id.RoomID("!coalesce:example.com")
+	as.StateStore.SetMembership(roomID, "@bot:example.com", event.MembershipJoin)
+	botClient, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	botIntent := as.NewIntentAPI("bot")
+	botIntent.Client = botClient
+	botIntent.UserID = "@bot:example.com"
+	botIntent.IsCustomPuppet = true
+
+	readyAPI := &fakeReadyRoomFeaturesAPI{
+		known: true,
+		caps:  imessage.ConnectorCapabilities{SendCaptions: true}, // Private API initially off
+	}
+	zlog := zerolog.Nop()
+	base := &bridgeconfig.BaseConfig{}
+	br := &IMBridge{
+		DB: db,
+		Config: &config.Config{
+			BaseConfig: base,
+			IMessage:   imessage.PlatformConfig{Platform: "bluebubbles"},
+		},
+		IM:            readyAPI,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.Bot = botIntent
+
+	dbPortal := db.Portal.New()
+	dbPortal.GUID = "iMessage;+;coalesce1"
+	dbPortal.MXID = roomID
+	dbPortal.Insert(nil)
+	portal := &Portal{
+		Portal:     dbPortal,
+		bridge:     br,
+		log:        log.DefaultLogger,
+		zlog:       zlog,
+		Identifier: imessage.ParseIdentifier(dbPortal.GUID),
+	}
+	br.portalsByGUID[dbPortal.GUID] = portal
+
+	// Pass 1 starts with Private API off and blocks mid-send while holding roomFeaturesLock.
+	pass1Done := make(chan struct{})
+	go func() {
+		defer close(pass1Done)
+		br.OnCapabilitiesChanged()
+	}()
+	<-firstSendStarted
+
+	// While Pass 1 is in flight, Private API flips back on and multiple refreshes arrive.
+	readyAPI.mu.Lock()
+	readyAPI.caps = imessage.ConnectorCapabilities{
+		SendTapbacks:            true,
+		SendCustomEmojiTapbacks: true,
+		SendReplies:             true,
+		EditMessages:            true,
+		UnsendMessages:          true,
+		SendCaptions:            true,
+	}
+	readyAPI.mu.Unlock()
+
+	// Coalesced OnCapabilitiesChanged returns immediately (marking dirty) while a direct
+	// UpdateRoomFeatures caller blocks on roomFeaturesLock and must recompute fresh features.
+	br.OnCapabilitiesChanged()
+	directDone := make(chan struct{})
+	go func() {
+		defer close(directDone)
+		portal.UpdateRoomFeatures()
+	}()
+
+	close(releaseFirstSend)
+	<-pass1Done
+	<-directDone
+
+	mu.Lock()
+	defer mu.Unlock()
+	if lastSent == nil || lastSent["edit"] != float64(2) || lastSent["reply"] != float64(2) || lastSent["reaction"] != float64(2) {
+		t.Fatalf("expected final published room features to reflect Private API ON, got %+v", lastSent)
+	}
+	if _, restricted := lastSent["allowed_reactions"]; restricted {
+		t.Fatalf("expected final published room features to allow arbitrary Unicode reactions, got %+v", lastSent)
+	}
+}

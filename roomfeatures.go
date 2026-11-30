@@ -186,6 +186,13 @@ func (portal *Portal) UpdateRoomFeatures() {
 	if portal == nil || portal.MXID == "" || portal.bridge == nil {
 		return
 	}
+
+	portal.roomFeaturesLock.Lock()
+	defer portal.roomFeaturesLock.Unlock()
+
+	// Compute features and featureID while holding roomFeaturesLock so a caller
+	// waiting on the lock always publishes current capabilities and can never
+	// overwrite newer features with a stale snapshot.
 	features := portal.getRoomFeatures()
 	if features == nil {
 		return
@@ -202,9 +209,6 @@ func (portal *Portal) UpdateRoomFeatures() {
 	if portal.bridge.DB != nil {
 		kv = portal.bridge.DB.KV
 	}
-
-	portal.roomFeaturesLock.Lock()
-	defer portal.roomFeaturesLock.Unlock()
 
 	for _, evt := range roomFeatureStateEvents(portal.getBridgeInfoStateKey(), features) {
 		stateKey := *evt.StateKey
@@ -233,7 +237,26 @@ func (br *IMBridge) OnCapabilitiesChanged() {
 	if br == nil || !br.waitReady() {
 		return
 	}
-	br.refreshRoomFeatures()
+	br.roomFeaturesMu.Lock()
+	if br.roomFeaturesRunning {
+		br.roomFeaturesDirty = true
+		br.roomFeaturesMu.Unlock()
+		return
+	}
+	br.roomFeaturesRunning = true
+	br.roomFeaturesMu.Unlock()
+
+	for {
+		br.refreshRoomFeatures()
+		br.roomFeaturesMu.Lock()
+		if !br.roomFeaturesDirty {
+			br.roomFeaturesRunning = false
+			br.roomFeaturesMu.Unlock()
+			return
+		}
+		br.roomFeaturesDirty = false
+		br.roomFeaturesMu.Unlock()
+	}
 }
 
 func (br *IMBridge) refreshRoomFeatures() {
