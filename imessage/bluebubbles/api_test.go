@@ -29,11 +29,11 @@ import (
 )
 
 type fakeBridge struct {
-	cfg              *imessage.PlatformConfig
-	zlog             zerolog.Logger
-	mu               sync.Mutex
-	statuses         []imessage.BridgeStatus
-	messagesSince    map[string][]string
+	cfg                 *imessage.PlatformConfig
+	zlog                zerolog.Logger
+	mu                  sync.Mutex
+	statuses            []imessage.BridgeStatus
+	messagesSince       map[string][]string
 	kv                  map[string]string
 	captionInMessage    bool
 	periodicSyncEnabled bool

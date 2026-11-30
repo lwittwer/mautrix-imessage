@@ -62,13 +62,13 @@ const (
 	defaultContactRefreshInterval = 1 * time.Hour
 	defaultPendingEditTTL         = 60 * time.Second
 	defaultPendingGroupActionTTL  = 60 * time.Second
-	defaultCatchUpExtraMargin           = 30 * time.Second
-	defaultEditRetractLookback          = 20 * time.Minute
-	defaultCatchUpChatScanWindow        = 24 * time.Hour
-	defaultEditKVTTL                    = 30 * 24 * time.Hour
-	defaultEditKVCleanupInterval        = 24 * time.Hour
-	kvEditedPrefix                      = "bb_edit:"
-	maxTrackedEditedMessages            = 10000
+	defaultCatchUpExtraMargin     = 30 * time.Second
+	defaultEditRetractLookback    = 20 * time.Minute
+	defaultCatchUpChatScanWindow  = 24 * time.Hour
+	defaultEditKVTTL              = 30 * 24 * time.Hour
+	defaultEditKVCleanupInterval  = 24 * time.Hour
+	kvEditedPrefix                = "bb_edit:"
+	maxTrackedEditedMessages      = 10000
 	// Set to the minimum upstream BlueBubbles Server version (e.g. "1.10.0") once
 	// BlueBubblesApp/bluebubbles-server updates its /api/v1/message/react validator
 	// to accept custom emoji reactions. Until then, outbound custom emoji reactions
