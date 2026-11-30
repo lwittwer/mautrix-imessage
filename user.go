@@ -44,7 +44,8 @@ type User struct {
 
 	DoublePuppetIntent     *appservice.IntentAPI
 	doublePuppetMu         sync.RWMutex
-	doublePuppetSwitchLock sync.Mutex
+	doublePuppetSwitchLock sync.RWMutex
+	dbUpdateMu             sync.Mutex
 
 	mgmtCreateLock sync.Mutex
 
@@ -88,12 +89,29 @@ func (user *User) IsLoggedIn() bool {
 	return user == user.bridge.user
 }
 
+func (user *User) Update() {
+	if user == nil || user.User == nil {
+		return
+	}
+	user.dbUpdateMu.Lock()
+	defer user.dbUpdateMu.Unlock()
+	user.doublePuppetMu.RLock()
+	snapshot := *user.User
+	user.doublePuppetMu.RUnlock()
+	snapshot.Update()
+}
+
 func (user *User) GetManagementRoomID() id.RoomID {
-	return user.ManagementRoom
+	user.doublePuppetMu.RLock()
+	roomID := user.ManagementRoom
+	user.doublePuppetMu.RUnlock()
+	return roomID
 }
 
 func (user *User) SetManagementRoom(roomID id.RoomID) {
+	user.doublePuppetMu.Lock()
 	user.ManagementRoom = roomID
+	user.doublePuppetMu.Unlock()
 	user.Update()
 }
 
@@ -163,6 +181,9 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	if !user.bridge.Config.Bridge.SyncDirectChatList {
 		return
 	}
+	user.doublePuppetSwitchLock.RLock()
+	defer user.doublePuppetSwitchLock.RUnlock()
+
 	intent := user.getDoublePuppetIntent()
 	if intent == nil {
 		return
@@ -187,10 +208,6 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 		err = intent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
 		if err != nil {
 			user.log.Warnln("Failed to get m.direct list to update it:", err)
-			return
-		}
-		if user.getDoublePuppetIntent() != intent {
-			user.log.Debugln("Skipping m.direct update because double puppet intent changed or logged out")
 			return
 		}
 		for userID, rooms := range existingChats {
@@ -243,7 +260,11 @@ func (user *User) GetSpaceRoom() id.RoomID {
 		return ""
 	}
 
-	if len(user.SpaceRoom) == 0 {
+	user.doublePuppetMu.RLock()
+	spaceRoom := user.SpaceRoom
+	user.doublePuppetMu.RUnlock()
+
+	if len(spaceRoom) == 0 {
 		name := "iMessage"
 		if user.bridge.Config.IMessage.Platform == "android" {
 			name = "Android SMS"
@@ -275,14 +296,17 @@ func (user *User) GetSpaceRoom() id.RoomID {
 		if err != nil {
 			user.log.Errorln("Failed to auto-create space room:", err)
 		} else {
+			user.doublePuppetMu.Lock()
 			user.SpaceRoom = resp.RoomID
+			spaceRoom = resp.RoomID
+			user.doublePuppetMu.Unlock()
 			user.Update()
-			user.ensureInvited(user.bridge.Bot, user.SpaceRoom, false)
+			user.ensureInvited(user.bridge.Bot, spaceRoom, false)
 		}
-	} else if !user.spaceMembershipChecked && !user.bridge.StateStore.IsInRoom(user.SpaceRoom, user.MXID) {
-		user.ensureInvited(user.bridge.Bot, user.SpaceRoom, false)
+	} else if !user.spaceMembershipChecked && !user.bridge.StateStore.IsInRoom(spaceRoom, user.MXID) {
+		user.ensureInvited(user.bridge.Bot, spaceRoom, false)
 	}
 	user.spaceMembershipChecked = true
 
-	return user.SpaceRoom
+	return spaceRoom
 }

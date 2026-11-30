@@ -67,8 +67,10 @@ const (
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
 	defaultEditKVTTL              = 30 * 24 * time.Hour
 	defaultEditKVCleanupInterval  = 24 * time.Hour
+	defaultInflightOpTTL          = 10 * time.Minute
 	kvEditedPrefix                = "bb_edit:"
 	maxTrackedEditedMessages      = 10000
+	maxTrackedInflightOps         = 10000
 	// Set to the minimum upstream BlueBubbles Server version (e.g. "1.10.0") once
 	// BlueBubblesApp/bluebubbles-server updates its /api/v1/message/react validator
 	// to accept custom emoji reactions. Until then, outbound custom emoji reactions
@@ -98,6 +100,7 @@ type inflightMessageOp struct {
 	id         uint64
 	kind       inflightMessageOpKind
 	dateEdited int64
+	enqueuedAt time.Time
 }
 
 var (
@@ -137,6 +140,8 @@ type blueBubbles struct {
 	lastEdited        map[string]int64
 	inflightOps       map[string][]inflightMessageOp
 	nextInflightOpID  uint64
+	inflightOpTTL     time.Duration
+	inflightOpCap     int
 	pendingEdits      map[string]pendingEdit
 	pendingGroupNames map[string]pendingGroupName
 
@@ -1293,11 +1298,91 @@ func (bb *blueBubbles) isNewEdit(guid string, dateEdited int64) bool {
 	return bb.isUnseenEdit(guid, dateEdited)
 }
 
+func (bb *blueBubbles) getInflightOpTTL() time.Duration {
+	if bb.inflightOpTTL > 0 {
+		return bb.inflightOpTTL
+	}
+	return defaultInflightOpTTL
+}
+
+func (bb *blueBubbles) getInflightOpCap() int {
+	if bb.inflightOpCap > 0 {
+		return bb.inflightOpCap
+	}
+	return maxTrackedInflightOps
+}
+
+func (bb *blueBubbles) pruneInflightGUIDLocked(guid string, cutoff time.Time) {
+	queue := bb.inflightOps[guid]
+	if len(queue) == 0 {
+		return
+	}
+	kept := queue[:0]
+	for _, op := range queue {
+		if !op.enqueuedAt.IsZero() && op.enqueuedAt.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, op)
+	}
+	for i := len(kept); i < len(queue); i++ {
+		queue[i] = inflightMessageOp{}
+	}
+	if len(kept) == 0 {
+		delete(bb.inflightOps, guid)
+	} else {
+		bb.inflightOps[guid] = kept
+	}
+}
+
+func (bb *blueBubbles) enforceInflightCapLocked(now time.Time) {
+	capLimit := bb.getInflightOpCap()
+	if len(bb.inflightOps) < capLimit {
+		return
+	}
+	cutoff := now.Add(-bb.getInflightOpTTL())
+	for guid := range bb.inflightOps {
+		bb.pruneInflightGUIDLocked(guid, cutoff)
+	}
+	// If still at capacity, evict the oldest plain-message-only GUIDs first,
+	// preserving live edit/retraction operations whenever possible.
+	for len(bb.inflightOps) >= capLimit {
+		var victimGUID string
+		var victimID uint64
+		var victimPlainOnly bool
+		for guid, queue := range bb.inflightOps {
+			if len(queue) == 0 {
+				delete(bb.inflightOps, guid)
+				continue
+			}
+			plainOnly := true
+			for _, op := range queue {
+				if op.kind != inflightOpMessage {
+					plainOnly = false
+					break
+				}
+			}
+			oldestID := queue[0].id
+			if victimGUID == "" ||
+				(plainOnly && !victimPlainOnly) ||
+				(plainOnly == victimPlainOnly && oldestID < victimID) {
+				victimGUID = guid
+				victimID = oldestID
+				victimPlainOnly = plainOnly
+			}
+		}
+		if victimGUID == "" {
+			break
+		}
+		delete(bb.inflightOps, victimGUID)
+	}
+}
+
 func (bb *blueBubbles) isUnseenEdit(guid string, dateEdited int64) bool {
 	if guid == "" || dateEdited == 0 {
 		return false
 	}
 	bb.editedLock.Lock()
+	bb.pruneInflightGUIDLocked(guid, time.Now().Add(-bb.getInflightOpTTL()))
 	if queue := bb.inflightOps[guid]; len(queue) > 0 {
 		var maxInflight int64
 		for _, op := range queue {
@@ -1337,16 +1422,22 @@ func (bb *blueBubbles) registerInflightOp(guid string, kind inflightMessageOpKin
 	if guid == "" {
 		return 0
 	}
+	now := time.Now()
 	bb.editedLock.Lock()
-	bb.nextInflightOpID++
-	opID := bb.nextInflightOpID
 	if bb.inflightOps == nil {
 		bb.inflightOps = make(map[string][]inflightMessageOp)
 	}
+	bb.pruneInflightGUIDLocked(guid, now.Add(-bb.getInflightOpTTL()))
+	if _, exists := bb.inflightOps[guid]; !exists {
+		bb.enforceInflightCapLocked(now)
+	}
+	bb.nextInflightOpID++
+	opID := bb.nextInflightOpID
 	bb.inflightOps[guid] = append(bb.inflightOps[guid], inflightMessageOp{
 		id:         opID,
 		kind:       kind,
 		dateEdited: dateEdited,
+		enqueuedAt: now,
 	})
 	bb.editedLock.Unlock()
 	return opID
@@ -4106,6 +4197,7 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, success
 		return
 	}
 	bb.editedLock.Lock()
+	bb.pruneInflightGUIDLocked(messageID, time.Now().Add(-bb.getInflightOpTTL()))
 	queue := bb.inflightOps[messageID]
 	if len(queue) == 0 {
 		bb.editedLock.Unlock()

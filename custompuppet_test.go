@@ -110,7 +110,8 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 
 	getEntered := make(chan struct{})
 	releaseGet := make(chan struct{})
-	var getCount, putCount atomic.Int32
+	var getCount, putCount, putAfterLogout atomic.Int32
+	var loggedOut atomic.Bool
 
 	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -124,6 +125,9 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 				_, _ = w.Write([]byte(`{"@other:example.com":["!other:example.com"]}`))
 				return
 			case http.MethodPut:
+				if loggedOut.Load() {
+					putAfterLogout.Add(1)
+				}
 				putCount.Add(1)
 				_, _ = w.Write([]byte(`{}`))
 				return
@@ -151,18 +155,27 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 	dpIntent.UserID = "@alice:example.com"
 	dpIntent.IsCustomPuppet = true
 
-	br := &IMBridge{
-		DB: db,
-		Config: &config.Config{
-			BaseConfig: &bridgeconfig.BaseConfig{
-				Homeserver: bridgeconfig.HomeserverConfig{Software: bridgeconfig.SoftwareStandard},
-			},
-			Bridge: config.BridgeConfig{
-				User:               "@alice:example.com",
-				UsernameTemplate:   "imessage_{{.}}",
-				SyncDirectChatList: true,
+	cfg := &config.Config{
+		BaseConfig: &bridgeconfig.BaseConfig{
+			Homeserver: bridgeconfig.HomeserverConfig{
+				Domain:   "example.com",
+				Software: bridgeconfig.SoftwareStandard,
 			},
 		},
+		Bridge: config.BridgeConfig{
+			User:               "@alice:example.com",
+			UsernameTemplate:   "imessage_{{.}}",
+			SyncDirectChatList: true,
+		},
+	}
+	cfg.BaseConfig.Bridge = &cfg.Bridge
+	if err := cfg.Bridge.UnmarshalYAML(func(any) error { return nil }); err != nil {
+		t.Fatalf("UnmarshalYAML failed: %v", err)
+	}
+
+	br := &IMBridge{
+		DB:     db,
+		Config: cfg,
 	}
 	br.Log = log.DefaultLogger
 	br.AS = as
@@ -189,9 +202,20 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 		t.Fatal("timed out waiting for UpdateDirectChats GET")
 	}
 
-	// Run logout-matrix while UpdateDirectChats is paused between GET and PUT.
-	if err := user.SwitchCustomMXID("", ""); err != nil {
-		t.Fatalf("SwitchCustomMXID logout failed: %v", err)
+	// Start logout-matrix while UpdateDirectChats is paused between GET and PUT.
+	// Logout must wait for the in-progress update so no PUT happens after logout returns.
+	logoutErrCh := make(chan error, 1)
+	go func() {
+		err := user.SwitchCustomMXID("", "")
+		loggedOut.Store(true)
+		logoutErrCh <- err
+	}()
+
+	// Give logout goroutine a brief moment to block on doublePuppetSwitchLock before releasing GET.
+	select {
+	case err := <-logoutErrCh:
+		t.Fatalf("expected logout to wait for in-progress UpdateDirectChats, returned early with err=%v", err)
+	case <-time.After(20 * time.Millisecond):
 	}
 	close(releaseGet)
 
@@ -200,9 +224,20 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for UpdateDirectChats to finish")
 	}
+	select {
+	case err := <-logoutErrCh:
+		if err != nil {
+			t.Fatalf("SwitchCustomMXID logout failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for logout to finish")
+	}
 
-	if got := putCount.Load(); got != 0 {
-		t.Fatalf("expected UpdateDirectChats to cancel PUT after logout, got %d PUT(s)", got)
+	if got := putAfterLogout.Load(); got != 0 {
+		t.Fatalf("expected 0 PUT requests after logout completed, got %d", got)
+	}
+	if got := putCount.Load(); got != 1 {
+		t.Fatalf("expected in-progress UpdateDirectChats to complete 1 PUT before logout, got %d", got)
 	}
 	if user.CustomIntent() != nil {
 		t.Fatalf("expected CustomIntent to be nil after logout, got %v", user.CustomIntent())
@@ -216,6 +251,120 @@ func TestUpdateDirectChatsConcurrentLogoutDoesNotPanic(t *testing.T) {
 	})
 	if getCount.Load() != getsBefore || putCount.Load() != putsBefore {
 		t.Fatalf("expected logged-out UpdateDirectChats to skip HTTP calls, got GET=%d PUT=%d", getCount.Load()-getsBefore, putCount.Load()-putsBefore)
+	}
+}
+
+func TestDoublePuppetSwitchFailureTryReloginAndConcurrentUpdate(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:custompuppet_edge_cases_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_matrix/client/v3/login":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.com","access_token":"relogin-token","device_id":"imessage"}`))
+		case "/_matrix/client/v3/account/whoami":
+			auth := r.Header.Get("Authorization")
+			if auth == "Bearer good-token" || auth == "Bearer relogin-token" {
+				_, _ = w.Write([]byte(`{"user_id":"@alice:example.com"}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN_TOKEN","error":"Invalid access token"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+
+	br := &IMBridge{
+		DB: db,
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{
+				Homeserver: bridgeconfig.HomeserverConfig{Software: bridgeconfig.SoftwareStandard},
+			},
+			Bridge: config.BridgeConfig{
+				User:                  "@alice:example.com",
+				LoginSharedSecret:     "shared-secret",
+				DoublePuppetServerURL: mxSrv.URL,
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.AS = as
+
+	dbUser := db.User.New()
+	dbUser.MXID = "@alice:example.com"
+	dbUser.Insert()
+
+	user := br.NewUser(dbUser)
+
+	// 1. Valid login succeeds and persists.
+	if err := user.SwitchCustomMXID("good-token", "@alice:example.com"); err != nil {
+		t.Fatalf("initial SwitchCustomMXID failed: %v", err)
+	}
+	prevIntent := user.CustomIntent()
+	if prevIntent == nil || prevIntent.AccessToken != "good-token" {
+		t.Fatalf("expected active intent with good-token, got %+v", prevIntent)
+	}
+
+	// 2. Mistyped token switch fails WITHOUT clearing existing working token/intent or desyncing DB.
+	if err := user.SwitchCustomMXID("mistyped-token", "@alice:example.com"); err == nil {
+		t.Fatal("expected mistyped token SwitchCustomMXID to fail")
+	}
+	if gotIntent := user.CustomIntent(); gotIntent != prevIntent || gotIntent.AccessToken != "good-token" {
+		t.Fatalf("expected previous intent to remain intact after failed switch, got %+v", gotIntent)
+	}
+	if reloaded := db.User.GetByMXID("@alice:example.com"); reloaded == nil || reloaded.AccessToken != "good-token" {
+		t.Fatalf("expected DB token to remain good-token after failed switch, got %+v", reloaded)
+	}
+
+	// 3. tryRelogin updates BOTH AccessToken (DB + memory) AND DoublePuppetIntent.
+	if !user.tryRelogin(mautrix.MUnknownToken, "test action") {
+		t.Fatal("expected tryRelogin to succeed")
+	}
+	if gotIntent := user.CustomIntent(); gotIntent == nil || gotIntent.AccessToken != "relogin-token" {
+		t.Fatalf("expected tryRelogin to replace DoublePuppetIntent with relogin-token, got %+v", gotIntent)
+	}
+	if reloaded := db.User.GetByMXID("@alice:example.com"); reloaded == nil || reloaded.AccessToken != "relogin-token" {
+		t.Fatalf("expected tryRelogin to persist relogin-token in DB, got %+v", reloaded)
+	}
+
+	// 4. Concurrent SetManagementRoom and SwitchCustomMXID pass under -race and keep DB consistent.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			user.SetManagementRoom("!mgmt:example.com")
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		if err := user.SwitchCustomMXID("good-token", "@alice:example.com"); err != nil {
+			t.Fatalf("concurrent SwitchCustomMXID failed: %v", err)
+		}
+	}
+	<-done
+	reloaded := db.User.GetByMXID("@alice:example.com")
+	if reloaded == nil || reloaded.AccessToken != "good-token" || reloaded.ManagementRoom != "!mgmt:example.com" {
+		t.Fatalf("expected consistent DB row after concurrent updates, got %+v", reloaded)
 	}
 }
 

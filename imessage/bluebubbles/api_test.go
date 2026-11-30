@@ -4059,3 +4059,89 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 		}
 	}
 }
+
+func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+	bb.inflightOpTTL = time.Minute
+	bb.inflightOpCap = 3
+
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. Cap enforcement evicts oldest plain-message-only entries while preserving live edits.
+	editPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-live-edit",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated failed: %v", err)
+	}
+	<-bb.MessageChan()
+
+	for i := 0; i < 6; i++ {
+		plain := json.RawMessage(fmt.Sprintf(`{
+			"guid": "msg-orphan-%d",
+			"isFromMe": false,
+			"text": "plain",
+			"dateCreated": %d,
+			"chats": [{"guid": "iMessage;-;+15551234567"}],
+			"handle": {"address": "+15551234567", "service": "iMessage"}
+		}`, i, baseMs))
+		if err := bb.handleNewMessage(plain); err != nil {
+			t.Fatalf("handleNewMessage %d failed: %v", i, err)
+		}
+		<-bb.MessageChan()
+	}
+
+	bb.editedLock.Lock()
+	gotLen := len(bb.inflightOps)
+	_, hasEdit := bb.inflightOps["msg-live-edit"]
+	bb.editedLock.Unlock()
+	if gotLen > 3 {
+		t.Fatalf("expected inflightOps to stay bounded at cap 3, got %d", gotLen)
+	}
+	if !hasEdit {
+		t.Fatal("expected live edit entry to be preserved when evicting plain-message orphans")
+	}
+
+	// 2. Expired plain-message orphan is pruned before legacy FIFO SendMessageBridgeResult.
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-ttl-fifo"] = []inflightMessageOp{
+		{id: 999001, kind: inflightOpMessage, enqueuedAt: time.Now().Add(-2 * time.Minute)},
+	}
+	bb.editedLock.Unlock()
+
+	editTTLPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-ttl-fifo",
+		"isFromMe": false,
+		"text": "fresh edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editTTLPayload); err != nil {
+		t.Fatalf("handleMessageUpdated ttl failed: %v", err)
+	}
+	<-bb.MessageChan()
+
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-ttl-fifo", "$evt-ttl", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-ttl-fifo"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected expired orphan to be pruned so fresh edit is acked, got KV=%q", gotKV)
+	}
+}
