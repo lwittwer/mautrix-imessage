@@ -883,4 +883,141 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			t.Fatalf("expected app extension attachment to stay untouched, got %+v", msg.Attachments)
 		}
 	})
+
+	t.Run("substitute indices pointing at real visible attachments do not consume or delete them", func(t *testing.T) {
+		bbMsg := Message{
+			GUID:            "rich-msg-real-photo",
+			DateCreated:     1700000000000,
+			Text:            "https://example.com/photo",
+			BalloonBundleID: urlBalloonBundleID,
+			PayloadData: map[string]any{
+				"URL":   "https://example.com/photo",
+				"title": "Do Not Drop Real Attachments",
+				"image": map[string]any{
+					"richLinkImageAttachmentSubstituteIndex": 0,
+				},
+				"icon": map[string]any{
+					"richLinkImageAttachmentSubstituteIndex": 0,
+				},
+				"images": []any{
+					map[string]any{
+						"richLinkImageAttachmentSubstituteIndex": 0,
+					},
+				},
+			},
+			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
+			Attachments: []Attachment{
+				{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain", HideAttachment: false},
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true},
+			},
+		}
+
+		msg, err := bb.convertBBMessageToiMessage(bbMsg)
+		if err != nil {
+			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
+		}
+		defer msg.CleanupTempAttachments()
+
+		if len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-visible" {
+			t.Fatalf("expected real visible attachment att-visible to be preserved, got %+v", msg.Attachments)
+		}
+		if _, err := os.Stat(msg.Attachments[0].PathOnDisk); err != nil {
+			t.Fatalf("expected real visible attachment temp file to remain intact: %v", err)
+		}
+		if msg.RichLink == nil || msg.RichLink.Image == nil || msg.RichLink.Image.Source == nil || !bytes.Equal(msg.RichLink.Image.Source.Data, heroBytes) {
+			t.Fatalf("expected Pass 2 to still populate RichLink.Image from the actual preview attachment")
+		}
+	})
+
+	t.Run("oversized preview attachment is skipped and its temp file is still deleted", func(t *testing.T) {
+		bbMsg := Message{
+			GUID:            "rich-msg-oversized",
+			DateCreated:     1700000000000,
+			Text:            "https://example.com/huge",
+			BalloonBundleID: urlBalloonBundleID,
+			PayloadData: map[string]any{
+				"URL":   "https://example.com/huge",
+				"title": "Huge Preview",
+				"image": map[string]any{
+					"richLinkImageAttachmentSubstituteIndex": 0,
+				},
+			},
+			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
+			Attachments: []Attachment{
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: maxInlineDataBytes + 1},
+			},
+		}
+
+		msg, err := bb.convertBBMessageToiMessage(bbMsg)
+		if err != nil {
+			t.Fatalf("convertBBMessageToiMessage failed: %v", err)
+		}
+		if len(msg.Attachments) != 0 {
+			t.Fatalf("expected oversized preview attachment to be excluded, got %+v", msg.Attachments)
+		}
+		if msg.RichLink == nil || msg.RichLink.Title != "Huge Preview" {
+			t.Fatalf("expected RichLink metadata to be preserved, got %+v", msg.RichLink)
+		}
+		if msg.RichLink.Image != nil && msg.RichLink.Image.Source != nil {
+			t.Fatalf("expected oversized preview not to populate Image.Source, got %+v", msg.RichLink.Image.Source)
+		}
+
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatalf("failed to read tmpDir: %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "bb-attachment-") {
+				t.Fatalf("leaked temp attachment file on disk: %s", e.Name())
+			}
+		}
+	})
+}
+
+func TestReadFileCapped(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "sample.bin")
+	content := []byte("0123456789")
+	if err := os.WriteFile(p, content, 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	got, err := readFileCapped(p, int64(len(content)))
+	if err != nil {
+		t.Fatalf("expected exact-size file to succeed, got error: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("readFileCapped = %q, want %q", got, content)
+	}
+
+	if _, err := readFileCapped(p, int64(len(content)-1)); err != errPreviewAttachmentTooLarge {
+		t.Fatalf("expected errPreviewAttachmentTooLarge, got %v", err)
+	}
+}
+
+func TestParseRichLinkPayload_AlreadyUnarchivedJSONClassesSlice(t *testing.T) {
+	// JSON-unmarshaled already-unarchived payloads represent $classes/classes as []any.
+	var msMsgPayload any
+	if err := json.Unmarshal([]byte(`{
+		"$classes": ["MSMessageTemplateLayout", "MSMessageLayout", "NSObject"],
+		"URL": "https://example.com/app",
+		"title": "App Card"
+	}`), &msMsgPayload); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if got := parseRichLinkPayload(Message{PayloadData: msMsgPayload}); got != nil {
+		t.Fatalf("expected already-unarchived MSMessage $classes ([]any) to be rejected, got %+v", got)
+	}
+
+	var lpPayload any
+	if err := json.Unmarshal([]byte(`{
+		"classes": ["LPLinkMetadata", "NSObject"],
+		"title": "Title Only RichLink"
+	}`), &lpPayload); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	got := parseRichLinkPayload(Message{PayloadData: lpPayload})
+	if got == nil || got.richLink == nil || got.richLink.Title != "Title Only RichLink" {
+		t.Fatalf("expected already-unarchived LPLinkMetadata classes ([]any) to be recognized, got %+v", got)
+	}
 }

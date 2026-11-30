@@ -3552,7 +3552,8 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 
 	// Attachments: preserve exact source part indices even when a download fails
 	// so surviving parts do not shift and attachment-only messages are not mistaken
-	// for retractions.
+	// for retractions. (Rich link preview attachments are stripped below once
+	// folded into message.RichLink.)
 	if len(bbMessage.Attachments) > 0 {
 		message.Attachments = make([]*imessage.Attachment, len(bbMessage.Attachments))
 		for i, bbAttachment := range bbMessage.Attachments {

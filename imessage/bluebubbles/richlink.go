@@ -3,11 +3,14 @@ package bluebubbles
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -24,7 +27,11 @@ const (
 	maxInlineDataBytes   = 20 * 1024 * 1024
 )
 
+var errPreviewAttachmentTooLarge = errors.New("rich link preview attachment exceeds maximum allowed size")
+
 // textContainsURL reports whether text contains at least one valid http:// or https:// URL.
+// It intentionally requires an explicit http(s):// scheme rather than matching bare domains
+// to avoid false-positive ddScan requests on filenames or dotted tokens.
 func textContainsURL(text string) bool {
 	for i := 0; i < len(text); i++ {
 		schemeLen, ok := hasHTTPSSchemeAt(text, i)
@@ -592,49 +599,49 @@ func unarchivePayloadData(payloadData any) map[string]any {
 	return m
 }
 
-func isAppExtensionObject(m map[string]any) bool {
+func matchObjectClass(m map[string]any, match func(string) bool) bool {
 	if m == nil {
 		return false
 	}
-	check := func(name string) bool {
-		return strings.HasPrefix(name, "MSMessage") ||
-			strings.HasPrefix(name, "CKBrowser") ||
-			strings.HasPrefix(name, "PKPeerPayment") ||
-			strings.HasPrefix(name, "ETMessage") ||
-			strings.HasPrefix(name, "HWHandwriting") ||
-			strings.HasPrefix(name, "IMBalloonApp")
+	if rawName, ok := getArchiveField(m, "classname"); ok {
+		if name, ok := rawName.(string); ok && match(name) {
+			return true
+		}
 	}
-	if name, ok := m["$classname"].(string); ok && check(name) {
-		return true
-	}
-	if list, ok := m["$classes"].([]string); ok {
-		for _, c := range list {
-			if check(c) {
-				return true
+	if rawClasses, ok := getArchiveField(m, "classes"); ok {
+		switch list := rawClasses.(type) {
+		case []string:
+			for _, c := range list {
+				if match(c) {
+					return true
+				}
+			}
+		case []any:
+			for _, item := range list {
+				if c, ok := item.(string); ok && match(c) {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
+func isAppExtensionObject(m map[string]any) bool {
+	return matchObjectClass(m, func(name string) bool {
+		return strings.HasPrefix(name, "MSMessage") ||
+			strings.HasPrefix(name, "CKBrowser") ||
+			strings.HasPrefix(name, "PKPeerPayment") ||
+			strings.HasPrefix(name, "ETMessage") ||
+			strings.HasPrefix(name, "HWHandwriting") ||
+			strings.HasPrefix(name, "IMBalloonApp")
+	})
+}
+
 func isRichLinkClassObject(m map[string]any) bool {
-	if m == nil {
-		return false
-	}
-	check := func(name string) bool {
+	return matchObjectClass(m, func(name string) bool {
 		return name == "RichLink" || name == "LPLinkMetadata"
-	}
-	if name, ok := m["$classname"].(string); ok && check(name) {
-		return true
-	}
-	if list, ok := m["$classes"].([]string); ok {
-		for _, c := range list {
-			if check(c) {
-				return true
-			}
-		}
-	}
-	return false
+	})
 }
 
 func firstNonEmptyString(m map[string]any, keys ...string) string {
@@ -1018,6 +1025,34 @@ func setRichLinkAssetData(asset **imessage.RichLinkAsset, data []byte, mimeType 
 	}
 }
 
+func readFileCapped(path string, maxBytes int64) ([]byte, error) {
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get home directory: %w", err)
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		return nil, errPreviewAttachmentTooLarge
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errPreviewAttachmentTooLarge
+	}
+	return data, nil
+}
+
 func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *imessage.Attachment) ([]byte, string) {
 	if att == nil {
 		return nil, ""
@@ -1034,9 +1069,18 @@ func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att *ime
 		return nil, ""
 	}
 
-	data, err := att.Read()
+	if bbAtt.TotalBytes > maxInlineDataBytes {
+		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Int("maxBytes", maxInlineDataBytes).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
+		return nil, ""
+	}
+
+	data, err := readFileCapped(att.PathOnDisk, maxInlineDataBytes)
 	if err != nil {
-		bb.log.Warn().Err(err).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Failed to read rich link preview attachment")
+		if errors.Is(err, errPreviewAttachmentTooLarge) {
+			bb.log.Warn().Int("maxBytes", maxInlineDataBytes).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Skipping oversized rich link preview attachment")
+		} else {
+			bb.log.Warn().Err(err).Str("path", att.PathOnDisk).Str("attachmentGUID", att.GUID).Msg("Failed to read rich link preview attachment")
+		}
 		return nil, ""
 	}
 	if len(data) == 0 {
@@ -1067,41 +1111,49 @@ func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parse
 
 	consumed := make(map[int]bool)
 
-	// Pass 1: apply attachments explicitly referenced by richLinkImageAttachmentSubstituteIndex.
+	// Pass 1: apply preview attachments explicitly referenced by richLinkImageAttachmentSubstituteIndex.
+	// Always require isRichLinkPreviewAttachment so a payload index can never delete a real user attachment.
 	var cachedImgIdx = -1
 	var cachedImgData []byte
 	var cachedImgMime string
 
-	if parsed.imageSubIdx >= 0 && parsed.imageSubIdx < len(message.Attachments) {
+	if parsed.imageSubIdx >= 0 && parsed.imageSubIdx < len(message.Attachments) && parsed.imageSubIdx < len(bbMessage.Attachments) {
 		idx := parsed.imageSubIdx
 		bbAtt := bbMessage.Attachments[idx]
-		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
-		if len(data) > 0 {
-			setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
-			cachedImgIdx = idx
-			cachedImgData = data
-			cachedImgMime = mimeType
-		}
-		consumed[idx] = true
-	}
-
-	if parsed.iconSubIdx >= 0 && parsed.iconSubIdx < len(message.Attachments) {
-		idx := parsed.iconSubIdx
-		bbAtt := bbMessage.Attachments[idx]
-		if idx == cachedImgIdx && len(cachedImgData) > 0 {
-			setRichLinkAssetData(&parsed.richLink.Icon, cachedImgData, cachedImgMime, bbAtt.Width, bbAtt.Height)
-		} else if !consumed[idx] {
+		if isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
 			data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
 			if len(data) > 0 {
-				setRichLinkAssetData(&parsed.richLink.Icon, data, mimeType, bbAtt.Width, bbAtt.Height)
+				setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
+				cachedImgIdx = idx
+				cachedImgData = data
+				cachedImgMime = mimeType
 			}
+			consumed[idx] = true
 		}
-		consumed[idx] = true
+	}
+
+	if parsed.iconSubIdx >= 0 && parsed.iconSubIdx < len(message.Attachments) && parsed.iconSubIdx < len(bbMessage.Attachments) {
+		idx := parsed.iconSubIdx
+		bbAtt := bbMessage.Attachments[idx]
+		if isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
+			if idx == cachedImgIdx && len(cachedImgData) > 0 {
+				setRichLinkAssetData(&parsed.richLink.Icon, cachedImgData, cachedImgMime, bbAtt.Width, bbAtt.Height)
+			} else if !consumed[idx] {
+				data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
+				if len(data) > 0 {
+					setRichLinkAssetData(&parsed.richLink.Icon, data, mimeType, bbAtt.Width, bbAtt.Height)
+				}
+			}
+			consumed[idx] = true
+		}
 	}
 
 	for _, idx := range parsed.extraImageSubIdxs {
-		if idx >= 0 && idx < len(message.Attachments) && !consumed[idx] {
+		if idx >= 0 && idx < len(message.Attachments) && idx < len(bbMessage.Attachments) && !consumed[idx] {
 			bbAtt := bbMessage.Attachments[idx]
+			if !isRichLinkPreviewAttachment(bbAtt, message.Attachments[idx]) {
+				continue
+			}
 			data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, message.Attachments[idx])
 			if len(data) > 0 && (parsed.richLink.Image == nil || parsed.richLink.Image.Source == nil || len(parsed.richLink.Image.Source.Data) == 0) {
 				setRichLinkAssetData(&parsed.richLink.Image, data, mimeType, bbAtt.Width, bbAtt.Height)
@@ -1134,7 +1186,12 @@ func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parse
 		}
 	}
 
-	// Pass 3: exclude consumed preview attachments from message.Attachments.
+	// Pass 3: exclude consumed preview attachments from message.Attachments so Matrix does
+	// not receive raw duplicate .pluginPayloadAttachment files (and CaptionInMessage does not
+	// merge the URL text onto a preview image and drop com.beeper.linkpreviews).
+	// Intentionally compacts remaining attachments so plain rich-link messages place the text
+	// at part 0 (note: this shifts part indices relative to chat.db's raw attachment list,
+	// which means edits to rich-link messages bridged before this change may miss their old part).
 	if len(consumed) > 0 {
 		remaining := make([]*imessage.Attachment, 0, len(message.Attachments)-len(consumed))
 		for i, att := range message.Attachments {
