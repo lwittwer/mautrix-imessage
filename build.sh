@@ -63,6 +63,10 @@ if [[ $host_os == Darwin ]]; then
 		echo "Cross-compiling needs a libolm built for $target_arch." >&2
 		echo "Run ./build-olm.sh $target_arch ${MACOSX_DEPLOYMENT_TARGET:-<macos-version>} and set OLM_PREFIX." >&2
 		exit 1
+	elif [[ -n ${MACOSX_DEPLOYMENT_TARGET:-} ]]; then
+		echo "Warning: MACOSX_DEPLOYMENT_TARGET is set without OLM_PREFIX, so libolm is" >&2
+		echo "linked from Homebrew, which is built for this Mac's macOS. The binary may not" >&2
+		echo "start on older macOS. Run ./build-olm.sh and set OLM_PREFIX for a portable build." >&2
 	fi
 fi
 
