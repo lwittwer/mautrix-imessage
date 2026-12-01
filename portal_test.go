@@ -4347,6 +4347,19 @@ func TestRedirectedOutboundMatrixMessageCrossRoom(t *testing.T) {
 		t.Fatalf("expected no error status referencing foreign event %s, got rooms %v", evt.ID, rooms)
 	}
 
+	// Unsupported checkpoints for redirected foreign-room reactions/redactions must not either,
+	// while same-room events still get their status event.
+	foreignReaction := &event.Event{ID: "$cross-reaction", RoomID: retiredRoom, Sender: "@me:example.com", Type: event.EventReaction}
+	survivor.sendUnsupportedCheckpoint(foreignReaction, status.MsgStepRemote, errors.New("reactions are not supported"))
+	if rooms := rec.statusesFor(string(foreignReaction.ID)); len(rooms) != 0 {
+		t.Fatalf("expected no unsupported status referencing foreign event %s, got rooms %v", foreignReaction.ID, rooms)
+	}
+	localReaction := &event.Event{ID: "$local-reaction", RoomID: survivorRoom, Sender: "@me:example.com", Type: event.EventReaction}
+	survivor.sendUnsupportedCheckpoint(localReaction, status.MsgStepRemote, errors.New("reactions are not supported"))
+	if rooms := rec.statusesFor(string(localReaction.ID)); len(rooms) != 1 || rooms[0] != string(survivorRoom) {
+		t.Fatalf("expected unsupported status for same-room event in survivor room, got rooms %v", rooms)
+	}
+
 	// The iMessage echo must bridge cleanly into the surviving room instead of being suppressed.
 	rec.mu.Lock()
 	rec.messages = nil

@@ -2054,7 +2054,7 @@ func (portal *Portal) sendUnsupportedCheckpoint(evt *event.Event, step status.Me
 	portal.log.Errorf("Sending unsupported checkpoint for %s: %+v", evt.ID, err)
 	portal.bridge.SendMessageCheckpoint(evt, step, err, status.MsgStatusUnsupported, 0)
 
-	if portal.bridge.Config.Bridge.MessageStatusEvents {
+	if portal.bridge.Config.Bridge.MessageStatusEvents && !portal.isForeignRoomEvent(evt) {
 		content := event.BeeperMessageStatusEventContent{
 			Network: portal.getBridgeInfoStateKey(),
 			RelatesTo: event.RelatesTo{
