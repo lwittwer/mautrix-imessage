@@ -47,7 +47,7 @@ const (
 	KVRoomFeaturesAndroidPrefix     = "bluebubbles_room_features_android:"
 	KVPendingTapbackRedactionPrefix = "pending_tapback_redaction:"
 
-	ExpectedBridgeInfoVersion = "1"
+	ExpectedBridgeInfoVersion = "2"
 )
 
 func (kvq *KeyValueQuery) Get(key string) (value string) {

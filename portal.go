@@ -1202,6 +1202,10 @@ func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 	} else if portal.bridge.Config.IMessage.Platform == "bluebubbles" {
 		bridgeInfo.Protocol.ID = "imessagego"
 	}
+	if portal.IsPrivateChat() {
+		bridgeInfo.BeeperRoomType = "dm"
+		bridgeInfo.BeeperRoomTypeV2 = "dm"
+	}
 	return portal.getBridgeInfoStateKey(), bridgeInfo
 }
 
@@ -1227,7 +1231,23 @@ func (portal *Portal) UpdateBridgeInfo() {
 	if err != nil {
 		portal.log.Warnln("Failed to update uk.half-shot.bridge:", err)
 	}
+	// Rooms created before functional members were added to the initial state
+	// get them here. The sending intent is the main intent or the bridge bot,
+	// both of which have power level 100 (state default is 99).
+	_, err = intent.SendStateEvent(portal.MXID, StateElementFunctionalMembers, "", portal.getFunctionalMembers())
+	if err != nil {
+		portal.log.Warnln("Failed to update io.element.functional_members:", err)
+	}
 	portal.UpdateRoomFeatures()
+}
+
+// getFunctionalMembers marks the bridge bot as a service member, like bridgev2
+// does, so Beeper and Element don't count it as a participant (a DM portal has
+// the user, the contact's ghost and the bot).
+func (portal *Portal) getFunctionalMembers() *ElementFunctionalMembersContent {
+	return &ElementFunctionalMembersContent{
+		ServiceMembers: []id.UserID{portal.bridge.Bot.UserID},
+	}
 }
 
 func (portal *Portal) GetEncryptionEventContent() (evt *event.EncryptionEventContent) {
@@ -1247,6 +1267,7 @@ func (portal *Portal) shouldSetDMRoomMetadata() bool {
 
 func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 	bridgeInfoStateKey, bridgeInfo := portal.getBridgeInfo()
+	emptyStateKey := ""
 
 	initialState := []*event.Event{{
 		Type: event.StatePowerLevels,
@@ -1262,6 +1283,10 @@ func (portal *Portal) getRoomCreateContent() *mautrix.ReqCreateRoom {
 		Type:     event.StateHalfShotBridge,
 		Content:  event.Content{Parsed: bridgeInfo},
 		StateKey: &bridgeInfoStateKey,
+	}, {
+		Type:     StateElementFunctionalMembers,
+		Content:  event.Content{Parsed: portal.getFunctionalMembers()},
+		StateKey: &emptyStateKey,
 	}}
 	if features := portal.getRoomFeatures(); features != nil {
 		initialState = append(initialState, roomFeatureStateEvents(bridgeInfoStateKey, features)...)

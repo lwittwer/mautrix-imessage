@@ -236,8 +236,9 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	}
 }
 
-// updateDirectChatsOnce makes one attempt at updating m.direct. It returns the
-// access token it used, so the caller can relogin if that token was rejected.
+// updateDirectChatsOnce makes one attempt at updating m.direct. When the GET
+// (or the asmux request) fails, it returns the access token it used, so the
+// caller can relogin if that token was rejected. A failed PUT returns no token.
 func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSync bool) (usedToken string, err error) {
 	// Hold the read lock across the homeserver read-modify-write so a concurrent
 	// logout or token switch waits for this update instead of letting an old token
@@ -297,7 +298,15 @@ func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSyn
 	}
 	user.log.Debugln("Updating m.direct list on homeserver")
 	err = intent.SetAccountData(event.AccountDataDirectChats.Type, &newChats)
-	return
+	if err != nil {
+		// The GET above just worked with this token, so the token is valid and a
+		// relogin wouldn't help. Hungryserv rejects m.direct writes from double
+		// puppets with M_UNKNOWN_TOKEN, and reloginning there would only replace
+		// the token on the fixed device ID. Return no token so the caller doesn't
+		// relogin.
+		return "", fmt.Errorf("failed to set m.direct list: %w", err)
+	}
+	return usedToken, nil
 }
 
 // directChatsEqual reports whether two m.direct maps hold the same rooms for

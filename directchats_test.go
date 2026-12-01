@@ -42,6 +42,11 @@ type fakeDirectChatsServer struct {
 	// requests records "METHOD path token" for room and media requests.
 	requests []string
 	uploaded chan string
+	// rejectDirectPuts makes every m.direct PUT fail with M_UNKNOWN_TOKEN even
+	// for valid tokens, like hungryserv does for double puppets.
+	rejectDirectPuts bool
+	// stateBodies maps "path token" to the body of each room state PUT.
+	stateBodies map[string]json.RawMessage
 }
 
 func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +83,10 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 			return
 		}
 		_ = json.NewEncoder(w).Encode(f.direct)
+	case strings.HasSuffix(r.URL.Path, "/account_data/m.direct") && r.Method == http.MethodPut && f.rejectDirectPuts:
+		f.putTokens = append(f.putTokens, token)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN_TOKEN","error":"Invalid access token passed"}`))
 	case strings.HasSuffix(r.URL.Path, "/account_data/m.direct") && r.Method == http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
 		var chats map[id.UserID][]id.RoomID
@@ -88,6 +97,13 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 		_, _ = w.Write([]byte(`{}`))
 	case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/rooms/"):
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/") {
+			body, _ := io.ReadAll(r.Body)
+			if f.stateBodies == nil {
+				f.stateBodies = make(map[string]json.RawMessage)
+			}
+			f.stateBodies[r.URL.Path+" "+token] = body
+		}
 		_, _ = w.Write([]byte(`{"event_id":"$sent"}`))
 	case r.URL.Path == "/_matrix/media/v1/create":
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
