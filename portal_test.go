@@ -3532,6 +3532,34 @@ func TestPortalRedirectDrainsQueuedOutboundMatrixMessage(t *testing.T) {
 	if !foundFailure {
 		t.Fatalf("expected explicit failure status for undeliverable drained Matrix message, got %+v", gotStatuses)
 	}
+
+	// 3. Event arriving via ReceiveMatrixEvent right after stopLoop() (without redirect target)
+	//    also emits an explicit failure status consistently with drained events.
+	deleted.ReceiveMatrixEvent(nil, &event.Event{
+		ID:        "$mx-outbound-post-stop",
+		RoomID:    deleted.MXID,
+		Sender:    "@me:example.com",
+		Type:      event.EventMessage,
+		Timestamp: time.Now().UnixMilli(),
+		Content: event.Content{
+			Parsed: &event.MessageEventContent{
+				MsgType: event.MsgText,
+				Body:    "after stop",
+			},
+		},
+	})
+	mu.Lock()
+	gotPostStopStatuses := append([]map[string]any(nil), statusPayloads...)
+	mu.Unlock()
+	var foundPostStopFailure bool
+	for _, st := range gotPostStopStatuses {
+		if rel, ok := st["m.relates_to"].(map[string]any); ok && rel["event_id"] == "$mx-outbound-post-stop" {
+			foundPostStopFailure = true
+		}
+	}
+	if !foundPostStopFailure {
+		t.Fatalf("expected explicit failure status for post-stop ReceiveMatrixEvent, got %+v", gotPostStopStatuses)
+	}
 }
 
 func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {

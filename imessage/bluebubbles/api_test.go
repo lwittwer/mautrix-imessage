@@ -3974,8 +3974,9 @@ func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
 
 func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 	var (
-		mu        sync.Mutex
-		gotCreate []CreateChatRequest
+		mu             sync.Mutex
+		gotCreate      []CreateChatRequest
+		probedAfterSMS atomic.Int32
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -4003,6 +4004,12 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
 				Status: 200,
 				Data:   Handle{Address: "+15551110006", Service: "SMS"},
+			})
+		case "/api/v1/handle/+15551110007":
+			probedAfterSMS.Add(1)
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110007", Service: "iMessage"},
 			})
 		case "/api/v1/chat/new":
 			var req CreateChatRequest
@@ -4047,9 +4054,12 @@ func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
 		t.Fatalf("iMessage-only CreateGroupWithMessage failed: %v", err)
 	}
 
-	// 4. Explicit SMS and any;-; resolved to SMS -> "SMS".
-	if _, err := bb.CreateGroupWithMessage([]string{"SMS;-;+15551110005", "iMessage;-;+15551110002"}, "Hello explicit SMS"); err != nil {
+	// 4. Explicit SMS and any;-; resolved to SMS -> "SMS", and subsequent any;-; handles are not probed once SMS is chosen.
+	if _, err := bb.CreateGroupWithMessage([]string{"SMS;-;+15551110005", "any;-;+15551110007"}, "Hello explicit SMS"); err != nil {
 		t.Fatalf("explicit SMS CreateGroupWithMessage failed: %v", err)
+	}
+	if got := probedAfterSMS.Load(); got != 0 {
+		t.Fatalf("expected handle probing to short-circuit once service=='SMS', got %d probe(s)", got)
 	}
 	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110006", "iMessage;-;+15551110002"}, "Hello any SMS"); err != nil {
 		t.Fatalf("any SMS CreateGroupWithMessage failed: %v", err)

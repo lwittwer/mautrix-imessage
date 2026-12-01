@@ -1516,25 +1516,34 @@ func (bb *blueBubbles) enqueueIncomingMessage(msg *imessage.Message, kind inflig
 	}
 }
 
-func (bb *blueBubbles) markEdited(guid string, dateEdited int64) {
+func (bb *blueBubbles) markEditedLocked(guid string, dateEdited int64) bool {
 	if guid == "" || dateEdited == 0 {
-		return
+		return false
 	}
-	bb.editedLock.Lock()
 	if bb.lastEdited == nil {
 		bb.lastEdited = make(map[string]int64)
 	}
 	if prev, ok := bb.lastEdited[guid]; ok && dateEdited <= prev {
-		bb.editedLock.Unlock()
-		return
+		return false
 	}
 	if len(bb.lastEdited) >= maxTrackedEditedMessages {
 		bb.lastEdited = make(map[string]int64)
 	}
 	bb.lastEdited[guid] = dateEdited
+	return true
+}
+
+func (bb *blueBubbles) markEdited(guid string, dateEdited int64) {
+	if guid == "" || dateEdited == 0 {
+		return
+	}
+	bb.editedLock.Lock()
+	updated := bb.markEditedLocked(guid, dateEdited)
 	bb.editedLock.Unlock()
 
-	bb.persistEditTS(guid, dateEdited)
+	if updated {
+		bb.persistEditTS(guid, dateEdited)
+	}
 }
 
 func (bb *blueBubbles) setPendingEdit(guid, newText string) {
@@ -3261,15 +3270,17 @@ func (bb *blueBubbles) CreateGroupWithMessage(users []string, initialMessage str
 		// BlueBubbles /api/v1/chat/new supports "iMessage" and "SMS" (the carrier
 		// service). Route known RCS recipients through "SMS" rather than leaving
 		// the default "iMessage" service.
-		if isCarrierGroupService(explicitService) {
-			service = "SMS"
-		} else if explicitService == "" || explicitService == "any" {
-			resolvedSvc := bb.getResolvedHandleService(addr)
-			if resolvedSvc == "" {
-				resolvedSvc = bb.lookupHandleService(addr)
-			}
-			if isCarrierGroupService(resolvedSvc) {
+		if service != "SMS" {
+			if isCarrierGroupService(explicitService) {
 				service = "SMS"
+			} else if explicitService == "" || explicitService == "any" {
+				resolvedSvc := bb.getResolvedHandleService(addr)
+				if resolvedSvc == "" {
+					resolvedSvc = bb.lookupHandleService(addr)
+				}
+				if isCarrierGroupService(resolvedSvc) {
+					service = "SMS"
+				}
 			}
 		}
 	}
@@ -4328,8 +4339,16 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 		bb.editedLock.Unlock()
 		return
 	}
-	if success && op.kind == inflightOpRetraction {
-		delete(bb.lastEdited, messageID)
+	var persistEditTS int64
+	if success {
+		switch op.kind {
+		case inflightOpRetraction:
+			delete(bb.lastEdited, messageID)
+		case inflightOpEdit:
+			if bb.markEditedLocked(messageID, op.dateEdited) {
+				persistEditTS = op.dateEdited
+			}
+		}
 	}
 	bb.editedLock.Unlock()
 
@@ -4340,7 +4359,9 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 	case inflightOpRetraction:
 		bb.deletePersistedEditTS(messageID)
 	case inflightOpEdit:
-		bb.markEdited(messageID, op.dateEdited)
+		if persistEditTS != 0 {
+			bb.persistEditTS(messageID, persistEditTS)
+		}
 	}
 }
 

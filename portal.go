@@ -498,11 +498,11 @@ func (portal *Portal) MarkEncrypted() {
 
 func (portal *Portal) ReceiveMatrixEvent(_ bridge.User, evt *event.Event) {
 	if !portal.enqueueMatrixEvent(evt) {
-		if target := portal.resolveRedirectTarget(); target != nil && target != portal {
-			portal.handleDrainedMatrixEvent(evt, target)
-			return
+		target := portal.resolveRedirectTarget()
+		if target == portal {
+			target = nil
 		}
-		portal.log.Debugfln("Dropping Matrix event %s for stopped portal", evt.ID)
+		portal.handleDrainedMatrixEvent(evt, target)
 	}
 }
 
