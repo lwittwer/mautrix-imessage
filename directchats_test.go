@@ -10,12 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.mau.fi/util/dbutil"
 	log "maunium.net/go/maulogger/v2"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
@@ -33,6 +35,13 @@ type fakeDirectChatsServer struct {
 	putTokens   []string
 	getTokens   []string
 	logins      atomic.Int32
+	failLogin   bool
+	// invalidateOnCreateMXC makes the token used to allocate an MXC invalid
+	// right after the allocation, simulating expiry before an async upload.
+	invalidateOnCreateMXC bool
+	// requests records "METHOD path token" for room and media requests.
+	requests []string
+	uploaded chan string
 }
 
 func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +50,12 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 	defer f.mu.Unlock()
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if r.URL.Path == "/_matrix/client/v3/login" {
+		if f.failLogin {
+			f.logins.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errcode":"M_FORBIDDEN","error":"Invalid password"}`))
+			return
+		}
 		n := f.logins.Add(1)
 		newToken := fmt.Sprintf("relogin-token-%d", n)
 		f.validTokens[newToken] = true
@@ -71,9 +86,30 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 		f.puts = append(f.puts, chats)
 		f.putTokens = append(f.putTokens, token)
 		_, _ = w.Write([]byte(`{}`))
+	case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/rooms/"):
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
+		_, _ = w.Write([]byte(`{"event_id":"$sent"}`))
+	case r.URL.Path == "/_matrix/media/v1/create":
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
+		if f.invalidateOnCreateMXC {
+			delete(f.validTokens, token)
+		}
+		_, _ = w.Write([]byte(`{"content_uri":"mxc://example.com/async1"}`))
+	case strings.HasPrefix(r.URL.Path, "/_matrix/media/v3/upload"):
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
+		if f.uploaded != nil {
+			f.uploaded <- r.URL.Path + " " + token
+		}
+		_, _ = w.Write([]byte(`{"content_uri":"mxc://example.com/sync1"}`))
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fakeDirectChatsServer) requestLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.requests...)
 }
 
 func (f *fakeDirectChatsServer) putCount() int {
@@ -322,5 +358,127 @@ func TestRefreshedDoublePuppetIntentOnlyForUnknownToken(t *testing.T) {
 	got := user.refreshedDoublePuppetIntent(intent, fmt.Errorf("upload failed: %w", mautrix.MUnknownToken), "test")
 	if got == nil || got.AccessToken != "relogin-token-1" {
 		t.Fatalf("expected refreshed intent with new token, got %+v", got)
+	}
+}
+
+func TestUpdateDirectChatsIncrementalKeepsExistingRooms(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
+	br, user := newDirectChatsTestUser(t, fake, "good-token")
+	insertTestPortal(br, "iMessage;-;+15550001", "!imsg:example.com")
+	insertTestPortal(br, "SMS;-;+15550001", "!sms:example.com")
+	ghost := br.FormatPuppetMXID("+15550001")
+
+	user.UpdateDirectChats(nil)
+	user.UpdateDirectChats(map[id.UserID][]id.RoomID{ghost: {"!sms:example.com"}})
+	user.UpdateDirectChats(map[id.UserID][]id.RoomID{ghost: {"!new:example.com"}})
+
+	want := map[id.UserID][]id.RoomID{ghost: {"!imsg:example.com", "!sms:example.com", "!new:example.com"}}
+	if got := fake.lastPut(); !directChatsEqual(got, want) {
+		t.Fatalf("expected incremental updates to keep existing rooms:\n got  %v\n want %v", got, want)
+	}
+	// The one-room update for an already-listed room must not write.
+	if n := fake.putCount(); n != 2 {
+		t.Fatalf("expected 2 PUTs (full sync, new room), got %d", n)
+	}
+}
+
+func TestTryReloginCooldownAfterFailure(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{}, failLogin: true}
+	_, user := newDirectChatsTestUser(t, fake, "dead-token")
+
+	for i := 0; i < 5; i++ {
+		if user.tryRelogin("dead-token", mautrix.MUnknownToken, "cooldown test") {
+			t.Fatal("expected relogin to fail")
+		}
+	}
+	if n := fake.logins.Load(); n != 1 {
+		t.Fatalf("expected 1 login attempt during the cooldown, got %d", n)
+	}
+
+	user.doublePuppetSwitchLock.Lock()
+	user.reloginFailedAt = user.reloginFailedAt.Add(-reloginFailureCooldown)
+	user.doublePuppetSwitchLock.Unlock()
+	user.tryRelogin("dead-token", mautrix.MUnknownToken, "cooldown test")
+	if n := fake.logins.Load(); n != 2 {
+		t.Fatalf("expected another login attempt after the cooldown, got %d", n)
+	}
+}
+
+func newDoublePuppetTestPortal(br *IMBridge, user *User) *Portal {
+	br.user = user
+	portal := &Portal{Portal: br.DB.Portal.New(), bridge: br, log: br.Log.Sub("Portal")}
+	portal.GUID = "iMessage;-;+15550001"
+	portal.MXID = "!room:example.com"
+	return portal
+}
+
+func countRequests(requests []string, prefix, token string) int {
+	n := 0
+	for _, req := range requests {
+		if strings.HasPrefix(req, prefix) && strings.HasSuffix(req, " "+token) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSendMessageRetriesAfterRelogin(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{}}
+	br, user := newDirectChatsTestUser(t, fake, "dead-token")
+	portal := newDoublePuppetTestPortal(br, user)
+
+	resp, err := portal.sendMessage(user.CustomIntent(), event.EventMessage, &event.MessageEventContent{MsgType: event.MsgText, Body: "hi"}, nil, 1234)
+	if err != nil {
+		t.Fatalf("expected sendMessage to succeed after relogin, got %v", err)
+	}
+	if resp.EventID != "$sent" {
+		t.Fatalf("unexpected event ID %s", resp.EventID)
+	}
+	if n := countRequests(fake.requestLog(), "PUT /_matrix/client/v3/rooms/!room:example.com/send/", "relogin-token-1"); n != 1 {
+		t.Fatalf("expected the message to be sent once with the new token, got %d: %v", n, fake.requestLog())
+	}
+}
+
+func TestUploadMediaRetriesAfterRelogin(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{}}
+	br, user := newDirectChatsTestUser(t, fake, "dead-token")
+	portal := newDoublePuppetTestPortal(br, user)
+
+	mxc, err := portal.uploadMedia(user.CustomIntent(), mautrix.ReqUploadMedia{ContentBytes: []byte("data"), ContentType: "text/plain"}, "msg1")
+	if err != nil {
+		t.Fatalf("expected upload to succeed after relogin, got %v", err)
+	}
+	if mxc.String() != "mxc://example.com/sync1" {
+		t.Fatalf("unexpected MXC %s", mxc)
+	}
+	if n := countRequests(fake.requestLog(), "POST /_matrix/media/v3/upload", "relogin-token-1"); n != 1 {
+		t.Fatalf("expected one upload with the new token, got %v", fake.requestLog())
+	}
+}
+
+func TestAsyncUploadMediaRetriesIntoSameMXC(t *testing.T) {
+	fake := &fakeDirectChatsServer{
+		validTokens:           map[string]bool{"good-token": true},
+		invalidateOnCreateMXC: true,
+		uploaded:              make(chan string, 2),
+	}
+	br, user := newDirectChatsTestUser(t, fake, "good-token")
+	br.Config.Homeserver.AsyncMedia = true
+	portal := newDoublePuppetTestPortal(br, user)
+
+	mxc, err := portal.uploadMedia(user.CustomIntent(), mautrix.ReqUploadMedia{ContentBytes: []byte("data"), ContentType: "text/plain"}, "msg1")
+	if err != nil {
+		t.Fatalf("expected MXC allocation to succeed, got %v", err)
+	}
+	if mxc.String() != "mxc://example.com/async1" {
+		t.Fatalf("unexpected MXC %s", mxc)
+	}
+	select {
+	case got := <-fake.uploaded:
+		if got != "/_matrix/media/v3/upload/example.com/async1 relogin-token-1" {
+			t.Fatalf("expected background upload into the allocated MXC with the new token, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for background upload; requests: %v", fake.requestLog())
 	}
 }

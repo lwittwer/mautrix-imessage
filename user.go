@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -50,6 +51,10 @@ type User struct {
 	// directChatsLock serializes m.direct read-modify-write cycles so concurrent
 	// updates can't overwrite each other. Acquire it before doublePuppetSwitchLock.
 	directChatsLock sync.Mutex
+	// reloginFailedToken and reloginFailedAt record the last failed relogin for
+	// tryRelogin's cooldown. Guarded by doublePuppetSwitchLock (write lock).
+	reloginFailedToken string
+	reloginFailedAt    time.Time
 
 	mgmtCreateLock sync.Mutex
 
@@ -200,9 +205,10 @@ func (user *User) getDoublePuppetIntent() *appservice.IntentAPI {
 	return intent
 }
 
-// UpdateDirectChats adds the given DM rooms to the user's m.direct list. With
-// nil, it instead rebuilds all of the bridge's entries from the portal table,
-// which repairs entries lost to earlier failures.
+// UpdateDirectChats adds the given DM rooms to the user's m.direct list,
+// keeping rooms already listed for the same ghosts. With nil, it instead
+// rebuilds all of the bridge's entries from the portal table, which repairs
+// entries lost to earlier failures and drops rooms the bridge no longer has.
 func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	if !user.bridge.Config.Bridge.SyncDirectChatList {
 		return
@@ -276,9 +282,14 @@ func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSyn
 		if _, ok := user.bridge.ParsePuppetMXID(userID); !ok {
 			// This is not a ghost user, include it in the new list
 			newChats[userID] = rooms
-		} else if _, ok := newChats[userID]; !ok && !fullSync {
-			// This is a ghost user, but we're not replacing the whole list, so include it too
-			newChats[userID] = rooms
+		} else if !fullSync {
+			// This is a ghost user, but we're not replacing the whole list, so keep
+			// its existing rooms too. Only a full sync prunes rooms.
+			merged := append([]id.RoomID(nil), rooms...)
+			for _, roomID := range newChats[userID] {
+				merged = appendRoomIfMissing(merged, roomID)
+			}
+			newChats[userID] = merged
 		}
 	}
 	if directChatsEqual(existingChats, newChats) {
@@ -335,7 +346,9 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 	}
 
 	if dpIntent := user.getDoublePuppetIntent(); dpIntent != nil {
-		err = dpIntent.EnsureJoined(roomID)
+		err = user.retryAsDoublePuppet(dpIntent, "joining room", func(intent *appservice.IntentAPI) error {
+			return intent.EnsureJoined(roomID)
+		})
 		if err != nil {
 			user.log.Warnfln("Failed to auto-join %s as %s: %v", roomID, user.MXID, err)
 		}

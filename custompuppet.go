@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
@@ -34,6 +35,11 @@ import (
 var (
 	ErrMismatchingMXID = errors.New("whoami result does not match custom mxid")
 )
+
+// reloginFailureCooldown is how long tryRelogin waits after a failed login
+// before trying again for the same dead token, so a broken shared secret or
+// login endpoint doesn't cause one login attempt per failing request.
+const reloginFailureCooldown = time.Minute
 
 var _ bridge.DoublePuppet = (*User)(nil)
 
@@ -222,16 +228,32 @@ func (user *User) tryRelogin(failedToken string, cause error, action string) boo
 		return false
 	} else if user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true" {
 		return false
+	} else if user.reloginFailedToken == failedToken && time.Since(user.reloginFailedAt) < reloginFailureCooldown {
+		return false
 	}
 
 	user.log.Debugfln("Trying to relogin after '%v' while %s", cause, action)
 	err := user.reloginWithSharedSecretLocked()
 	if err != nil {
 		user.log.Errorfln("Failed to relogin after '%v' while %s: %v", cause, action, err)
+		user.reloginFailedToken = failedToken
+		user.reloginFailedAt = time.Now()
 		return false
 	}
+	user.reloginFailedToken = ""
 	user.log.Infofln("Successfully relogined after '%v' while %s", cause, action)
 	return true
+}
+
+// retryAsDoublePuppet calls fn with intent. If that fails because intent's
+// double puppet token was invalidated, it logs in again and calls fn once more
+// with the new intent. Callers must not hold doublePuppetSwitchLock.
+func (user *User) retryAsDoublePuppet(intent *appservice.IntentAPI, action string, fn func(*appservice.IntentAPI) error) error {
+	err := fn(intent)
+	if newIntent := user.refreshedDoublePuppetIntent(intent, err, action); newIntent != nil {
+		err = fn(newIntent)
+	}
+	return err
 }
 
 // refreshedDoublePuppetIntent returns a replacement for intent when a request
