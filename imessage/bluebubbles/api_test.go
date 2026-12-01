@@ -4514,3 +4514,73 @@ func TestMatchHandleToContactPrefersExactOverSuffixInBothOrders(t *testing.T) {
 		})
 	}
 }
+
+func TestEvictedEditAckAfterRetractionDoesNotRepersistEdit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	const guid = "msg-evicted-edit-then-retract"
+	editTS := time.Now().Add(-time.Minute).UnixMilli()
+
+	// 1. Older edit is queued, then its tracking entry is evicted (TTL/cap) before a newer
+	//    retraction for the same GUID is queued and completes successfully.
+	editOpID := bb.registerInflightOp(guid, inflightOpEdit, editTS)
+	bb.editedLock.Lock()
+	delete(bb.inflightOps, guid)
+	bb.editedLock.Unlock()
+	retractOpID := bb.registerInflightOp(guid, inflightOpRetraction, 0)
+	if retractOpID <= editOpID {
+		t.Fatalf("expected retraction op ID %d to be newer than edit op ID %d", retractOpID, editOpID)
+	}
+	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, IsRetracted: true, BridgeOperationID: retractOpID}, "", true)
+
+	// 2. Late exact-operation ack for the evicted older edit arrives with success.
+	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, BridgeOperationID: editOpID, BridgeEditTimestamp: editTS}, "$edit", true)
+
+	bb.editedLock.Lock()
+	_, hasLastEdited := bb.lastEdited[guid]
+	bb.editedLock.Unlock()
+	if hasLastEdited {
+		t.Fatal("expected late evicted edit ack not to re-populate lastEdited after a newer retraction")
+	}
+	if gotKV := fb.GetKV(kvEditedPrefix + guid); gotKV != "" {
+		t.Fatalf("expected late evicted edit ack not to re-persist edit timestamp, got %q", gotKV)
+	}
+
+	// 3. An edit newer than the retraction is still honored.
+	newerEditTS := editTS + 1000
+	newerEditOpID := bb.registerInflightOp(guid, inflightOpEdit, newerEditTS)
+	bb.SendMessageOperationBridgeResult(&imessage.Message{GUID: guid, BridgeOperationID: newerEditOpID, BridgeEditTimestamp: newerEditTS}, "$edit2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + guid); gotKV != strconv.FormatInt(newerEditTS, 10) {
+		t.Fatalf("expected newer edit after retraction to persist %d, got %q", newerEditTS, gotKV)
+	}
+
+	// 4. Tombstones are bounded by TTL and cap.
+	bb.editedLock.Lock()
+	bb.retractedOps[guid] = retractionTombstone{opID: retractOpID, completedAt: time.Now().Add(-2 * defaultRetractionTombstoneTTL)}
+	superseded := bb.supersededByRetractionLocked(guid, editOpID, time.Now())
+	_, stillTracked := bb.retractedOps[guid]
+	bb.inflightOpCap = 2
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		bb.recordRetractionTombstoneLocked(fmt.Sprintf("msg-tomb-%d", i), uint64(1000+i), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	tombLen := len(bb.retractedOps)
+	_, hasNewest := bb.retractedOps["msg-tomb-4"]
+	bb.editedLock.Unlock()
+	if superseded || stillTracked {
+		t.Fatalf("expected expired tombstone to be ignored and dropped, superseded=%v tracked=%v", superseded, stillTracked)
+	}
+	if tombLen > 2 || !hasNewest {
+		t.Fatalf("expected tombstones bounded at cap 2 keeping newest, got len=%d hasNewest=%v", tombLen, hasNewest)
+	}
+}

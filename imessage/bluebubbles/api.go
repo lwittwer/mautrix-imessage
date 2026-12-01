@@ -69,6 +69,10 @@ const (
 	defaultEditKVTTL              = 30 * 24 * time.Hour
 	defaultEditKVCleanupInterval  = 24 * time.Hour
 	defaultInflightOpTTL          = 10 * time.Minute
+	// defaultRetractionTombstoneTTL bounds how long the highest successfully
+	// completed retraction op ID is remembered per GUID, so a late ack for an
+	// older (already evicted) edit can't re-mark the retracted message as edited.
+	defaultRetractionTombstoneTTL = 24 * time.Hour
 	kvEditedPrefix                = "bb_edit:"
 	maxTrackedEditedMessages      = 10000
 	maxTrackedInflightOps         = 10000
@@ -96,6 +100,11 @@ const (
 	inflightOpEdit
 	inflightOpRetraction
 )
+
+type retractionTombstone struct {
+	opID        uint64
+	completedAt time.Time
+}
 
 type inflightMessageOp struct {
 	id         uint64
@@ -137,14 +146,18 @@ type blueBubbles struct {
 	contacts               []Contact
 	contactRefreshInterval time.Duration
 
-	editedLock        sync.Mutex
-	lastEdited        map[string]int64
-	inflightOps       map[string][]inflightMessageOp
-	nextInflightOpID  uint64
-	inflightOpTTL     time.Duration
-	inflightOpCap     int
-	pendingEdits      map[string]pendingEdit
-	pendingGroupNames map[string]pendingGroupName
+	editedLock       sync.Mutex
+	lastEdited       map[string]int64
+	inflightOps      map[string][]inflightMessageOp
+	nextInflightOpID uint64
+	inflightOpTTL    time.Duration
+	inflightOpCap    int
+	// retractedOps holds, per GUID, the highest op ID of a successfully
+	// completed retraction. Bounded by retractionTombstoneTTL and inflightOpCap.
+	retractedOps           map[string]retractionTombstone
+	retractionTombstoneTTL time.Duration
+	pendingEdits           map[string]pendingEdit
+	pendingGroupNames      map[string]pendingGroupName
 
 	httpClient      *http.Client
 	probeHTTPClient *http.Client
@@ -1399,6 +1412,68 @@ func (bb *blueBubbles) enforceInflightCapLocked(now time.Time) {
 	for i := 0; i < toEvict; i++ {
 		delete(bb.inflightOps, candidates[i].guid)
 	}
+}
+
+func (bb *blueBubbles) getRetractionTombstoneTTL() time.Duration {
+	if bb.retractionTombstoneTTL > 0 {
+		return bb.retractionTombstoneTTL
+	}
+	return defaultRetractionTombstoneTTL
+}
+
+// recordRetractionTombstoneLocked remembers that retraction opID for guid has
+// completed successfully. Must be called with editedLock held.
+func (bb *blueBubbles) recordRetractionTombstoneLocked(guid string, opID uint64, now time.Time) {
+	if guid == "" || opID == 0 {
+		return
+	}
+	if bb.retractedOps == nil {
+		bb.retractedOps = make(map[string]retractionTombstone)
+	}
+	if prev, ok := bb.retractedOps[guid]; ok && prev.opID >= opID {
+		bb.retractedOps[guid] = retractionTombstone{opID: prev.opID, completedAt: now}
+		return
+	}
+	if _, exists := bb.retractedOps[guid]; !exists {
+		capLimit := bb.getInflightOpCap()
+		if len(bb.retractedOps) >= capLimit {
+			cutoff := now.Add(-bb.getRetractionTombstoneTTL())
+			for k, tomb := range bb.retractedOps {
+				if tomb.completedAt.Before(cutoff) {
+					delete(bb.retractedOps, k)
+				}
+			}
+		}
+		for len(bb.retractedOps) >= capLimit {
+			var oldestGUID string
+			var oldest time.Time
+			for k, tomb := range bb.retractedOps {
+				if oldestGUID == "" || tomb.completedAt.Before(oldest) {
+					oldestGUID, oldest = k, tomb.completedAt
+				}
+			}
+			delete(bb.retractedOps, oldestGUID)
+		}
+	}
+	bb.retractedOps[guid] = retractionTombstone{opID: opID, completedAt: now}
+}
+
+// supersededByRetractionLocked reports whether an op with opID for guid is
+// older than a retraction that already completed successfully. Must be called
+// with editedLock held.
+func (bb *blueBubbles) supersededByRetractionLocked(guid string, opID uint64, now time.Time) bool {
+	if opID == 0 {
+		return false
+	}
+	tomb, ok := bb.retractedOps[guid]
+	if !ok {
+		return false
+	}
+	if tomb.completedAt.Before(now.Add(-bb.getRetractionTombstoneTTL())) {
+		delete(bb.retractedOps, guid)
+		return false
+	}
+	return opID < tomb.opID
 }
 
 func (bb *blueBubbles) isUnseenEdit(guid string, dateEdited int64) bool {
@@ -4341,10 +4416,19 @@ func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbac
 	}
 	var persistEditTS int64
 	if success {
+		now := time.Now()
 		switch op.kind {
 		case inflightOpRetraction:
 			delete(bb.lastEdited, messageID)
+			bb.recordRetractionTombstoneLocked(messageID, op.id, now)
 		case inflightOpEdit:
+			if bb.supersededByRetractionLocked(messageID, op.id, now) {
+				// A newer retraction already completed (this edit's tracking
+				// entry was evicted before the retraction scrubbed it): don't
+				// re-mark the retracted message as edited.
+				bb.editedLock.Unlock()
+				return
+			}
 			if bb.markEditedLocked(messageID, op.dateEdited) {
 				persistEditTS = op.dateEdited
 			}

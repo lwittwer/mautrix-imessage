@@ -686,6 +686,7 @@ func (br *IMBridge) Start() {
 	}()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()
+	go br.pendingTapbackRedactionSweepLoop()
 }
 
 func (br *IMBridge) StartupSync() {

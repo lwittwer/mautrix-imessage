@@ -49,6 +49,9 @@ type User struct {
 
 	mgmtCreateLock sync.Mutex
 
+	// spaceLock serializes GetSpaceRoom so concurrent callers can't create
+	// duplicate space rooms, and guards spaceMembershipChecked.
+	spaceLock              sync.Mutex
 	spaceMembershipChecked bool
 
 	BackfillQueue  *BackfillQueue
@@ -263,6 +266,9 @@ func (user *User) GetSpaceRoom() id.RoomID {
 	if !user.bridge.Config.Bridge.PersonalFilteringSpaces {
 		return ""
 	}
+
+	user.spaceLock.Lock()
+	defer user.spaceLock.Unlock()
 
 	user.doublePuppetMu.RLock()
 	spaceRoom := user.SpaceRoom
