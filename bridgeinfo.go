@@ -20,6 +20,7 @@ import (
 	"reflect"
 
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
 const bridgeInfoProto = "fi.mau.imessage"
@@ -42,9 +43,24 @@ type CustomBridgeInfoSection struct {
 type CustomBridgeInfoContent struct {
 	event.BridgeEventContent
 	Channel CustomBridgeInfoSection `json:"channel"`
+
+	// Beeper uses these to show the room as a DM. bridgev2 sets both to "dm"
+	// for DM portals and leaves them unset for groups.
+	BeeperRoomType   string `json:"com.beeper.room_type,omitempty"`
+	BeeperRoomTypeV2 string `json:"com.beeper.room_type.v2,omitempty"`
+}
+
+// StateElementFunctionalMembers lists room members that are part of the
+// bridge rather than the conversation, so clients can leave them out when
+// deciding whether a room is a DM and when naming it.
+var StateElementFunctionalMembers = event.Type{Type: "io.element.functional_members", Class: event.StateEventType}
+
+type ElementFunctionalMembersContent struct {
+	ServiceMembers []id.UserID `json:"service_members"`
 }
 
 func init() {
 	event.TypeMap[event.StateBridge] = reflect.TypeOf(CustomBridgeInfoContent{})
 	event.TypeMap[event.StateHalfShotBridge] = reflect.TypeOf(CustomBridgeInfoContent{})
+	event.TypeMap[StateElementFunctionalMembers] = reflect.TypeOf(ElementFunctionalMembersContent{})
 }
