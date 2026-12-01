@@ -197,9 +197,32 @@ func (user *User) validateCustomMXID(accessToken string) (*appservice.IntentAPI,
 	return intent, nil
 }
 
-func (user *User) tryRelogin(cause error, action string) bool {
+// tryRelogin logs in again with the shared secret after a request made with
+// failedToken was rejected (normally with M_UNKNOWN_TOKEN). It returns true when
+// a usable double puppet intent is available afterwards.
+//
+// Callers must not hold doublePuppetSwitchLock. If another caller already
+// replaced failedToken, no new login is made: the login uses a fixed device ID,
+// so each extra login would invalidate the token the previous one returned.
+func (user *User) tryRelogin(failedToken string, cause error, action string) bool {
 	user.doublePuppetSwitchLock.Lock()
 	defer user.doublePuppetSwitchLock.Unlock()
+
+	user.doublePuppetMu.RLock()
+	currentToken := user.AccessToken
+	currentIntent := user.DoublePuppetIntent
+	user.doublePuppetMu.RUnlock()
+	if currentIntent == nil {
+		// Logged out (or never logged in) since the request was made.
+		return false
+	} else if currentToken != failedToken {
+		user.log.Debugfln("Not relogging in after '%v' while %s: token was already replaced", cause, action)
+		return true
+	} else if len(user.bridge.Config.Bridge.LoginSharedSecret) == 0 {
+		return false
+	} else if user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true" {
+		return false
+	}
 
 	user.log.Debugfln("Trying to relogin after '%v' while %s", cause, action)
 	err := user.reloginWithSharedSecretLocked()
@@ -209,4 +232,21 @@ func (user *User) tryRelogin(cause error, action string) bool {
 	}
 	user.log.Infofln("Successfully relogined after '%v' while %s", cause, action)
 	return true
+}
+
+// refreshedDoublePuppetIntent returns a replacement for intent when a request
+// made with it failed because its double puppet token was invalidated, or nil
+// if the request shouldn't be retried.
+func (user *User) refreshedDoublePuppetIntent(intent *appservice.IntentAPI, err error, action string) *appservice.IntentAPI {
+	if user == nil || intent == nil || !intent.IsCustomPuppet || !errors.Is(err, mautrix.MUnknownToken) {
+		return nil
+	}
+	if !user.tryRelogin(intent.AccessToken, err, action) {
+		return nil
+	}
+	newIntent := user.getDoublePuppetIntent()
+	if newIntent == nil || newIntent.AccessToken == intent.AccessToken {
+		return nil
+	}
+	return newIntent
 }

@@ -1512,11 +1512,33 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 	}
 
 	_, _ = intent.UserTyping(portal.MXID, false, 0)
-	if timestamp == 0 {
-		return intent.SendMessageEvent(portal.MXID, eventType, &wrappedContent)
-	} else {
-		return intent.SendMassagedMessageEvent(portal.MXID, eventType, &wrappedContent, timestamp)
+	resp, err := portal.sendMessageEvent(intent, eventType, wrappedContent, timestamp)
+	if newIntent := portal.bridge.user.refreshedDoublePuppetIntent(intent, err, "sending message"); newIntent != nil {
+		resp, err = portal.sendMessageEvent(newIntent, eventType, wrappedContent, timestamp)
 	}
+	return resp, err
+}
+
+func (portal *Portal) sendMessageEvent(intent *appservice.IntentAPI, eventType event.Type, content *event.Content, timestamp int64) (*mautrix.RespSendEvent, error) {
+	if timestamp == 0 {
+		return intent.SendMessageEvent(portal.MXID, eventType, &content)
+	}
+	return intent.SendMassagedMessageEvent(portal.MXID, eventType, &content, timestamp)
+}
+
+func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqUploadMedia) (id.ContentURI, error) {
+	if portal.bridge.Config.Homeserver.AsyncMedia {
+		uploaded, err := intent.UploadAsync(req)
+		if err != nil {
+			return id.ContentURI{}, err
+		}
+		return uploaded.ContentURI, nil
+	}
+	uploaded, err := intent.UploadMedia(req)
+	if err != nil {
+		return id.ContentURI{}, err
+	}
+	return uploaded.ContentURI, nil
 }
 
 func (portal *Portal) encryptFile(data []byte, mimeType string) (string, *event.EncryptedFileInfo) {
@@ -2532,21 +2554,17 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 		ContentBytes: data,
 		ContentType:  uploadMime,
 	}
-	var mxc id.ContentURI
-	if portal.bridge.Config.Homeserver.AsyncMedia {
-		uploaded, err := intent.UploadAsync(req)
-		if err != nil {
+	mxc, err := portal.uploadMedia(intent, req)
+	if newIntent := portal.bridge.user.refreshedDoublePuppetIntent(intent, err, "uploading attachment"); newIntent != nil {
+		mxc, err = portal.uploadMedia(newIntent, req)
+	}
+	if err != nil {
+		if portal.bridge.Config.Homeserver.AsyncMedia {
 			portal.log.Errorfln("Failed to asynchronously upload attachment in %s: %v", msg.GUID, err)
-			return nil, nil, err
-		}
-		mxc = uploaded.ContentURI
-	} else {
-		uploaded, err := intent.UploadMedia(req)
-		if err != nil {
+		} else {
 			portal.log.Errorfln("Failed to upload attachment in %s: %v", msg.GUID, err)
-			return nil, nil, err
 		}
-		mxc = uploaded.ContentURI
+		return nil, nil, err
 	}
 
 	var content event.MessageEventContent
