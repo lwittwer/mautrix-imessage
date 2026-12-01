@@ -31,6 +31,9 @@ func TestUpdateDirectChatsDoesNotReloginWhenOnlyPutFails(t *testing.T) {
 	if len(fake.putTokens) != 1 || fake.putTokens[0] != "good-token" {
 		t.Fatalf("expected exactly one PUT with the original token, got %v", fake.putTokens)
 	}
+	if len(fake.getTokens) != 2 {
+		t.Fatalf("expected the rejected PUT to be followed by one recheck GET, got %v", fake.getTokens)
+	}
 	if intent := user.CustomIntent(); intent == nil || intent.AccessToken != "good-token" {
 		t.Fatalf("expected the double puppet token to stay unchanged, got %+v", intent)
 	}
@@ -115,32 +118,94 @@ func TestRoomCreateContentIncludesFunctionalMembers(t *testing.T) {
 	}
 }
 
+func TestUpdateDirectChatsReloginsWhenTokenExpiresBeforePut(t *testing.T) {
+	// The token works for the GET, then another login invalidates it before
+	// the PUT. The recheck GET is rejected too, so the bridge must relogin and
+	// retry instead of dropping the update.
+	fake := &fakeDirectChatsServer{
+		validTokens:              map[string]bool{"good-token": true},
+		direct:                   map[id.UserID][]id.RoomID{},
+		invalidateAfterDirectGet: true,
+	}
+	br, user := newDirectChatsTestUser(t, fake, "good-token")
+	dm1 := br.FormatPuppetMXID("+15550001")
+
+	user.UpdateDirectChats(map[id.UserID][]id.RoomID{dm1: {"!dm1:example.com"}})
+
+	if n := fake.logins.Load(); n != 1 {
+		t.Fatalf("expected exactly 1 relogin, got %d", n)
+	}
+	if got := fake.lastPut(); !directChatsEqual(got, map[id.UserID][]id.RoomID{dm1: {"!dm1:example.com"}}) {
+		t.Fatalf("expected retried update to write m.direct, got %v", got)
+	}
+	if last := fake.putTokens[len(fake.putTokens)-1]; last != "relogin-token-1" {
+		t.Fatalf("expected the retry to use the new token, got %v", fake.putTokens)
+	}
+}
+
 func TestUpdateBridgeInfoSendsFunctionalMembers(t *testing.T) {
-	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true, "app-token": true}}
-	portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
+	for _, tc := range []struct {
+		name      string
+		encrypted bool
+	}{
+		// Unencrypted DMs are updated by the contact's ghost.
+		{"unencrypted", false},
+		// Encrypted DMs (production setup) are updated by the bridge bot.
+		{"encrypted", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true, "app-token": true}}
+			portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
+			portal.Encrypted = tc.encrypted
+			sender := portal.MainIntent().UserID
+			if tc.encrypted {
+				sender = portal.bridge.Bot.UserID
+			}
 
-	portal.UpdateBridgeInfo()
+			if !portal.updateBridgeInfo() {
+				t.Fatalf("expected UpdateBridgeInfo to report success")
+			}
 
-	fake.mu.Lock()
-	defer fake.mu.Unlock()
-	body, ok := fake.stateBodies["/_matrix/client/v3/rooms/!room:example.com/state/io.element.functional_members/ app-token"]
-	if !ok {
-		t.Fatalf("expected functional members to be sent, got requests %v", fake.requests)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			var functionalMembers, bridgeInfo json.RawMessage
+			for key, body := range fake.stateBodies {
+				if strings.Contains(key, "/state/io.element.functional_members/ ") {
+					if !strings.HasSuffix(key, " "+string(sender)+" app-token") {
+						t.Fatalf("expected functional members to be sent as %s, got %q", sender, key)
+					}
+					functionalMembers = body
+				} else if strings.Contains(key, "/state/m.bridge/") {
+					bridgeInfo = body
+				}
+			}
+			if functionalMembers == nil {
+				t.Fatalf("expected functional members to be sent, got requests %v", fake.requests)
+			}
+			var content ElementFunctionalMembersContent
+			if err := json.Unmarshal(functionalMembers, &content); err != nil {
+				t.Fatal(err)
+			}
+			if len(content.ServiceMembers) != 1 || content.ServiceMembers[0] != portal.bridge.Bot.UserID {
+				t.Fatalf("expected only the bridge bot as service member, got %s", functionalMembers)
+			}
+			var parsed map[string]any
+			_ = json.Unmarshal(bridgeInfo, &parsed)
+			if parsed["com.beeper.room_type"] != "dm" || parsed["com.beeper.room_type.v2"] != "dm" {
+				t.Fatalf("expected m.bridge to mark the DM, got %s", bridgeInfo)
+			}
+		})
 	}
-	var content ElementFunctionalMembersContent
-	if err := json.Unmarshal(body, &content); err != nil {
-		t.Fatal(err)
-	}
-	if len(content.ServiceMembers) != 1 || content.ServiceMembers[0] != portal.bridge.Bot.UserID {
-		t.Fatalf("expected only the bridge bot as service member, got %s", body)
-	}
-	var bridgeInfo map[string]any
-	for key, raw := range fake.stateBodies {
-		if strings.Contains(key, "/state/m.bridge/") {
-			_ = json.Unmarshal(raw, &bridgeInfo)
+}
+
+func TestUpdateBridgeInfoReportsFailedStateWrites(t *testing.T) {
+	// StartupSync keeps the old bridge info version when this returns false,
+	// so a room that missed its markers is retried on the next start.
+	for _, failType := range []string{"m.bridge", "uk.half-shot.bridge", "io.element.functional_members"} {
+		fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true, "app-token": true}, failStateType: failType}
+		portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
+		if portal.updateBridgeInfo() {
+			t.Fatalf("expected UpdateBridgeInfo to report failure when %s fails", failType)
 		}
-	}
-	if bridgeInfo["com.beeper.room_type"] != "dm" || bridgeInfo["com.beeper.room_type.v2"] != "dm" {
-		t.Fatalf("expected m.bridge to mark the DM, got %v", bridgeInfo)
 	}
 }

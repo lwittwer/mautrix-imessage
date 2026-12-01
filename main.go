@@ -703,6 +703,7 @@ func (br *IMBridge) StartupSync() {
 
 	forceUpdateBridgeInfo := br.sendStatusUpdateInfo ||
 		br.DB.KV.Get(database.KVBridgeInfoVersion) != database.ExpectedBridgeInfoVersion
+	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
 		removed := portal.CleanupIfEmpty(true)
@@ -724,13 +725,19 @@ func (br *IMBridge) StartupSync() {
 			}
 			portal.Sync(true)
 			alreadySynced[portal.GUID] = true
-			if forceUpdateBridgeInfo {
-				portal.UpdateBridgeInfo()
+			if forceUpdateBridgeInfo && !portal.updateBridgeInfo() {
+				bridgeInfoUpdated = false
 			}
 		}
 	}
 	if forceUpdateBridgeInfo {
-		br.DB.KV.Set(database.KVBridgeInfoVersion, database.ExpectedBridgeInfoVersion)
+		if bridgeInfoUpdated {
+			br.DB.KV.Set(database.KVBridgeInfoVersion, database.ExpectedBridgeInfoVersion)
+		} else {
+			// Leave the stored version alone so the next start retries. Rooms that
+			// already succeeded just get the same state again.
+			br.Log.Warnln("Failed to update bridge info in some rooms, will retry on next start")
+		}
 	}
 	syncChatMaxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge*24*60) * time.Minute
 	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-syncChatMaxAge))

@@ -45,7 +45,12 @@ type fakeDirectChatsServer struct {
 	// rejectDirectPuts makes every m.direct PUT fail with M_UNKNOWN_TOKEN even
 	// for valid tokens, like hungryserv does for double puppets.
 	rejectDirectPuts bool
-	// stateBodies maps "path token" to the body of each room state PUT.
+	// invalidateAfterDirectGet invalidates the token used by the next m.direct
+	// GET right after it succeeds, simulating another login before the PUT.
+	invalidateAfterDirectGet bool
+	// failStateType makes room state PUTs of this event type fail with a 500.
+	failStateType string
+	// stateBodies maps "path user_id token" to the body of each room state PUT.
 	stateBodies map[string]json.RawMessage
 }
 
@@ -83,6 +88,10 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 			return
 		}
 		_ = json.NewEncoder(w).Encode(f.direct)
+		if f.invalidateAfterDirectGet {
+			f.invalidateAfterDirectGet = false
+			delete(f.validTokens, token)
+		}
 	case strings.HasSuffix(r.URL.Path, "/account_data/m.direct") && r.Method == http.MethodPut && f.rejectDirectPuts:
 		f.putTokens = append(f.putTokens, token)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -98,11 +107,16 @@ func (f *fakeDirectChatsServer) ServeHTTP(w http.ResponseWriter, r *http.Request
 	case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/rooms/"):
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+token)
 		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/") {
+			if f.failStateType != "" && strings.Contains(r.URL.Path, "/state/"+f.failStateType+"/") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"boom"}`))
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			if f.stateBodies == nil {
 				f.stateBodies = make(map[string]json.RawMessage)
 			}
-			f.stateBodies[r.URL.Path+" "+token] = body
+			f.stateBodies[r.URL.Path+" "+r.URL.Query().Get("user_id")+" "+token] = body
 		}
 		_, _ = w.Write([]byte(`{"event_id":"$sent"}`))
 	case r.URL.Path == "/_matrix/media/v1/create":

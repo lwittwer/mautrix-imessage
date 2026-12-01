@@ -238,7 +238,8 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 
 // updateDirectChatsOnce makes one attempt at updating m.direct. When the GET
 // (or the asmux request) fails, it returns the access token it used, so the
-// caller can relogin if that token was rejected. A failed PUT returns no token.
+// caller can relogin if that token was rejected. A PUT rejected with
+// M_UNKNOWN_TOKEN returns the token only if a second GET is rejected too.
 func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSync bool) (usedToken string, err error) {
 	// Hold the read lock across the homeserver read-modify-write so a concurrent
 	// logout or token switch waits for this update instead of letting an old token
@@ -298,15 +299,25 @@ func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSyn
 	}
 	user.log.Debugln("Updating m.direct list on homeserver")
 	err = intent.SetAccountData(event.AccountDataDirectChats.Type, &newChats)
-	if err != nil {
-		// The GET above just worked with this token, so the token is valid and a
-		// relogin wouldn't help. Hungryserv rejects m.direct writes from double
-		// puppets with M_UNKNOWN_TOKEN, and reloginning there would only replace
-		// the token on the fixed device ID. Return no token so the caller doesn't
-		// relogin.
-		return "", fmt.Errorf("failed to set m.direct list: %w", err)
+	if err == nil {
+		return usedToken, nil
 	}
-	return usedToken, nil
+	err = fmt.Errorf("failed to set m.direct list: %w", err)
+	if !errors.Is(err, mautrix.MUnknownToken) {
+		return usedToken, err
+	}
+	// Hungryserv rejects m.direct writes from double puppets with
+	// M_UNKNOWN_TOKEN even though the token is valid, and relogging in there
+	// would only replace the token on the fixed device ID. Check the token
+	// again with a GET: only if that is rejected too was the token really
+	// invalidated (for example by another login since the first GET), so only
+	// then return it for the caller to relogin and retry.
+	var recheck map[id.UserID][]id.RoomID
+	recheckErr := intent.GetAccountData(event.AccountDataDirectChats.Type, &recheck)
+	if errors.Is(recheckErr, mautrix.MUnknownToken) {
+		return usedToken, err
+	}
+	return "", err
 }
 
 // directChatsEqual reports whether two m.direct maps hold the same rooms for
