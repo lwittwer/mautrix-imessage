@@ -64,6 +64,22 @@ func (mq *MessageQuery) GetLastByGUID(chat string, guid string) *Message {
 		"FROM message WHERE portal_guid=$1 AND guid=$2 ORDER BY part DESC LIMIT 1", chat, guid)
 }
 
+func (mq *MessageQuery) GetAllByGUID(chat string, guid string) []*Message {
+	rows, err := mq.db.Query("SELECT portal_guid, guid, part, mxid, sender_guid, handle_guid, timestamp "+
+		"FROM message WHERE portal_guid=$1 AND guid=$2 ORDER BY part ASC", chat, guid)
+	if err != nil || rows == nil {
+		return nil
+	}
+	defer rows.Close()
+	var messages []*Message
+	for rows.Next() {
+		if msg := mq.New().Scan(rows); msg != nil {
+			messages = append(messages, msg)
+		}
+	}
+	return messages
+}
+
 func (mq *MessageQuery) FindChatByGUID(guid string) (chatGUID string) {
 	err := mq.db.QueryRow("SELECT portal_guid FROM message WHERE guid=$1", guid).Scan(&chatGUID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -203,6 +219,13 @@ func (msg *Message) Insert(txn dbutil.Execable) {
 
 func (msg *Message) Delete() {
 	_, err := msg.db.Exec("DELETE FROM message WHERE portal_guid=$1 AND guid=$2", msg.PortalGUID, msg.GUID)
+	if err != nil {
+		msg.log.Warnfln("Failed to delete %s.%d@%s: %v", msg.GUID, msg.Part, msg.PortalGUID, err)
+	}
+}
+
+func (msg *Message) DeletePart() {
+	_, err := msg.db.Exec("DELETE FROM message WHERE portal_guid=$1 AND guid=$2 AND part=$3", msg.PortalGUID, msg.GUID, msg.Part)
 	if err != nil {
 		msg.log.Warnfln("Failed to delete %s.%d@%s: %v", msg.GUID, msg.Part, msg.PortalGUID, err)
 	}

@@ -4312,3 +4312,87 @@ func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
 		t.Fatal("expected failed editMsg3 to remain replayable after expired original ack")
 	}
 }
+
+func TestMatchHandleToContactPrefersExactOverSuffixInBothOrders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+
+	suffixAvatar := "c3VmZml4" // base64("suffix")
+	exactAvatar := "ZXhhY3Q="  // base64("exact")
+
+	suffixDB := Contact{
+		FirstName:    "Suffix",
+		LastName:     "Match",
+		SourceType:   "db",
+		Avatar:       &suffixAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "555-123-4567"}},
+	}
+	exactDB := Contact{
+		FirstName:    "Exact",
+		LastName:     "Match",
+		SourceType:   "db",
+		Avatar:       &exactAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "+1 (555) 123-4567"}},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "db suffix before exact", contacts: []Contact{suffixDB, exactDB}},
+		{name: "db exact before suffix", contacts: []Contact{exactDB, suffixDB}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLastRefresh = time.Now()
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("+15551234567")
+			if matched == nil || matched.FirstName != "Exact" || matched.Avatar == nil || *matched.Avatar != exactAvatar {
+				t.Fatalf("expected exact DB contact to win, got %+v", matched)
+			}
+
+			info, err := bb.GetContactInfo("+15551234567")
+			if err != nil {
+				t.Fatalf("GetContactInfo failed: %v", err)
+			}
+			if info.Name() != "Exact Match" || string(info.Avatar) != "exact" {
+				t.Fatalf("expected reconciled contact info 'Exact Match' with 'exact' avatar, got name=%q avatar=%q", info.Name(), string(info.Avatar))
+			}
+		})
+	}
+
+	suffixAPI := Contact{
+		FirstName:    "SuffixAPI",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "555-123-4567"}},
+	}
+	exactAPI := Contact{
+		FirstName:    "ExactAPI",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 555-123-4567"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "api suffix before exact", contacts: []Contact{suffixAPI, exactAPI}},
+		{name: "api exact before suffix", contacts: []Contact{exactAPI, suffixAPI}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("+15551234567")
+			if matched == nil || matched.FirstName != "ExactAPI" {
+				t.Fatalf("expected exact API contact to win, got %+v", matched)
+			}
+		})
+	}
+}

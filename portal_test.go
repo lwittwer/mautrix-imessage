@@ -3314,3 +3314,404 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 		t.Fatalf("expected pending redaction KV cleared once redactions succeed, got %+v", pending)
 	}
 }
+
+type recordingOutboundIMAPI struct {
+	fakeTestIMAPI
+	mu    sync.Mutex
+	sends []struct {
+		chatID string
+		text   string
+	}
+	notify chan struct{}
+}
+
+func (r *recordingOutboundIMAPI) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+	r.mu.Lock()
+	r.sends = append(r.sends, struct {
+		chatID string
+		text   string
+	}{chatID: chatID, text: text})
+	r.mu.Unlock()
+	select {
+	case r.notify <- struct{}{}:
+	default:
+	}
+	return &imessage.SendResponse{
+		GUID:     fmt.Sprintf("sent-%d", len(r.sends)),
+		Service:  "iMessage",
+		ChatGUID: chatID,
+		Time:     time.Now(),
+	}, nil
+}
+
+func TestPortalRedirectDrainsQueuedOutboundMatrixMessage(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:portal_redirect_outbound_drain_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		statusPayloads []map[string]any
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/com.beeper.message_send_status/") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			statusPayloads = append(statusPayloads, body)
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"event_id":"$mx-evt"}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, rooms ...id.RoomID) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		as.StateStore.MarkRegistered(mxid)
+		for _, roomID := range rooms {
+			as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		}
+		return intent
+	}
+
+	recIM := &recordingOutboundIMAPI{notify: make(chan struct{}, 4)}
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		DB:            db,
+		IM:            recIM,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:                "@me:example.com",
+				UsernameTemplate:    "imessage_{{.}}",
+				MessageStatusEvents: true,
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = makeIntent("@bot:example.com", "!retired:example.com", "!survivor:example.com", "!deleted:example.com")
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:   &database.User{MXID: "@me:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	puppetMXID := id.UserID("@imessage_15557000001:example.com")
+	br.puppets["+15557000001"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15557000001", Displayname: "Peer"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: makeIntent(puppetMXID, "!retired:example.com", "!survivor:example.com", "!deleted:example.com"),
+	}
+
+	// 1. Pause retired portal loop, enqueue an outbound Matrix message, redirect into survivor, then resume.
+	retired := br.GetPortalByGUID("SMS;-;+15557000001")
+	retired.MXID = "!retired:example.com"
+	retired.Update(nil)
+
+	survivor := br.GetPortalByGUID("iMessage;-;+15557000001")
+	survivor.MXID = "!survivor:example.com"
+	survivor.Update(nil)
+	defer survivor.stopLoop()
+
+	unpause := pausePortalLoop(t, retired)
+
+	outboundEvt := &event.Event{
+		ID:        "$mx-outbound-1",
+		RoomID:    retired.MXID,
+		Sender:    "@me:example.com",
+		Type:      event.EventMessage,
+		Timestamp: time.Now().UnixMilli(),
+		Content: event.Content{
+			Parsed: &event.MessageEventContent{
+				MsgType: event.MsgText,
+				Body:    "hello across merge",
+			},
+		},
+	}
+	retired.ReceiveMatrixEvent(nil, outboundEvt)
+	retired.stopLoopInto(survivor)
+	unpause()
+
+	select {
+	case <-retired.loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retired portal handleMessageLoop did not exit")
+	}
+
+	select {
+	case <-recIM.notify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected queued outbound Matrix message to be delivered to surviving portal")
+	}
+
+	// Stop survivor to flush its loop before asserting exact-once delivery.
+	survivor.stopLoop()
+	select {
+	case <-survivor.loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("survivor portal handleMessageLoop did not exit")
+	}
+
+	recIM.mu.Lock()
+	gotSends := append([]struct {
+		chatID string
+		text   string
+	}(nil), recIM.sends...)
+	recIM.mu.Unlock()
+	if len(gotSends) != 1 || gotSends[0].chatID != survivor.GUID || gotSends[0].text != "hello across merge" {
+		t.Fatalf("expected exactly one outbound send to survivor %s, got %+v", survivor.GUID, gotSends)
+	}
+
+	// 2. Portal stopped without a redirect target emits an explicit failure status for queued outbound message.
+	deleted := br.GetPortalByGUID("any;-;+15557000001")
+	deleted.MXID = "!deleted:example.com"
+	deleted.Update(nil)
+
+	unpauseDeleted := pausePortalLoop(t, deleted)
+	deleted.ReceiveMatrixEvent(nil, &event.Event{
+		ID:        "$mx-outbound-orphan",
+		RoomID:    deleted.MXID,
+		Sender:    "@me:example.com",
+		Type:      event.EventMessage,
+		Timestamp: time.Now().UnixMilli(),
+		Content: event.Content{
+			Parsed: &event.MessageEventContent{
+				MsgType: event.MsgText,
+				Body:    "no target",
+			},
+		},
+	})
+	deleted.stopLoop()
+	unpauseDeleted()
+
+	select {
+	case <-deleted.loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deleted portal handleMessageLoop did not exit")
+	}
+
+	mu.Lock()
+	gotStatuses := append([]map[string]any(nil), statusPayloads...)
+	mu.Unlock()
+	var foundFailure bool
+	for _, st := range gotStatuses {
+		if rel, ok := st["m.relates_to"].(map[string]any); ok && rel["event_id"] == "$mx-outbound-orphan" {
+			foundFailure = true
+		}
+	}
+	if !foundFailure {
+		t.Fatalf("expected explicit failure status for undeliverable drained Matrix message, got %+v", gotStatuses)
+	}
+}
+
+func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:multipart_revoke_partial_fail_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	var (
+		mu              sync.Mutex
+		failCaptionOnce = true
+		redacted        []string
+		nextEvtID       int
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/") {
+			parts := strings.Split(r.URL.Path, "/redact/")
+			evAndTxn := strings.SplitN(parts[1], "/", 2)
+			targetID := evAndTxn[0]
+
+			mu.Lock()
+			if targetID == "$caption-evt" && failCaptionOnce {
+				failCaptionOnce = false
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"temporary homeserver error"}`))
+				return
+			}
+			redacted = append(redacted, targetID)
+			nextEvtID++
+			evtID := fmt.Sprintf("$redact-%d", nextEvtID)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, roomID id.RoomID) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		as.StateStore.MarkRegistered(mxid)
+		as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		return intent
+	}
+
+	roomID := id.RoomID("!revoke-multipart:example.com")
+	sender := imessage.ParseIdentifier("iMessage;-;+15557000002")
+	recIM := &recordingBridgeResultIMAPI{}
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		DB:            db,
+		IM:            recIM,
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:             "@me:example.com",
+				UsernameTemplate: "imessage_{{.}}",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = makeIntent("@bot:example.com", roomID)
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:   &database.User{MXID: "@me:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	portal := br.GetPortalByGUID("iMessage;-;+15557000002")
+	portal.MXID = roomID
+	portal.Update(nil)
+	defer portal.stopLoop()
+
+	puppetMXID := id.UserID("@imessage_15557000002:example.com")
+	br.puppets["+15557000002"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15557000002", Displayname: "Sender"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: makeIntent(puppetMXID, roomID),
+	}
+
+	// Seed a photo (part 0) and a separately bridged caption (part 1) sharing one GUID.
+	ts := time.Now().Add(-time.Minute).UnixMilli()
+	photoPart := db.Message.New()
+	photoPart.PortalGUID = portal.GUID
+	photoPart.GUID = "msg-photo-caption"
+	photoPart.Part = 0
+	photoPart.MXID = "$photo-evt"
+	photoPart.SenderGUID = sender.String()
+	photoPart.Timestamp = ts
+	photoPart.Insert(nil)
+
+	captionPart := db.Message.New()
+	captionPart.PortalGUID = portal.GUID
+	captionPart.GUID = "msg-photo-caption"
+	captionPart.Part = 1
+	captionPart.MXID = "$caption-evt"
+	captionPart.SenderGUID = sender.String()
+	captionPart.Timestamp = ts
+	captionPart.Insert(nil)
+
+	retractMsg := &imessage.Message{
+		GUID:        "msg-photo-caption",
+		ChatGUID:    portal.GUID,
+		Sender:      sender,
+		ItemType:    imessage.ItemTypeMessage,
+		IsRetracted: true,
+		Time:        time.Now(),
+	}
+
+	// 1. First unsend attempt: photo redaction succeeds, caption redaction returns HTTP 500.
+	//    Must report failure, delete only part 0, and leave part 1 retryable in DB.
+	portal.HandleiMessage(retractMsg)
+
+	recIM.mu.Lock()
+	firstResults := append([]struct {
+		chatID    string
+		messageID string
+		success   bool
+	}(nil), recIM.results...)
+	recIM.mu.Unlock()
+	if len(firstResults) != 1 || firstResults[0].success {
+		t.Fatalf("expected failed bridge result on partial redaction failure, got %+v", firstResults)
+	}
+	if db.Message.GetByGUID(portal.GUID, "msg-photo-caption", 0) != nil {
+		t.Fatal("expected redacted photo part 0 to be deleted from DB")
+	}
+	if db.Message.GetByGUID(portal.GUID, "msg-photo-caption", 1) == nil {
+		t.Fatal("expected failed caption part 1 to remain in DB for retry")
+	}
+
+	// 2. Retry unsend: caption redaction now succeeds, bridge reports success, both parts are gone.
+	portal.HandleiMessage(retractMsg)
+
+	recIM.mu.Lock()
+	secondResults := append([]struct {
+		chatID    string
+		messageID string
+		success   bool
+	}(nil), recIM.results...)
+	recIM.mu.Unlock()
+	if len(secondResults) != 2 || !secondResults[1].success {
+		t.Fatalf("expected second revoke retry to succeed after both parts redacted, got %+v", secondResults)
+	}
+	if remaining := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption"); len(remaining) != 0 {
+		t.Fatalf("expected all message parts deleted after full redaction, got %+v", remaining)
+	}
+	mu.Lock()
+	gotRedacted := append([]string(nil), redacted...)
+	mu.Unlock()
+	if len(gotRedacted) != 2 || gotRedacted[0] != "$photo-evt" || gotRedacted[1] != "$caption-evt" {
+		t.Fatalf("expected both photo and caption redacted exactly once, got %v", gotRedacted)
+	}
+}

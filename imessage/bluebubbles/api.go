@@ -2289,18 +2289,28 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 	bb.contactsLock.RLock()
 	defer bb.contactsLock.RUnlock()
 
-	var matchedContact *Contact
+	const (
+		matchNone      = 0
+		matchAPISuffix = 1
+		matchAPIExact  = 2
+		matchDBSuffix  = 3
+		matchDBExact   = 4
+	)
+
+	var bestContact *Contact
+	bestScore := matchNone
 	isEmail := strings.Contains(address, "@")
+	trimmedEmail := strings.TrimSpace(address)
 	numericAddress := numericOnly(address)
 
 	for _, c := range bb.contacts {
-		var contact *Contact
+		exactMatch := false
+		suffixMatch := false
 
 		if isEmail {
 			for _, e := range c.Emails {
-				if strings.EqualFold(strings.TrimSpace(e.Address), strings.TrimSpace(address)) {
-					copied := c
-					contact = &copied
+				if strings.EqualFold(strings.TrimSpace(e.Address), trimmedEmail) {
+					exactMatch = true
 					break
 				}
 			}
@@ -2311,38 +2321,54 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 					continue
 				}
 				if numericPhone == numericAddress {
-					copied := c
-					contact = &copied
+					exactMatch = true
 					break
 				}
 				if len(numericPhone) >= 7 && len(numericPhone) <= 15 && strings.HasSuffix(numericAddress, numericPhone) {
-					copied := c
-					contact = &copied
-					break
+					suffixMatch = true
+					continue
 				}
 				// Require at least 10 digits on the incoming address for reverse suffix matching
 				// so SMS short codes (e.g. 262966) don't falsely match contacts' phone numbers.
 				if len(numericAddress) >= 10 && len(numericAddress) <= 15 && strings.HasSuffix(numericPhone, numericAddress) {
-					copied := c
-					contact = &copied
-					break
+					suffixMatch = true
 				}
 			}
 		}
 
-		// Contacts with a source type of "db" were imported into BB and preferable
-		if contact != nil && contact.SourceType == "db" {
-			return contact
+		if !exactMatch && !suffixMatch {
+			continue
 		}
 
-		// Contacts with a source type of "api" are stored on the mac and can be used as fallback in case an imported one isn't found
-		if contact != nil && matchedContact == nil {
-			copied := *contact
-			matchedContact = &copied
+		// Prefer imported ("db") contacts over "api" fallbacks, and within each
+		// source type always prefer exact matches over suffix matches regardless
+		// of contact ordering.
+		var score int
+		if c.SourceType == "db" {
+			if exactMatch {
+				score = matchDBExact
+			} else {
+				score = matchDBSuffix
+			}
+		} else {
+			if exactMatch {
+				score = matchAPIExact
+			} else {
+				score = matchAPISuffix
+			}
+		}
+
+		if score > bestScore {
+			copied := c
+			bestContact = &copied
+			bestScore = score
+			if bestScore == matchDBExact {
+				return bestContact
+			}
 		}
 	}
 
-	return matchedContact
+	return bestContact
 }
 
 func (bb *blueBubbles) SearchContactList(input string) ([]*imessage.Contact, error) {

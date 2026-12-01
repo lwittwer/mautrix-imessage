@@ -498,6 +498,10 @@ func (portal *Portal) MarkEncrypted() {
 
 func (portal *Portal) ReceiveMatrixEvent(_ bridge.User, evt *event.Event) {
 	if !portal.enqueueMatrixEvent(evt) {
+		if target := portal.resolveRedirectTarget(); target != nil && target != portal {
+			portal.handleDrainedMatrixEvent(evt, target)
+			return
+		}
 		portal.log.Debugfln("Dropping Matrix event %s for stopped portal", evt.ID)
 	}
 }
@@ -645,6 +649,33 @@ func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal
 	msg.CleanupTempAttachments()
 	if portal.bridge != nil && portal.bridge.IM != nil {
 		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, "", false)
+	}
+}
+
+func (portal *Portal) handleDrainedMatrixEvent(evt *event.Event, target *Portal) {
+	if evt == nil {
+		return
+	}
+	for hops := 0; target != nil && hops < 8; hops++ {
+		if resolved := target.resolveRedirectTarget(); resolved != nil {
+			target = resolved
+		}
+		if len(target.MXID) == 0 {
+			break
+		}
+		if target.enqueueMatrixEvent(evt) {
+			return
+		}
+		next := target.resolveRedirectTarget()
+		if next == nil || next == target {
+			break
+		}
+		target = next
+	}
+	portal.log.Warnfln("Dropping drained Matrix event %s (%s) after portal stopped without active redirect target", evt.ID, evt.Type)
+	if portal.bridge != nil && portal.bridge.Config != nil && portal.MXID != "" &&
+		(evt.Type == event.EventMessage || evt.Type == event.EventSticker || evt.Type == event.EventReaction || evt.Type == event.EventRedaction) {
+		portal.sendErrorMessage(evt, errors.New("portal closed before event could be bridged"), "Portal closed before event could be bridged", true, status.MsgStatusPermFailure, "")
 	}
 }
 
@@ -885,6 +916,18 @@ func (portal *Portal) handleMessageLoop() {
 					drained = append(drained, msg)
 				}
 			default:
+				goto drainedMessages
+			}
+		}
+	drainedMessages:
+		var drainedMatrix []*event.Event
+		for {
+			select {
+			case evt := <-portal.MatrixMessages:
+				if evt != nil {
+					drainedMatrix = append(drainedMatrix, evt)
+				}
+			default:
 				goto drainedAll
 			}
 		}
@@ -894,6 +937,9 @@ func (portal *Portal) handleMessageLoop() {
 
 		for _, msg := range drained {
 			portal.handleDrainedMessage(msg, target)
+		}
+		for _, evt := range drainedMatrix {
+			portal.handleDrainedMatrixEvent(evt, target)
 		}
 		if portal.loopDone != nil {
 			close(portal.loopDone)
@@ -1495,7 +1541,7 @@ func (portal *Portal) sendErrorMessage(evt *event.Event, rootErr error, humanRea
 	}
 
 	errorIntent := portal.bridge.Bot
-	if !portal.Encrypted {
+	if !portal.Encrypted && (portal.bridge.Config.Bridge.MessageStatusEvents || portal.bridge.Config.Bridge.SendErrorNotices) {
 		// Bridge bot isn't present in unencrypted DMs
 		errorIntent = portal.MainIntent()
 	}
@@ -2965,26 +3011,32 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 }
 
 func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
-	dbMessage := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID)
-	if dbMessage == nil {
+	dbMessages := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, msg.GUID)
+	if len(dbMessages) == 0 {
 		return true
 	}
 	intent := portal.getIntentForMessage(&msg, nil)
 	if intent == nil {
 		return false
 	}
-	_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
-	if err != nil {
-		if errors.Is(err, mautrix.MForbidden) {
-			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
-			if err != nil {
-				portal.log.Errorln("Failed to redact %s: %v", msg.GUID, err)
-			}
+	allSucceeded := true
+	for _, dbMessage := range dbMessages {
+		if dbMessage.MXID == "" {
+			dbMessage.DeletePart()
+			continue
 		}
-	} else {
-		dbMessage.Delete()
+		_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
+		if err != nil && errors.Is(err, mautrix.MForbidden) && intent != portal.MainIntent() {
+			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
+		}
+		if err == nil || errors.Is(err, mautrix.MNotFound) {
+			dbMessage.DeletePart()
+		} else {
+			portal.log.Errorfln("Failed to redact %s.%d (%s): %v", msg.GUID, dbMessage.Part, dbMessage.MXID, err)
+			allSucceeded = false
+		}
 	}
-	return true
+	return allSucceeded
 }
 
 func (portal *Portal) Delete() {
