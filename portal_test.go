@@ -2705,10 +2705,11 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 		Key     string
 	}
 	var (
-		mu            sync.Mutex
-		sentReactions []sentReaction
-		redactedIDs   []string
-		nextEvtID     int
+		mu              sync.Mutex
+		sentReactions   []sentReaction
+		redactedIDs     []string
+		rejectRedact403 bool
+		nextEvtID       int
 	)
 	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2738,6 +2739,12 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 			if len(parts) == 2 {
 				evAndTxn := strings.SplitN(parts[1], "/", 2)
 				mu.Lock()
+				if rejectRedact403 {
+					mu.Unlock()
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"errcode":"M_FORBIDDEN","error":"redaction temporarily forbidden"}`))
+					return
+				}
 				redactedIDs = append(redactedIDs, evAndTxn[0])
 				nextEvtID++
 				evtID := fmt.Sprintf("$redact-%d", nextEvtID)
@@ -2940,5 +2947,105 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 	stored2 := db.Tapback.GetByGUID(portal.GUID, "target-replace-2", 0, sender.String())
 	if stored2 == nil || stored2.GUID != "tapback-samebatch-like" || stored2.Type != imessage.TapbackLike {
 		t.Fatalf("expected DB tapback for target-replace-2 to store final 👍, got %+v", stored2)
+	}
+
+	// 4b. Replaying the same-batch ❤️ -> 👍 batch must leave 👍 mapped and issue zero sends or redactions.
+	portal.forwardBackfill()
+
+	mu.Lock()
+	afterSameBatchReplayReactions := len(sentReactions)
+	afterSameBatchReplayRedacts := len(redactedIDs)
+	mu.Unlock()
+	if afterSameBatchReplayReactions != 3 || afterSameBatchReplayRedacts != 1 {
+		t.Fatalf("expected replaying same-batch ❤️->👍 to issue zero sends or redactions, got reactions=%d redacts=%d", afterSameBatchReplayReactions, afterSameBatchReplayRedacts)
+	}
+	stored2After := db.Tapback.GetByGUID(portal.GUID, "target-replace-2", 0, sender.String())
+	if stored2After == nil || stored2After.GUID != "tapback-samebatch-like" || stored2After.Type != imessage.TapbackLike {
+		t.Fatalf("expected 👍 to remain mapped after replaying same-batch ❤️->👍, got %+v", stored2After)
+	}
+
+	// 5. Failed redaction (HTTP 403) during replacement retains cleanup state so replay redacts ❤️ without sending a second 👍.
+	storedTarget3 := db.Message.New()
+	storedTarget3.PortalGUID = portal.GUID
+	storedTarget3.GUID = "target-replace-3"
+	storedTarget3.Part = 0
+	storedTarget3.MXID = "$target-replace-evt-3"
+	storedTarget3.SenderGUID = sender.String()
+	storedTarget3.Timestamp = targetTime.Add(60 * time.Second).UnixMilli()
+	storedTarget3.Insert(nil)
+
+	fakeIM.backfillMessages = []*imessage.Message{
+		{
+			GUID:     "tapback-failredact-love",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(70 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-3",
+				TargetPart: 0,
+				Type:       imessage.TapbackLove,
+			},
+		},
+	}
+	portal.forwardBackfill()
+
+	mu.Lock()
+	if len(sentReactions) != 4 || sentReactions[3].Key != imessage.TapbackLove.Emoji() {
+		mu.Unlock()
+		t.Fatalf("expected ❤️ on target-replace-3, got %+v", sentReactions)
+	}
+	love3EventID := sentReactions[3].EventID
+	rejectRedact403 = true
+	mu.Unlock()
+
+	// Replacement 👍 succeeds, but redacting ❤️ fails with HTTP 403.
+	fakeIM.backfillMessages = []*imessage.Message{
+		{
+			GUID:     "tapback-failredact-like",
+			ChatGUID: portal.GUID,
+			Sender:   sender,
+			ItemType: imessage.ItemTypeMessage,
+			Time:     targetTime.Add(80 * time.Second),
+			Tapback: &imessage.Tapback{
+				TargetGUID: "target-replace-3",
+				TargetPart: 0,
+				Type:       imessage.TapbackLike,
+			},
+		},
+	}
+	portal.forwardBackfill()
+
+	mu.Lock()
+	reactionsAfter403 := len(sentReactions)
+	redactsAfter403 := len(redactedIDs)
+	rejectRedact403 = false
+	mu.Unlock()
+	if reactionsAfter403 != 5 || redactsAfter403 != 1 {
+		t.Fatalf("expected 👍 sent and ❤️ redaction rejected (403), got reactions=%d redacts=%d", reactionsAfter403, redactsAfter403)
+	}
+
+	// Now redactions are allowed: replaying the 👍 batch must redact ❤️ WITHOUT sending a second 👍.
+	portal.forwardBackfill()
+
+	mu.Lock()
+	reactionsAfterRetry := len(sentReactions)
+	redactsAfterRetry := append([]string(nil), redactedIDs...)
+	mu.Unlock()
+	if reactionsAfterRetry != 5 {
+		t.Fatalf("expected replay after 403 redaction NOT to send a second 👍, got reactions=%d", reactionsAfterRetry)
+	}
+	if len(redactsAfterRetry) != 2 || redactsAfterRetry[1] != love3EventID {
+		t.Fatalf("expected replay to redact pending ❤️ event %q, got redacts=%v", love3EventID, redactsAfterRetry)
+	}
+
+	// Replaying a third time must issue zero sends and zero redactions.
+	portal.forwardBackfill()
+	mu.Lock()
+	reactionsAfterFinal := len(sentReactions)
+	redactsAfterFinal := len(redactedIDs)
+	mu.Unlock()
+	if reactionsAfterFinal != 5 || redactsAfterFinal != 2 {
+		t.Fatalf("expected subsequent replay after cleanup to be a no-op, got reactions=%d redacts=%d", reactionsAfterFinal, redactsAfterFinal)
 	}
 }

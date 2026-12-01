@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"runtime/debug"
 	"time"
@@ -108,9 +109,37 @@ func (portal *Portal) forwardBackfill() {
 		go portal.bridge.IM.SendBackfillResult(portal.GUID, backfillID, false, nil)
 		return
 	}
+	// Select the final non-remove reaction per (target, sender) before filtering
+	// by stored GUID so replaying a batch containing ❤️ then 👍 does not drop 👍
+	// and resurrect the superseded ❤️.
+	lastTapbackIdxByKey := make(map[tapbackBatchKey]int, len(messages))
+	for i, msg := range messages {
+		if msg.Tapback == nil || msg.Tapback.Remove {
+			continue
+		}
+		lastTapbackIdxByKey[tapbackBatchKey{
+			targetGUID: msg.Tapback.TargetGUID,
+			targetPart: msg.Tapback.TargetPart,
+			senderGUID: msg.Sender.String(),
+		}] = i
+	}
+
 	filtered := make([]*imessage.Message, 0, len(messages))
-	for _, msg := range messages {
+	for i, msg := range messages {
 		if msg.Tapback != nil {
+			if !msg.Tapback.Remove {
+				key := tapbackBatchKey{
+					targetGUID: msg.Tapback.TargetGUID,
+					targetPart: msg.Tapback.TargetPart,
+					senderGUID: msg.Sender.String(),
+				}
+				if lastTapbackIdxByKey[key] != i {
+					portal.log.Debugfln("Skipping superseded tapback %s in forward backfill batch", msg.GUID)
+					msg.CleanupTempAttachments()
+					continue
+				}
+				portal.retryPendingTapbackRedactions(msg, nil)
+			}
 			if portal.bridge.DB.Tapback.GetByTapbackGUID(portal.GUID, msg.GUID) != nil {
 				portal.log.Debugfln("Skipping duplicate tapback %s in forward backfill batch", msg.GUID)
 				msg.CleanupTempAttachments()
@@ -205,6 +234,99 @@ type tapbackBatchKey struct {
 	senderGUID string
 }
 
+func (portal *Portal) pendingTapbackRedactionKVKey(key tapbackBatchKey) string {
+	encoded, _ := json.Marshal([]any{portal.GUID, key.targetGUID, key.targetPart, key.senderGUID})
+	return database.KVPendingTapbackRedactionPrefix + string(encoded)
+}
+
+func (portal *Portal) getPendingTapbackRedactions(key tapbackBatchKey) []id.EventID {
+	if portal.bridge == nil || portal.bridge.DB == nil || portal.bridge.DB.KV == nil {
+		return nil
+	}
+	raw := portal.bridge.DB.KV.Get(portal.pendingTapbackRedactionKVKey(key))
+	if raw == "" {
+		return nil
+	}
+	var ids []id.EventID
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return ids
+}
+
+func (portal *Portal) setPendingTapbackRedactions(key tapbackBatchKey, eventIDs []id.EventID) {
+	if portal.bridge == nil || portal.bridge.DB == nil || portal.bridge.DB.KV == nil {
+		return
+	}
+	kvKey := portal.pendingTapbackRedactionKVKey(key)
+	if len(eventIDs) == 0 {
+		portal.bridge.DB.KV.Delete(kvKey)
+		return
+	}
+	encoded, err := json.Marshal(eventIDs)
+	if err != nil {
+		return
+	}
+	portal.bridge.DB.KV.Set(kvKey, string(encoded))
+}
+
+func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appservice.IntentAPI, senderText string, extraIDs ...id.EventID) {
+	pending := portal.getPendingTapbackRedactions(key)
+	seen := make(map[id.EventID]struct{}, len(pending)+len(extraIDs))
+	targets := make([]id.EventID, 0, len(pending)+len(extraIDs))
+	for _, evtID := range pending {
+		if evtID == "" {
+			continue
+		}
+		if _, ok := seen[evtID]; !ok {
+			seen[evtID] = struct{}{}
+			targets = append(targets, evtID)
+		}
+	}
+	for _, evtID := range extraIDs {
+		if evtID == "" {
+			continue
+		}
+		if _, ok := seen[evtID]; !ok {
+			seen[evtID] = struct{}{}
+			targets = append(targets, evtID)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if intent == nil {
+		portal.setPendingTapbackRedactions(key, targets)
+		return
+	}
+	var stillPending []id.EventID
+	for _, evtID := range targets {
+		if _, redactErr := intent.RedactEvent(portal.MXID, evtID); redactErr != nil {
+			portal.log.Warnfln("Failed to redact replaced tapback %s from %s during backfill: %v", evtID, senderText, redactErr)
+			stillPending = append(stillPending, evtID)
+		}
+	}
+	portal.setPendingTapbackRedactions(key, stillPending)
+}
+
+func (portal *Portal) retryPendingTapbackRedactions(msg *imessage.Message, intent *appservice.IntentAPI) {
+	if msg == nil || msg.Tapback == nil || msg.Tapback.Remove {
+		return
+	}
+	key := tapbackBatchKey{
+		targetGUID: msg.Tapback.TargetGUID,
+		targetPart: msg.Tapback.TargetPart,
+		senderGUID: msg.Sender.String(),
+	}
+	if len(portal.getPendingTapbackRedactions(key)) == 0 {
+		return
+	}
+	if intent == nil {
+		intent = portal.getIntentForMessage(msg, nil)
+	}
+	portal.redactReplacedTapbacks(key, intent, msg.SenderText())
+}
+
 func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
@@ -254,6 +376,7 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 
 		existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, dbMessage.GUID, dbMessage.Part, key.senderGUID)
 		if existing != nil && existing.Type == msg.Tapback.Type && existing.Emoji == msg.Tapback.CustomEmoji {
+			portal.retryPendingTapbackRedactions(msg, intent)
 			portal.log.Debugfln("Ignoring duplicate backfill tapback from %s to %s: type is same", msg.SenderText(), dbMessage.GUID)
 			continue
 		}
@@ -360,11 +483,19 @@ func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Messa
 			return false
 		}
 		for _, meta := range metas {
-			if meta.ExistingTapback != nil && meta.ExistingTapback.MXID != "" {
-				if _, redactErr := meta.Intent.RedactEvent(portal.MXID, meta.ExistingTapback.MXID); redactErr != nil {
-					portal.log.Warnfln("Failed to redact replaced tapback %s from %s during backfill: %v", meta.ExistingTapback.MXID, meta.SenderText(), redactErr)
-				}
+			if meta.TapbackTarget == nil {
+				continue
 			}
+			key := tapbackBatchKey{
+				targetGUID: meta.TapbackTarget.GUID,
+				targetPart: meta.TapbackTarget.Part,
+				senderGUID: meta.Sender.String(),
+			}
+			var prevMXID id.EventID
+			if meta.ExistingTapback != nil {
+				prevMXID = meta.ExistingTapback.MXID
+			}
+			portal.redactReplacedTapbacks(key, meta.Intent, meta.SenderText(), prevMXID)
 		}
 		portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
 	}
