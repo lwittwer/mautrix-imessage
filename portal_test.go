@@ -3254,7 +3254,7 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 		t.Fatalf("expected pending redactions cleared after live replace, got %+v", pending)
 	}
 
-	// 4. Live HandleiMessageTapback remove drains pending redactions and clears KV when row is deleted.
+	// 4. Live HandleiMessageTapback remove retains failed redactions for retry and clears KV once they succeed.
 	seedTarget("t-live-remove", "$t-live-remove")
 	seedTapback("t-live-remove", "tb-rem-1", imessage.TapbackLike, "$live-rem-like")
 	keyLiveRemove := tapbackBatchKey{targetGUID: "t-live-remove", targetPart: 0, senderGUID: sender.String()}
@@ -3278,6 +3278,8 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 	})
 	mu.Lock()
 	removeRedacts := append([]string(nil), redactAttempts...)
+	redactStatus = 0
+	redactAttempts = nil
 	mu.Unlock()
 	if len(removeRedacts) != 2 || removeRedacts[0] != "$stale-rem-love" || removeRedacts[1] != "$live-rem-like" {
 		t.Fatalf("expected live remove to attempt redacting pending $stale-rem-love and $live-rem-like, got %v", removeRedacts)
@@ -3285,7 +3287,30 @@ func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
 	if db.Tapback.GetByGUID(portal.GUID, "t-live-remove", 0, sender.String()) != nil {
 		t.Fatal("expected tapback row to be deleted on live remove")
 	}
+	if pending := portal.getPendingTapbackRedactions(keyLiveRemove); len(pending) != 2 {
+		t.Fatalf("expected failed remove redactions retained for retry, got %+v", pending)
+	}
+
+	// Subsequent remove/event once redactions succeed clears both pending redactions and removes the KV entry.
+	portal.HandleiMessageTapback(&imessage.Message{
+		GUID:     "tb-rem-3",
+		ChatGUID: portal.GUID,
+		Sender:   sender,
+		Time:     time.Now(),
+		Tapback: &imessage.Tapback{
+			TargetGUID: "t-live-remove",
+			TargetPart: 0,
+			Type:       imessage.TapbackLike,
+			Remove:     true,
+		},
+	})
+	mu.Lock()
+	retryRemoveRedacts := append([]string(nil), redactAttempts...)
+	mu.Unlock()
+	if len(retryRemoveRedacts) != 2 || retryRemoveRedacts[0] != "$stale-rem-love" || retryRemoveRedacts[1] != "$live-rem-like" {
+		t.Fatalf("expected retry to redact both failed remove events, got %v", retryRemoveRedacts)
+	}
 	if pending := portal.getPendingTapbackRedactions(keyLiveRemove); len(pending) != 0 {
-		t.Fatalf("expected pending redaction KV cleared when tapback row is deleted, got %+v", pending)
+		t.Fatalf("expected pending redaction KV cleared once redactions succeed, got %+v", pending)
 	}
 }

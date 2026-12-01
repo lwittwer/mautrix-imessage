@@ -139,9 +139,9 @@ func (portal *Portal) forwardBackfill() {
 					msg.CleanupTempAttachments()
 					continue
 				}
-				portal.retryPendingTapbackRedactions(msg, nil)
 			}
 			if portal.bridge.DB.Tapback.GetByTapbackGUID(portal.GUID, msg.GUID) != nil {
+				portal.retryPendingTapbackRedactions(msg, nil)
 				portal.log.Debugfln("Skipping duplicate tapback %s in forward backfill batch", msg.GUID)
 				msg.CleanupTempAttachments()
 				continue
