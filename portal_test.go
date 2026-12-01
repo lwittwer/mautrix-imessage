@@ -3049,3 +3049,243 @@ func TestForwardBackfillReplacementReactionRedactsAndUpdates(t *testing.T) {
 		t.Fatalf("expected subsequent replay after cleanup to be a no-op, got reactions=%d redacts=%d", reactionsAfterFinal, redactsAfterFinal)
 	}
 }
+
+func TestPendingTapbackRedactionLiveCleanupNotFoundAndAttemptCap(t *testing.T) {
+	rawDB, err := dbutil.NewWithDialect("file:pending_tapback_redaction_policy_test?mode=memory&cache=shared&_foreign_keys=on", "sqlite3")
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	defer rawDB.Close()
+
+	db := database.New(rawDB, log.DefaultLogger)
+	if err := db.Upgrade(); err != nil {
+		t.Fatalf("database upgrade failed: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		redactStatus   int // 0 => 200 OK, 404 => M_NOT_FOUND, 403 => M_FORBIDDEN
+		redactAttempts []string
+		nextEvtID      int
+	)
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.reaction/") {
+			mu.Lock()
+			nextEvtID++
+			evtID := fmt.Sprintf("$live-react-%d", nextEvtID)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			return
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/") {
+			parts := strings.Split(r.URL.Path, "/redact/")
+			evAndTxn := strings.SplitN(parts[1], "/", 2)
+			mu.Lock()
+			redactAttempts = append(redactAttempts, evAndTxn[0])
+			status := redactStatus
+			nextEvtID++
+			evtID := fmt.Sprintf("$live-redact-%d", nextEvtID)
+			mu.Unlock()
+			switch status {
+			case http.StatusNotFound:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"errcode":"M_NOT_FOUND","error":"Event not found"}`))
+			case http.StatusForbidden:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errcode":"M_FORBIDDEN","error":"Cannot redact"}`))
+			default:
+				_, _ = fmt.Fprintf(w, `{"event_id":%q}`, evtID)
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	makeIntent := func(mxid id.UserID, roomID id.RoomID) *appservice.IntentAPI {
+		client, err := mautrix.NewClient(mxSrv.URL, mxid, "tok")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		intent := as.NewIntentAPI(mxid.Localpart())
+		intent.Client = client
+		intent.UserID = mxid
+		as.StateStore.MarkRegistered(mxid)
+		as.StateStore.SetMembership(roomID, mxid, event.MembershipJoin)
+		return intent
+	}
+
+	roomID := id.RoomID("!pending-redact-policy:example.com")
+	sender := imessage.ParseIdentifier("iMessage;-;+15558883333")
+	zlog := zerolog.Nop()
+	br := &IMBridge{
+		DB:            db,
+		IM:            &fakeTestIMAPI{},
+		portalsByGUID: make(map[string]*Portal),
+		portalsByMXID: make(map[id.RoomID]*Portal),
+		puppets:       make(map[string]*Puppet),
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:             "@me:example.com",
+				UsernameTemplate: "imessage_{{.}}",
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.ZLog = &zlog
+	br.AS = as
+	br.Bot = makeIntent("@bot:example.com", roomID)
+	br.SpecVersions = mautrix.RespVersions{}
+	br.user = &User{
+		User:   &database.User{MXID: "@me:example.com"},
+		bridge: br,
+		log:    log.DefaultLogger,
+	}
+
+	portal := br.GetPortalByGUID("iMessage;-;+15558883333")
+	portal.MXID = roomID
+	portal.Update(nil)
+	br.portalsByMXID[portal.MXID] = portal
+
+	puppetMXID := id.UserID("@imessage_15558883333:example.com")
+	puppetIntent := makeIntent(puppetMXID, roomID)
+	br.puppets["+15558883333"] = &Puppet{
+		Puppet: &database.Puppet{ID: "+15558883333", Displayname: "Friend"},
+		bridge: br,
+		MXID:   puppetMXID,
+		Intent: puppetIntent,
+	}
+
+	seedTarget := func(guid string, mxid id.EventID) {
+		m := db.Message.New()
+		m.PortalGUID = portal.GUID
+		m.GUID = guid
+		m.Part = 0
+		m.MXID = mxid
+		m.SenderGUID = sender.String()
+		m.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+		m.Insert(nil)
+	}
+	seedTapback := func(targetGUID, tbGUID string, typ imessage.TapbackType, mxid id.EventID) {
+		tb := db.Tapback.New()
+		tb.PortalGUID = portal.GUID
+		tb.MessageGUID = targetGUID
+		tb.MessagePart = 0
+		tb.SenderGUID = sender.String()
+		tb.GUID = tbGUID
+		tb.Type = typ
+		tb.MXID = mxid
+		tb.Insert(nil)
+	}
+
+	// 1. M_NOT_FOUND clears pending redaction immediately without retrying.
+	keyNotFound := tapbackBatchKey{targetGUID: "t-notfound", targetPart: 0, senderGUID: sender.String()}
+	mu.Lock()
+	redactStatus = http.StatusNotFound
+	redactAttempts = nil
+	mu.Unlock()
+	portal.redactReplacedTapbacks(keyNotFound, puppetIntent, sender.LocalID, "$already-gone")
+	if pending := portal.getPendingTapbackRedactions(keyNotFound); len(pending) != 0 {
+		t.Fatalf("expected M_NOT_FOUND to clear pending redaction, got %+v", pending)
+	}
+
+	// 2. Permanent M_FORBIDDEN retries up to maxPendingTapbackRedactionAttempts then drops.
+	keyForbidden := tapbackBatchKey{targetGUID: "t-forbidden", targetPart: 0, senderGUID: sender.String()}
+	mu.Lock()
+	redactStatus = http.StatusForbidden
+	redactAttempts = nil
+	mu.Unlock()
+	for i := 0; i < maxPendingTapbackRedactionAttempts+2; i++ {
+		if i == 0 {
+			portal.redactReplacedTapbacks(keyForbidden, puppetIntent, sender.LocalID, "$perm-forbidden")
+		} else {
+			portal.redactReplacedTapbacks(keyForbidden, puppetIntent, sender.LocalID)
+		}
+	}
+	mu.Lock()
+	gotForbiddenAttempts := len(redactAttempts)
+	mu.Unlock()
+	if gotForbiddenAttempts != maxPendingTapbackRedactionAttempts {
+		t.Fatalf("expected permanent M_FORBIDDEN to stop after %d attempts, got %d", maxPendingTapbackRedactionAttempts, gotForbiddenAttempts)
+	}
+	if pending := portal.getPendingTapbackRedactions(keyForbidden); len(pending) != 0 {
+		t.Fatalf("expected pending redaction entry to be cleared after attempt cap, got %+v", pending)
+	}
+
+	// 3. Live HandleiMessageTapback replace drains pending redactions from earlier backfill.
+	seedTarget("t-live-replace", "$t-live-replace")
+	seedTapback("t-live-replace", "tb-live-1", imessage.TapbackLike, "$live-like-1")
+	keyLiveReplace := tapbackBatchKey{targetGUID: "t-live-replace", targetPart: 0, senderGUID: sender.String()}
+	portal.setPendingTapbackRedactions(keyLiveReplace, []pendingTapbackRedaction{{EventID: "$stale-love-1", Attempts: 1}})
+	mu.Lock()
+	redactStatus = 0
+	redactAttempts = nil
+	mu.Unlock()
+
+	portal.HandleiMessageTapback(&imessage.Message{
+		GUID:     "tb-live-2",
+		ChatGUID: portal.GUID,
+		Sender:   sender,
+		Time:     time.Now(),
+		Tapback: &imessage.Tapback{
+			TargetGUID: "t-live-replace",
+			TargetPart: 0,
+			Type:       imessage.TapbackLaugh,
+		},
+	})
+	mu.Lock()
+	replaceRedacts := append([]string(nil), redactAttempts...)
+	mu.Unlock()
+	if len(replaceRedacts) != 2 || replaceRedacts[0] != "$stale-love-1" || replaceRedacts[1] != "$live-like-1" {
+		t.Fatalf("expected live replace to redact both pending $stale-love-1 and replaced $live-like-1, got %v", replaceRedacts)
+	}
+	if pending := portal.getPendingTapbackRedactions(keyLiveReplace); len(pending) != 0 {
+		t.Fatalf("expected pending redactions cleared after live replace, got %+v", pending)
+	}
+
+	// 4. Live HandleiMessageTapback remove drains pending redactions and clears KV when row is deleted.
+	seedTarget("t-live-remove", "$t-live-remove")
+	seedTapback("t-live-remove", "tb-rem-1", imessage.TapbackLike, "$live-rem-like")
+	keyLiveRemove := tapbackBatchKey{targetGUID: "t-live-remove", targetPart: 0, senderGUID: sender.String()}
+	portal.setPendingTapbackRedactions(keyLiveRemove, []pendingTapbackRedaction{{EventID: "$stale-rem-love", Attempts: 1}})
+	mu.Lock()
+	redactStatus = http.StatusForbidden
+	redactAttempts = nil
+	mu.Unlock()
+
+	portal.HandleiMessageTapback(&imessage.Message{
+		GUID:     "tb-rem-2",
+		ChatGUID: portal.GUID,
+		Sender:   sender,
+		Time:     time.Now(),
+		Tapback: &imessage.Tapback{
+			TargetGUID: "t-live-remove",
+			TargetPart: 0,
+			Type:       imessage.TapbackLike,
+			Remove:     true,
+		},
+	})
+	mu.Lock()
+	removeRedacts := append([]string(nil), redactAttempts...)
+	mu.Unlock()
+	if len(removeRedacts) != 2 || removeRedacts[0] != "$stale-rem-love" || removeRedacts[1] != "$live-rem-like" {
+		t.Fatalf("expected live remove to attempt redacting pending $stale-rem-love and $live-rem-like, got %v", removeRedacts)
+	}
+	if db.Tapback.GetByGUID(portal.GUID, "t-live-remove", 0, sender.String()) != nil {
+		t.Fatal("expected tapback row to be deleted on live remove")
+	}
+	if pending := portal.getPendingTapbackRedactions(keyLiveRemove); len(pending) != 0 {
+		t.Fatalf("expected pending redaction KV cleared when tapback row is deleted, got %+v", pending)
+	}
+}

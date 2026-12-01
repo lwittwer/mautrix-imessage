@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"time"
@@ -234,12 +235,19 @@ type tapbackBatchKey struct {
 	senderGUID string
 }
 
+const maxPendingTapbackRedactionAttempts = 5
+
+type pendingTapbackRedaction struct {
+	EventID  id.EventID `json:"event_id"`
+	Attempts int        `json:"attempts"`
+}
+
 func (portal *Portal) pendingTapbackRedactionKVKey(key tapbackBatchKey) string {
 	encoded, _ := json.Marshal([]any{portal.GUID, key.targetGUID, key.targetPart, key.senderGUID})
 	return database.KVPendingTapbackRedactionPrefix + string(encoded)
 }
 
-func (portal *Portal) getPendingTapbackRedactions(key tapbackBatchKey) []id.EventID {
+func (portal *Portal) getPendingTapbackRedactions(key tapbackBatchKey) []pendingTapbackRedaction {
 	if portal.bridge == nil || portal.bridge.DB == nil || portal.bridge.DB.KV == nil {
 		return nil
 	}
@@ -247,23 +255,34 @@ func (portal *Portal) getPendingTapbackRedactions(key tapbackBatchKey) []id.Even
 	if raw == "" {
 		return nil
 	}
-	var ids []id.EventID
-	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+	var entries []pendingTapbackRedaction
+	if err := json.Unmarshal([]byte(raw), &entries); err == nil {
+		return entries
+	}
+	// Backwards-compatible fallback if an older raw []id.EventID value exists.
+	var legacyIDs []id.EventID
+	if err := json.Unmarshal([]byte(raw), &legacyIDs); err != nil {
 		return nil
 	}
-	return ids
+	entries = make([]pendingTapbackRedaction, 0, len(legacyIDs))
+	for _, evtID := range legacyIDs {
+		if evtID != "" {
+			entries = append(entries, pendingTapbackRedaction{EventID: evtID})
+		}
+	}
+	return entries
 }
 
-func (portal *Portal) setPendingTapbackRedactions(key tapbackBatchKey, eventIDs []id.EventID) {
+func (portal *Portal) setPendingTapbackRedactions(key tapbackBatchKey, entries []pendingTapbackRedaction) {
 	if portal.bridge == nil || portal.bridge.DB == nil || portal.bridge.DB.KV == nil {
 		return
 	}
 	kvKey := portal.pendingTapbackRedactionKVKey(key)
-	if len(eventIDs) == 0 {
+	if len(entries) == 0 {
 		portal.bridge.DB.KV.Delete(kvKey)
 		return
 	}
-	encoded, err := json.Marshal(eventIDs)
+	encoded, err := json.Marshal(entries)
 	if err != nil {
 		return
 	}
@@ -273,14 +292,14 @@ func (portal *Portal) setPendingTapbackRedactions(key tapbackBatchKey, eventIDs 
 func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appservice.IntentAPI, senderText string, extraIDs ...id.EventID) {
 	pending := portal.getPendingTapbackRedactions(key)
 	seen := make(map[id.EventID]struct{}, len(pending)+len(extraIDs))
-	targets := make([]id.EventID, 0, len(pending)+len(extraIDs))
-	for _, evtID := range pending {
-		if evtID == "" {
+	targets := make([]pendingTapbackRedaction, 0, len(pending)+len(extraIDs))
+	for _, entry := range pending {
+		if entry.EventID == "" {
 			continue
 		}
-		if _, ok := seen[evtID]; !ok {
-			seen[evtID] = struct{}{}
-			targets = append(targets, evtID)
+		if _, ok := seen[entry.EventID]; !ok {
+			seen[entry.EventID] = struct{}{}
+			targets = append(targets, entry)
 		}
 	}
 	for _, evtID := range extraIDs {
@@ -289,7 +308,7 @@ func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appser
 		}
 		if _, ok := seen[evtID]; !ok {
 			seen[evtID] = struct{}{}
-			targets = append(targets, evtID)
+			targets = append(targets, pendingTapbackRedaction{EventID: evtID})
 		}
 	}
 	if len(targets) == 0 {
@@ -299,11 +318,20 @@ func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appser
 		portal.setPendingTapbackRedactions(key, targets)
 		return
 	}
-	var stillPending []id.EventID
-	for _, evtID := range targets {
-		if _, redactErr := intent.RedactEvent(portal.MXID, evtID); redactErr != nil {
-			portal.log.Warnfln("Failed to redact replaced tapback %s from %s during backfill: %v", evtID, senderText, redactErr)
-			stillPending = append(stillPending, evtID)
+	var stillPending []pendingTapbackRedaction
+	for _, entry := range targets {
+		if _, redactErr := intent.RedactEvent(portal.MXID, entry.EventID); redactErr != nil {
+			if errors.Is(redactErr, mautrix.MNotFound) {
+				portal.log.Debugfln("Replaced tapback %s from %s already missing on homeserver; clearing pending redaction", entry.EventID, senderText)
+				continue
+			}
+			entry.Attempts++
+			if entry.Attempts >= maxPendingTapbackRedactionAttempts {
+				portal.log.Warnfln("Giving up redacting replaced tapback %s from %s after %d attempts: %v", entry.EventID, senderText, entry.Attempts, redactErr)
+				continue
+			}
+			portal.log.Warnfln("Failed to redact replaced tapback %s from %s (attempt %d/%d): %v", entry.EventID, senderText, entry.Attempts, maxPendingTapbackRedactionAttempts, redactErr)
+			stillPending = append(stillPending, entry)
 		}
 	}
 	portal.setPendingTapbackRedactions(key, stillPending)
@@ -576,7 +604,6 @@ func (portal *Portal) finishBackfill(txn dbutil.Transaction, eventIDs []id.Event
 			if info.ExistingTapback != nil {
 				existing := info.ExistingTapback
 				existing.GUID = info.GUID
-				existing.HandleGUID = info.ChatGUID
 				existing.Type = info.Tapback.Type
 				existing.Emoji = info.Tapback.CustomEmoji
 				existing.MXID = eventIDs[i]

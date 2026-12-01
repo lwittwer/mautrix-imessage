@@ -2901,18 +2901,23 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 	}
 	senderGUID := msg.Sender.String()
 
+	key := tapbackBatchKey{
+		targetGUID: target.GUID,
+		targetPart: target.Part,
+		senderGUID: senderGUID,
+	}
 	existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, target.GUID, target.Part, senderGUID)
 	if msg.Tapback.Remove {
 		if existing == nil {
+			portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 			return
 		}
-		_, err := intent.RedactEvent(portal.MXID, existing.MXID)
-		if err != nil {
-			portal.log.Warnfln("Failed to remove tapback from %s: %v", msg.SenderText(), err)
-		}
+		portal.redactReplacedTapbacks(key, intent, msg.SenderText(), existing.MXID)
 		existing.Delete()
+		portal.setPendingTapbackRedactions(key, nil)
 		return
 	} else if existing != nil && existing.Type == msg.Tapback.Type && existing.Emoji == msg.Tapback.CustomEmoji {
+		portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 		portal.log.Debugfln("Ignoring tapback from %s to %s: type is same", msg.SenderText(), target.GUID)
 		return
 	}
@@ -2925,10 +2930,9 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		},
 	}
 
+	var prevMXID id.EventID
 	if existing != nil {
-		if _, err := intent.RedactEvent(portal.MXID, existing.MXID); err != nil {
-			portal.log.Warnfln("Failed to redact old tapback from %s: %v", msg.SenderText(), err)
-		}
+		prevMXID = existing.MXID
 	}
 
 	resp, err := intent.SendMassagedMessageEvent(portal.MXID, event.EventReaction, &content, msg.Time.UnixMilli())
@@ -2937,6 +2941,8 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		portal.log.Errorfln("Failed to send tapback from %s: %v", msg.SenderText(), err)
 		return
 	}
+
+	portal.redactReplacedTapbacks(key, intent, msg.SenderText(), prevMXID)
 
 	if existing == nil {
 		tapback := portal.bridge.DB.Tapback.New()
@@ -2955,7 +2961,6 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		existing.Type = msg.Tapback.Type
 		existing.Emoji = msg.Tapback.CustomEmoji
 		existing.MXID = resp.EventID
-		existing.HandleGUID = msg.ChatGUID
 		existing.Update()
 	}
 }
