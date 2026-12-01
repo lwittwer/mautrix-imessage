@@ -2289,23 +2289,25 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 	bb.contactsLock.RLock()
 	defer bb.contactsLock.RUnlock()
 
-	const (
-		matchNone      = 0
-		matchAPISuffix = 1
-		matchAPIExact  = 2
-		matchDBSuffix  = 3
-		matchDBExact   = 4
+	type suffixCandidate struct {
+		contact       Contact
+		matchedNumber string
+	}
+
+	var (
+		exactDB    *Contact
+		exactOther *Contact
+		suffixDB   []suffixCandidate
+		suffixAPI  []suffixCandidate
 	)
 
-	var bestContact *Contact
-	bestScore := matchNone
 	isEmail := strings.Contains(address, "@")
 	trimmedEmail := strings.TrimSpace(address)
 	numericAddress := numericOnly(address)
 
 	for _, c := range bb.contacts {
 		exactMatch := false
-		suffixMatch := false
+		var suffixMatchedNumber string
 
 		if isEmail {
 			for _, e := range c.Emails {
@@ -2325,50 +2327,69 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 					break
 				}
 				if len(numericPhone) >= 7 && len(numericPhone) <= 15 && strings.HasSuffix(numericAddress, numericPhone) {
-					suffixMatch = true
+					if suffixMatchedNumber == "" {
+						suffixMatchedNumber = numericPhone
+					}
 					continue
 				}
 				// Require at least 10 digits on the incoming address for reverse suffix matching
 				// so SMS short codes (e.g. 262966) don't falsely match contacts' phone numbers.
 				if len(numericAddress) >= 10 && len(numericAddress) <= 15 && strings.HasSuffix(numericPhone, numericAddress) {
-					suffixMatch = true
+					if suffixMatchedNumber == "" {
+						suffixMatchedNumber = numericPhone
+					}
 				}
 			}
 		}
 
-		if !exactMatch && !suffixMatch {
+		if exactMatch {
+			if c.SourceType == "db" {
+				copied := c
+				exactDB = &copied
+				return exactDB
+			}
+			if exactOther == nil {
+				copied := c
+				exactOther = &copied
+			}
 			continue
 		}
 
-		// Prefer imported ("db") contacts over "api" fallbacks, and within each
-		// source type always prefer exact matches over suffix matches regardless
-		// of contact ordering.
-		var score int
-		if c.SourceType == "db" {
-			if exactMatch {
-				score = matchDBExact
+		if suffixMatchedNumber != "" {
+			cand := suffixCandidate{contact: c, matchedNumber: suffixMatchedNumber}
+			if c.SourceType == "db" {
+				suffixDB = append(suffixDB, cand)
 			} else {
-				score = matchDBSuffix
-			}
-		} else {
-			if exactMatch {
-				score = matchAPIExact
-			} else {
-				score = matchAPISuffix
-			}
-		}
-
-		if score > bestScore {
-			copied := c
-			bestContact = &copied
-			bestScore = score
-			if bestScore == matchDBExact {
-				return bestContact
+				suffixAPI = append(suffixAPI, cand)
 			}
 		}
 	}
 
-	return bestContact
+	// Exact matches across all sources always beat suffix matches; "db" breaks ties
+	// between exact matches (handled via immediate return above).
+	if exactOther != nil {
+		return exactOther
+	}
+
+	// Suffix-only fallback: leave ambiguous suffixes unresolved so contact order
+	// cannot pick the wrong person's name or avatar.
+	if len(suffixDB) > 1 {
+		return nil
+	}
+	if len(suffixDB) == 1 {
+		for _, apiCand := range suffixAPI {
+			if apiCand.matchedNumber != suffixDB[0].matchedNumber {
+				return nil
+			}
+		}
+		copied := suffixDB[0].contact
+		return &copied
+	}
+	if len(suffixAPI) == 1 {
+		copied := suffixAPI[0].contact
+		return &copied
+	}
+	return nil
 }
 
 func (bb *blueBubbles) SearchContactList(input string) ([]*imessage.Contact, error) {

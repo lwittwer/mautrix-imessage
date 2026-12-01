@@ -214,10 +214,16 @@ func TestContactConversionAndMatching(t *testing.T) {
 		t.Fatalf("expected DB contact to win over API contact, got %+v", matched)
 	}
 
-	// 10-digit national number without country code should still match +1-prefixed contact.
+	// Exact match on API contact "(555) 123-4567" beats suffix match on DB contact "+1 555-123-4567".
 	matchedLocal := bb.matchHandleToContact("5551234567")
-	if matchedLocal == nil || matchedLocal.FirstName != "DB" {
-		t.Fatalf("expected 10-digit local number to match +1 contact, got %+v", matchedLocal)
+	if matchedLocal == nil || matchedLocal.FirstName != "API" {
+		t.Fatalf("expected exact 10-digit API match to beat +1 DB suffix, got %+v", matchedLocal)
+	}
+
+	// Unambiguous 10-digit local number with no exact match still matches a single +1-prefixed contact.
+	matchedUnambiguousSuffix := bb.matchHandleToContact("5551262966")
+	if matchedUnambiguousSuffix == nil || matchedUnambiguousSuffix.FirstName != "ShortCode" {
+		t.Fatalf("expected unambiguous 10-digit suffix to match +1 contact, got %+v", matchedUnambiguousSuffix)
 	}
 
 	// SMS short code (e.g. 262966) must NOT falsely match a contact whose number ends in 262966.
@@ -4392,6 +4398,108 @@ func TestMatchHandleToContactPrefersExactOverSuffixInBothOrders(t *testing.T) {
 			matched := bb.matchHandleToContact("+15551234567")
 			if matched == nil || matched.FirstName != "ExactAPI" {
 				t.Fatalf("expected exact API contact to win, got %+v", matched)
+			}
+		})
+	}
+
+	// Cross-source exact vs suffix: exact macOS ("api") match beats imported ("db") suffix in both orders.
+	ukDBSuffix := Contact{
+		FirstName:    "UK",
+		LastName:     "Suffix",
+		SourceType:   "db",
+		Avatar:       &suffixAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "+44 2125550100"}},
+	}
+	usAPIExact := Contact{
+		FirstName:    "US",
+		LastName:     "Exact",
+		SourceType:   "api",
+		Avatar:       &exactAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "2125550100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "db suffix before api exact", contacts: []Contact{ukDBSuffix, usAPIExact}},
+		{name: "api exact before db suffix", contacts: []Contact{usAPIExact, ukDBSuffix}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLastRefresh = time.Now()
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("2125550100")
+			if matched == nil || matched.FirstName != "US" || matched.Avatar == nil || *matched.Avatar != exactAvatar {
+				t.Fatalf("expected exact API contact to beat DB suffix, got %+v", matched)
+			}
+		})
+	}
+
+	// Exact tie-breaker: "db" wins over "api" when both have the exact number, in both orders.
+	usDBExact := Contact{
+		FirstName:    "USDB",
+		LastName:     "Exact",
+		SourceType:   "db",
+		PhoneNumbers: []PhoneNumber{{Address: "212-555-0100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "api exact before db exact", contacts: []Contact{usAPIExact, usDBExact}},
+		{name: "db exact before api exact", contacts: []Contact{usDBExact, usAPIExact}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("2125550100")
+			if matched == nil || matched.FirstName != "USDB" {
+				t.Fatalf("expected DB exact match to break tie over API exact, got %+v", matched)
+			}
+		})
+	}
+
+	// Ambiguous suffix matches with no exact match must remain unresolved (nil) in both orders.
+	usDBSuffix := Contact{
+		FirstName:    "US",
+		LastName:     "Suffix",
+		SourceType:   "db",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 2125550100"}},
+	}
+	usAPISuffix := Contact{
+		FirstName:    "USAPI",
+		LastName:     "Suffix",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 2125550100"}},
+	}
+	ukAPISuffix := Contact{
+		FirstName:    "UKAPI",
+		LastName:     "Suffix",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+44 2125550100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "ambiguous db suffixes UK then US", contacts: []Contact{ukDBSuffix, usDBSuffix}},
+		{name: "ambiguous db suffixes US then UK", contacts: []Contact{usDBSuffix, ukDBSuffix}},
+		{name: "ambiguous api suffixes UK then US", contacts: []Contact{ukAPISuffix, usAPISuffix}},
+		{name: "ambiguous api suffixes US then UK", contacts: []Contact{usAPISuffix, ukAPISuffix}},
+		{name: "ambiguous cross-source suffixes DB then API", contacts: []Contact{ukDBSuffix, usAPISuffix}},
+		{name: "ambiguous cross-source suffixes API then DB", contacts: []Contact{usAPISuffix, ukDBSuffix}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			if matched := bb.matchHandleToContact("2125550100"); matched != nil {
+				t.Fatalf("expected ambiguous suffix match to remain unresolved (nil), got %+v", matched)
 			}
 		})
 	}

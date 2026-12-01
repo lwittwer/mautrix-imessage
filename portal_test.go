@@ -3705,7 +3705,11 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 	if len(secondResults) != 2 || !secondResults[1].success {
 		t.Fatalf("expected second revoke retry to succeed after both parts redacted, got %+v", secondResults)
 	}
-	if remaining := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption"); len(remaining) != 0 {
+	remaining, remErr := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption")
+	if remErr != nil {
+		t.Fatalf("GetAllByGUID failed: %v", remErr)
+	}
+	if len(remaining) != 0 {
 		t.Fatalf("expected all message parts deleted after full redaction, got %+v", remaining)
 	}
 	mu.Lock()
@@ -3713,5 +3717,25 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 	mu.Unlock()
 	if len(gotRedacted) != 2 || gotRedacted[0] != "$photo-evt" || gotRedacted[1] != "$caption-evt" {
 		t.Fatalf("expected both photo and caption redacted exactly once, got %v", gotRedacted)
+	}
+
+	// 3. Already-completed unsend (successful DB query returning 0 parts) still acknowledges success.
+	if !portal.HandleMessageRevoke(*retractMsg) {
+		t.Fatal("expected HandleMessageRevoke with 0 stored parts to return true")
+	}
+
+	// 4. Unreadable DB (closed database) must fail HandleMessageRevoke so the unsend remains retryable.
+	_ = rawDB.Close()
+	if _, err := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption"); err == nil {
+		t.Fatal("expected GetAllByGUID to return an error when database is closed")
+	}
+	if portal.HandleMessageRevoke(*retractMsg) {
+		t.Fatal("expected HandleMessageRevoke to return false when DB read fails")
+	}
+	mu.Lock()
+	afterClosedRedacts := len(redacted)
+	mu.Unlock()
+	if afterClosedRedacts != 2 {
+		t.Fatalf("expected no additional redactions on closed-DB failure, got %d", afterClosedRedacts)
 	}
 }

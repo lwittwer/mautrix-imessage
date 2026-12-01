@@ -3011,7 +3011,11 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 }
 
 func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
-	dbMessages := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, msg.GUID)
+	dbMessages, err := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, msg.GUID)
+	if err != nil {
+		portal.log.Errorfln("Failed to load message parts for revoke %s: %v", msg.GUID, err)
+		return false
+	}
 	if len(dbMessages) == 0 {
 		return true
 	}
@@ -3022,7 +3026,9 @@ func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
 	allSucceeded := true
 	for _, dbMessage := range dbMessages {
 		if dbMessage.MXID == "" {
-			dbMessage.DeletePart()
+			if err := dbMessage.DeletePart(); err != nil {
+				allSucceeded = false
+			}
 			continue
 		}
 		_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
@@ -3030,7 +3036,9 @@ func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
 			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
 		}
 		if err == nil || errors.Is(err, mautrix.MNotFound) {
-			dbMessage.DeletePart()
+			if delErr := dbMessage.DeletePart(); delErr != nil {
+				allSucceeded = false
+			}
 		} else {
 			portal.log.Errorfln("Failed to redact %s.%d (%s): %v", msg.GUID, dbMessage.Part, dbMessage.MXID, err)
 			allSucceeded = false
