@@ -682,6 +682,9 @@ func (br *IMBridge) Start() {
 	}
 	go func() {
 		br.StartupSync()
+		// Rebuild the bridge's m.direct entries after the startup sync has created
+		// any missing portals, so DMs whose earlier update failed get repaired.
+		user.UpdateDirectChats(nil)
 		br.syncBlueBubblesContactProfiles()
 	}()
 	br.ZLog.Info().Msg("Initialization complete")

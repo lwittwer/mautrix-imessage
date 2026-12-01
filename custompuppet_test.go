@@ -338,7 +338,7 @@ func TestDoublePuppetSwitchFailureTryReloginAndConcurrentUpdate(t *testing.T) {
 	}
 
 	// 3. tryRelogin updates BOTH AccessToken (DB + memory) AND DoublePuppetIntent.
-	if !user.tryRelogin(mautrix.MUnknownToken, "test action") {
+	if !user.tryRelogin("good-token", mautrix.MUnknownToken, "test action") {
 		t.Fatal("expected tryRelogin to succeed")
 	}
 	if gotIntent := user.CustomIntent(); gotIntent == nil || gotIntent.AccessToken != "relogin-token" {

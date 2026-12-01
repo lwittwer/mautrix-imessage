@@ -867,7 +867,9 @@ func (portal *Portal) markRead(intent *appservice.IntentAPI, eventID id.EventID,
 		ReadExtra:      extra,
 		FullyReadExtra: extra,
 	}
-	return intent.SetReadMarkers(portal.MXID, &content)
+	return portal.bridge.user.retryAsDoublePuppet(intent, "marking read", func(intent *appservice.IntentAPI) error {
+		return intent.SetReadMarkers(portal.MXID, &content)
+	})
 }
 
 func (portal *Portal) HandleiMessageReadReceipt(rr *imessage.ReadReceipt) {
@@ -1512,11 +1514,56 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 	}
 
 	_, _ = intent.UserTyping(portal.MXID, false, 0)
-	if timestamp == 0 {
-		return intent.SendMessageEvent(portal.MXID, eventType, &wrappedContent)
-	} else {
-		return intent.SendMassagedMessageEvent(portal.MXID, eventType, &wrappedContent, timestamp)
+	var resp *mautrix.RespSendEvent
+	err = portal.bridge.user.retryAsDoublePuppet(intent, "sending message", func(intent *appservice.IntentAPI) (err error) {
+		if timestamp == 0 {
+			resp, err = intent.SendMessageEvent(portal.MXID, eventType, &wrappedContent)
+		} else {
+			resp, err = intent.SendMassagedMessageEvent(portal.MXID, eventType, &wrappedContent, timestamp)
+		}
+		return
+	})
+	return resp, err
+}
+
+// uploadMedia uploads an attachment, logging in again and retrying once if the
+// double puppet token was invalidated. With async media, the MXC is allocated
+// synchronously and the upload finishes in the background; the background
+// upload retries into the same MXC.
+func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqUploadMedia, msgGUID string) (id.ContentURI, error) {
+	user := portal.bridge.user
+	if !portal.bridge.Config.Homeserver.AsyncMedia {
+		var mxc id.ContentURI
+		err := user.retryAsDoublePuppet(intent, "uploading attachment", func(intent *appservice.IntentAPI) error {
+			uploaded, err := intent.UploadMedia(req)
+			if err == nil {
+				mxc = uploaded.ContentURI
+			}
+			return err
+		})
+		return mxc, err
 	}
+	var created *mautrix.RespCreateMXC
+	err := user.retryAsDoublePuppet(intent, "creating attachment MXC", func(newIntent *appservice.IntentAPI) (err error) {
+		intent = newIntent
+		created, err = intent.CreateMXC()
+		return
+	})
+	if err != nil {
+		return id.ContentURI{}, err
+	}
+	req.MXC = created.ContentURI
+	req.UnstableUploadURL = created.UnstableUploadURL
+	go func() {
+		err := user.retryAsDoublePuppet(intent, "uploading attachment", func(intent *appservice.IntentAPI) error {
+			_, err := intent.UploadMedia(req)
+			return err
+		})
+		if err != nil {
+			portal.log.Errorfln("Async upload of attachment in %s to %s failed: %v", msgGUID, req.MXC, err)
+		}
+	}()
+	return created.ContentURI, nil
 }
 
 func (portal *Portal) encryptFile(data []byte, mimeType string) (string, *event.EncryptedFileInfo) {
@@ -2532,21 +2579,14 @@ func (portal *Portal) convertIMAttachment(msg *imessage.Message, attach *imessag
 		ContentBytes: data,
 		ContentType:  uploadMime,
 	}
-	var mxc id.ContentURI
-	if portal.bridge.Config.Homeserver.AsyncMedia {
-		uploaded, err := intent.UploadAsync(req)
-		if err != nil {
+	mxc, err := portal.uploadMedia(intent, req, msg.GUID)
+	if err != nil {
+		if portal.bridge.Config.Homeserver.AsyncMedia {
 			portal.log.Errorfln("Failed to asynchronously upload attachment in %s: %v", msg.GUID, err)
-			return nil, nil, err
-		}
-		mxc = uploaded.ContentURI
-	} else {
-		uploaded, err := intent.UploadMedia(req)
-		if err != nil {
+		} else {
 			portal.log.Errorfln("Failed to upload attachment in %s: %v", msg.GUID, err)
-			return nil, nil, err
 		}
-		mxc = uploaded.ContentURI
+		return nil, nil, err
 	}
 
 	var content event.MessageEventContent
@@ -3036,7 +3076,12 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		prevMXID = existing.MXID
 	}
 
-	resp, err := intent.SendMassagedMessageEvent(portal.MXID, event.EventReaction, &content, msg.Time.UnixMilli())
+	var resp *mautrix.RespSendEvent
+	err := portal.bridge.user.retryAsDoublePuppet(intent, "sending tapback", func(newIntent *appservice.IntentAPI) (err error) {
+		intent = newIntent
+		resp, err = intent.SendMassagedMessageEvent(portal.MXID, event.EventReaction, &content, msg.Time.UnixMilli())
+		return
+	})
 
 	if err != nil {
 		portal.log.Errorfln("Failed to send tapback from %s: %v", msg.SenderText(), err)
@@ -3089,7 +3134,11 @@ func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
 			}
 			continue
 		}
-		_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
+		err := portal.bridge.user.retryAsDoublePuppet(intent, "redacting unsent message", func(newIntent *appservice.IntentAPI) error {
+			intent = newIntent
+			_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
+			return err
+		})
 		if err != nil && errors.Is(err, mautrix.MForbidden) && intent != portal.MainIntent() {
 			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
 		}

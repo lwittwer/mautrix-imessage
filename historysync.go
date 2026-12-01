@@ -347,7 +347,12 @@ func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appser
 	}
 	var stillPending []pendingTapbackRedaction
 	for _, entry := range targets {
-		if _, redactErr := intent.RedactEvent(portal.MXID, entry.EventID); redactErr != nil {
+		redactErr := portal.bridge.user.retryAsDoublePuppet(intent, "redacting replaced tapback", func(newIntent *appservice.IntentAPI) error {
+			intent = newIntent
+			_, err := intent.RedactEvent(portal.MXID, entry.EventID)
+			return err
+		})
+		if redactErr != nil {
 			if errors.Is(redactErr, mautrix.MNotFound) {
 				portal.log.Debugfln("Replaced tapback %s from %s already missing on homeserver; clearing pending redaction", entry.EventID, senderText)
 				continue
@@ -604,7 +609,11 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 					evt.Content.AsMessage().RelatesTo = (&event.RelatesTo{}).SetReplyTo(eventIDs[replyIndex])
 				}
 			}
-			resp, err := meta.Intent.SendMassagedMessageEvent(portal.MXID, evt.Type, &evt.Content, evt.Timestamp)
+			var resp *mautrix.RespSendEvent
+			err := portal.bridge.user.retryAsDoublePuppet(meta.Intent, "sending backfill event", func(intent *appservice.IntentAPI) (err error) {
+				resp, err = intent.SendMassagedMessageEvent(portal.MXID, evt.Type, &evt.Content, evt.Timestamp)
+				return
+			})
 			if err != nil {
 				portal.log.Errorfln("Failed to send event #%d in history: %v", i, err)
 				return nil, err

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -34,6 +35,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/database"
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 type User struct {
@@ -46,6 +48,13 @@ type User struct {
 	doublePuppetMu         sync.RWMutex
 	doublePuppetSwitchLock sync.RWMutex
 	dbUpdateMu             sync.Mutex
+	// directChatsLock serializes m.direct read-modify-write cycles so concurrent
+	// updates can't overwrite each other. Acquire it before doublePuppetSwitchLock.
+	directChatsLock sync.Mutex
+	// reloginFailedToken and reloginFailedAt record the last failed relogin for
+	// tryRelogin's cooldown. Guarded by doublePuppetSwitchLock (write lock).
+	reloginFailedToken string
+	reloginFailedAt    time.Time
 
 	mgmtCreateLock sync.Mutex
 
@@ -158,16 +167,32 @@ func (br *IMBridge) NewUser(dbUser *database.User) *User {
 	return user
 }
 
+// getDirectChats builds the bridge's m.direct entries from the portal table.
+// It reads database rows only, so it doesn't create portal or puppet objects.
 func (user *User) getDirectChats() map[id.UserID][]id.RoomID {
 	res := make(map[id.UserID][]id.RoomID)
 	privateChats := user.bridge.DB.Portal.FindPrivateChats()
 	for _, portal := range privateChats {
-		if len(portal.MXID) > 0 {
-			// TODO Make FormatPuppetMXID work with chat GUIDs or add a field with the sender ID to portals
-			res[user.bridge.FormatPuppetMXID(portal.GUID)] = []id.RoomID{portal.MXID}
+		if len(portal.MXID) == 0 {
+			continue
 		}
+		parsed := imessage.ParseIdentifier(portal.GUID)
+		if parsed.IsGroup || parsed.LocalID == "" {
+			continue
+		}
+		puppetMXID := user.bridge.FormatPuppetMXID(parsed.LocalID)
+		res[puppetMXID] = appendRoomIfMissing(res[puppetMXID], portal.MXID)
 	}
 	return res
+}
+
+func appendRoomIfMissing(rooms []id.RoomID, roomID id.RoomID) []id.RoomID {
+	for _, existing := range rooms {
+		if existing == roomID {
+			return rooms
+		}
+	}
+	return append(rooms, roomID)
 }
 
 func (user *User) getDoublePuppetIntent() *appservice.IntentAPI {
@@ -180,10 +205,40 @@ func (user *User) getDoublePuppetIntent() *appservice.IntentAPI {
 	return intent
 }
 
+// UpdateDirectChats adds the given DM rooms to the user's m.direct list,
+// keeping rooms already listed for the same ghosts. With nil, it instead
+// rebuilds all of the bridge's entries from the portal table, which repairs
+// entries lost to earlier failures and drops rooms the bridge no longer has.
 func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	if !user.bridge.Config.Bridge.SyncDirectChatList {
 		return
 	}
+	user.directChatsLock.Lock()
+	defer user.directChatsLock.Unlock()
+
+	fullSync := chats == nil
+	if fullSync {
+		chats = user.getDirectChats()
+		if len(chats) == 0 {
+			// Never replace the list with an empty one: on a fresh database this
+			// would drop every existing entry for this bridge's ghosts.
+			user.log.Debugln("No private chat portals, skipping m.direct resync")
+			return
+		}
+	}
+	failedToken, err := user.updateDirectChatsOnce(chats, fullSync)
+	if err != nil && failedToken != "" && errors.Is(err, mautrix.MUnknownToken) &&
+		user.tryRelogin(failedToken, err, "updating m.direct") {
+		_, err = user.updateDirectChatsOnce(chats, fullSync)
+	}
+	if err != nil {
+		user.log.Warnln("Failed to update m.direct list:", err)
+	}
+}
+
+// updateDirectChatsOnce makes one attempt at updating m.direct. It returns the
+// access token it used, so the caller can relogin if that token was rejected.
+func (user *User) updateDirectChatsOnce(chats map[id.UserID][]id.RoomID, fullSync bool) (usedToken string, err error) {
 	// Hold the read lock across the homeserver read-modify-write so a concurrent
 	// logout or token switch waits for this update instead of letting an old token
 	// write after logout. Wait time is bounded by the HTTP client timeout, and new
@@ -193,16 +248,15 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 
 	intent := user.getDoublePuppetIntent()
 	if intent == nil {
-		return
+		return "", nil
 	}
+	usedToken = intent.AccessToken
 	method := http.MethodPatch
-	if chats == nil {
-		chats = user.getDirectChats()
+	if fullSync {
 		method = http.MethodPut
 	}
-	user.log.Debugln("Updating m.direct list on homeserver")
-	var err error
 	if user.bridge.Config.Homeserver.Software == "asmux" {
+		user.log.Debugln("Updating m.direct list on homeserver")
 		url := intent.BuildClientURL("unstable", "com.beeper.asmux", "dms")
 		_, err = intent.MakeFullRequest(mautrix.FullRequest{
 			Method:      method,
@@ -210,27 +264,65 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 			RequestJSON: chats,
 			Headers:     http.Header{"X-Asmux-Auth": {user.bridge.AS.Registration.AppToken}},
 		})
-	} else {
-		existingChats := make(map[id.UserID][]id.RoomID)
-		err = intent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
-		if err != nil {
-			user.log.Warnln("Failed to get m.direct list to update it:", err)
-			return
-		}
-		for userID, rooms := range existingChats {
-			if _, ok := user.bridge.ParsePuppetMXID(userID); !ok {
-				// This is not a ghost user, include it in the new list
-				chats[userID] = rooms
-			} else if _, ok := chats[userID]; !ok && method == http.MethodPatch {
-				// This is a ghost user, but we're not replacing the whole list, so include it too
-				chats[userID] = rooms
+		return
+	}
+
+	existingChats := make(map[id.UserID][]id.RoomID)
+	err = intent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
+	if errors.Is(err, mautrix.MNotFound) {
+		existingChats = make(map[id.UserID][]id.RoomID)
+	} else if err != nil {
+		return usedToken, fmt.Errorf("failed to get m.direct list to update it: %w", err)
+	}
+	newChats := make(map[id.UserID][]id.RoomID, len(existingChats)+len(chats))
+	for userID, rooms := range chats {
+		newChats[userID] = rooms
+	}
+	for userID, rooms := range existingChats {
+		if _, ok := user.bridge.ParsePuppetMXID(userID); !ok {
+			// This is not a ghost user, include it in the new list
+			newChats[userID] = rooms
+		} else if !fullSync {
+			// This is a ghost user, but we're not replacing the whole list, so keep
+			// its existing rooms too. Only a full sync prunes rooms.
+			merged := append([]id.RoomID(nil), rooms...)
+			for _, roomID := range newChats[userID] {
+				merged = appendRoomIfMissing(merged, roomID)
 			}
+			newChats[userID] = merged
 		}
-		err = intent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
 	}
-	if err != nil {
-		user.log.Warnln("Failed to update m.direct list:", err)
+	if directChatsEqual(existingChats, newChats) {
+		return usedToken, nil
 	}
+	user.log.Debugln("Updating m.direct list on homeserver")
+	err = intent.SetAccountData(event.AccountDataDirectChats.Type, &newChats)
+	return
+}
+
+// directChatsEqual reports whether two m.direct maps hold the same rooms for
+// the same users, ignoring room order.
+func directChatsEqual(a, b map[id.UserID][]id.RoomID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for userID, aRooms := range a {
+		bRooms, ok := b[userID]
+		if !ok || len(aRooms) != len(bRooms) {
+			return false
+		}
+		seen := make(map[id.RoomID]int, len(aRooms))
+		for _, roomID := range aRooms {
+			seen[roomID]++
+		}
+		for _, roomID := range bRooms {
+			if seen[roomID] == 0 {
+				return false
+			}
+			seen[roomID]--
+		}
+	}
+	return true
 }
 
 func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, isDirect bool) (ok bool) {
@@ -254,7 +346,9 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 	}
 
 	if dpIntent := user.getDoublePuppetIntent(); dpIntent != nil {
-		err = dpIntent.EnsureJoined(roomID)
+		err = user.retryAsDoublePuppet(dpIntent, "joining room", func(intent *appservice.IntentAPI) error {
+			return intent.EnsureJoined(roomID)
+		})
 		if err != nil {
 			user.log.Warnfln("Failed to auto-join %s as %s: %v", roomID, user.MXID, err)
 		}
