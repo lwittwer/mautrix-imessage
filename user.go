@@ -42,7 +42,10 @@ type User struct {
 	bridge *IMBridge
 	log    log.Logger
 
-	DoublePuppetIntent *appservice.IntentAPI
+	DoublePuppetIntent     *appservice.IntentAPI
+	doublePuppetMu         sync.RWMutex
+	doublePuppetSwitchLock sync.RWMutex
+	dbUpdateMu             sync.Mutex
 
 	mgmtCreateLock sync.Mutex
 
@@ -86,12 +89,29 @@ func (user *User) IsLoggedIn() bool {
 	return user == user.bridge.user
 }
 
+func (user *User) Update() {
+	if user == nil || user.User == nil {
+		return
+	}
+	user.dbUpdateMu.Lock()
+	defer user.dbUpdateMu.Unlock()
+	user.doublePuppetMu.RLock()
+	snapshot := *user.User
+	user.doublePuppetMu.RUnlock()
+	snapshot.Update()
+}
+
 func (user *User) GetManagementRoomID() id.RoomID {
-	return user.ManagementRoom
+	user.doublePuppetMu.RLock()
+	roomID := user.ManagementRoom
+	user.doublePuppetMu.RUnlock()
+	return roomID
 }
 
 func (user *User) SetManagementRoom(roomID id.RoomID) {
+	user.doublePuppetMu.Lock()
 	user.ManagementRoom = roomID
+	user.doublePuppetMu.Unlock()
 	user.Update()
 }
 
@@ -147,8 +167,29 @@ func (user *User) getDirectChats() map[id.UserID][]id.RoomID {
 	return res
 }
 
+func (user *User) getDoublePuppetIntent() *appservice.IntentAPI {
+	if user == nil {
+		return nil
+	}
+	user.doublePuppetMu.RLock()
+	intent := user.DoublePuppetIntent
+	user.doublePuppetMu.RUnlock()
+	return intent
+}
+
 func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
-	if !user.bridge.Config.Bridge.SyncDirectChatList || user.DoublePuppetIntent == nil {
+	if !user.bridge.Config.Bridge.SyncDirectChatList {
+		return
+	}
+	// Hold the read lock across the homeserver read-modify-write so a concurrent
+	// logout or token switch waits for this update instead of letting an old token
+	// write after logout. Wait time is bounded by the HTTP client timeout, and new
+	// m.direct updates queue behind any pending writer via RWMutex fairness.
+	user.doublePuppetSwitchLock.RLock()
+	defer user.doublePuppetSwitchLock.RUnlock()
+
+	intent := user.getDoublePuppetIntent()
+	if intent == nil {
 		return
 	}
 	method := http.MethodPatch
@@ -159,8 +200,8 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	user.log.Debugln("Updating m.direct list on homeserver")
 	var err error
 	if user.bridge.Config.Homeserver.Software == "asmux" {
-		url := user.DoublePuppetIntent.BuildClientURL("unstable", "com.beeper.asmux", "dms")
-		_, err = user.DoublePuppetIntent.MakeFullRequest(mautrix.FullRequest{
+		url := intent.BuildClientURL("unstable", "com.beeper.asmux", "dms")
+		_, err = intent.MakeFullRequest(mautrix.FullRequest{
 			Method:      method,
 			URL:         url,
 			RequestJSON: chats,
@@ -168,7 +209,7 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 		})
 	} else {
 		existingChats := make(map[id.UserID][]id.RoomID)
-		err = user.DoublePuppetIntent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
+		err = intent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
 		if err != nil {
 			user.log.Warnln("Failed to get m.direct list to update it:", err)
 			return
@@ -182,7 +223,7 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 				chats[userID] = rooms
 			}
 		}
-		err = user.DoublePuppetIntent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
+		err = intent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
 	}
 	if err != nil {
 		user.log.Warnln("Failed to update m.direct list:", err)
@@ -194,7 +235,7 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 	if isDirect {
 		extraContent["is_direct"] = true
 	}
-	if user.DoublePuppetIntent != nil {
+	if user.getDoublePuppetIntent() != nil {
 		extraContent["fi.mau.will_auto_accept"] = true
 	}
 	_, err := intent.InviteUser(roomID, &mautrix.ReqInviteUser{UserID: user.MXID}, extraContent)
@@ -209,8 +250,8 @@ func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, 
 		ok = true
 	}
 
-	if user.DoublePuppetIntent != nil {
-		err = user.DoublePuppetIntent.EnsureJoined(roomID)
+	if dpIntent := user.getDoublePuppetIntent(); dpIntent != nil {
+		err = dpIntent.EnsureJoined(roomID)
 		if err != nil {
 			user.log.Warnfln("Failed to auto-join %s as %s: %v", roomID, user.MXID, err)
 		}
@@ -223,7 +264,11 @@ func (user *User) GetSpaceRoom() id.RoomID {
 		return ""
 	}
 
-	if len(user.SpaceRoom) == 0 {
+	user.doublePuppetMu.RLock()
+	spaceRoom := user.SpaceRoom
+	user.doublePuppetMu.RUnlock()
+
+	if len(spaceRoom) == 0 {
 		name := "iMessage"
 		if user.bridge.Config.IMessage.Platform == "android" {
 			name = "Android SMS"
@@ -255,14 +300,17 @@ func (user *User) GetSpaceRoom() id.RoomID {
 		if err != nil {
 			user.log.Errorln("Failed to auto-create space room:", err)
 		} else {
+			user.doublePuppetMu.Lock()
 			user.SpaceRoom = resp.RoomID
+			spaceRoom = resp.RoomID
+			user.doublePuppetMu.Unlock()
 			user.Update()
-			user.ensureInvited(user.bridge.Bot, user.SpaceRoom, false)
+			user.ensureInvited(user.bridge.Bot, spaceRoom, false)
 		}
-	} else if !user.spaceMembershipChecked && !user.bridge.StateStore.IsInRoom(user.SpaceRoom, user.MXID) {
-		user.ensureInvited(user.bridge.Bot, user.SpaceRoom, false)
+	} else if !user.spaceMembershipChecked && !user.bridge.StateStore.IsInRoom(spaceRoom, user.MXID) {
+		user.ensureInvited(user.bridge.Bot, spaceRoom, false)
 	}
 	user.spaceMembershipChecked = true
 
-	return user.SpaceRoom
+	return spaceRoom
 }

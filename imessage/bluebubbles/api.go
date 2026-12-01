@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,8 +68,10 @@ const (
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
 	defaultEditKVTTL              = 30 * 24 * time.Hour
 	defaultEditKVCleanupInterval  = 24 * time.Hour
+	defaultInflightOpTTL          = 10 * time.Minute
 	kvEditedPrefix                = "bb_edit:"
 	maxTrackedEditedMessages      = 10000
+	maxTrackedInflightOps         = 10000
 	// Set to the minimum upstream BlueBubbles Server version (e.g. "1.10.0") once
 	// BlueBubblesApp/bluebubbles-server updates its /api/v1/message/react validator
 	// to accept custom emoji reactions. Until then, outbound custom emoji reactions
@@ -86,14 +89,30 @@ type pendingGroupName struct {
 	expiresAt time.Time
 }
 
+type inflightMessageOpKind uint8
+
+const (
+	inflightOpMessage inflightMessageOpKind = iota
+	inflightOpEdit
+	inflightOpRetraction
+)
+
+type inflightMessageOp struct {
+	id         uint64
+	kind       inflightMessageOpKind
+	dateEdited int64
+	enqueuedAt time.Time
+}
+
 var (
-	_ imessage.API                         = (*blueBubbles)(nil)
-	_ imessage.VenturaFeatures             = (*blueBubbles)(nil)
-	_ imessage.CustomEmojiTapbackAPI       = (*blueBubbles)(nil)
-	_ imessage.GroupCreationWithMessageAPI = (*blueBubbles)(nil)
-	_ imessage.GroupAdminAPI               = (*blueBubbles)(nil)
-	_ imessage.HealthAPI                   = (*blueBubbles)(nil)
-	_ imessage.CapabilitiesReadyAPI        = (*blueBubbles)(nil)
+	_ imessage.API                             = (*blueBubbles)(nil)
+	_ imessage.VenturaFeatures                 = (*blueBubbles)(nil)
+	_ imessage.CustomEmojiTapbackAPI           = (*blueBubbles)(nil)
+	_ imessage.GroupCreationWithMessageAPI     = (*blueBubbles)(nil)
+	_ imessage.GroupAdminAPI                   = (*blueBubbles)(nil)
+	_ imessage.HealthAPI                       = (*blueBubbles)(nil)
+	_ imessage.CapabilitiesReadyAPI            = (*blueBubbles)(nil)
+	_ imessage.MessageOperationBridgeResultAPI = (*blueBubbles)(nil)
 )
 
 type blueBubbles struct {
@@ -118,12 +137,14 @@ type blueBubbles struct {
 	contacts               []Contact
 	contactRefreshInterval time.Duration
 
-	editedLock          sync.Mutex
-	lastEdited          map[string]int64
-	inflightEdits       map[string][]int64
-	inflightRetractions map[string]struct{}
-	pendingEdits        map[string]pendingEdit
-	pendingGroupNames   map[string]pendingGroupName
+	editedLock        sync.Mutex
+	lastEdited        map[string]int64
+	inflightOps       map[string][]inflightMessageOp
+	nextInflightOpID  uint64
+	inflightOpTTL     time.Duration
+	inflightOpCap     int
+	pendingEdits      map[string]pendingEdit
+	pendingGroupNames map[string]pendingGroupName
 
 	httpClient      *http.Client
 	probeHTTPClient *http.Client
@@ -197,8 +218,7 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 
 		contactRefreshInterval: defaultContactRefreshInterval,
 		lastEdited:             make(map[string]int64),
-		inflightEdits:          make(map[string][]int64),
-		inflightRetractions:    make(map[string]struct{}),
+		inflightOps:            make(map[string][]inflightMessageOp),
 		pendingEdits:           make(map[string]pendingEdit),
 		pendingGroupNames:      make(map[string]pendingGroupName),
 
@@ -1187,18 +1207,18 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 			continue
 		}
 
-		select {
-		case bb.messageChan <- converted:
-			enqueued++
-			if isRetracted {
-				bb.markRetractionInflight(raw.GUID)
-			} else if raw.DateEdited != 0 {
-				bb.markEditInflight(raw.GUID, raw.DateEdited)
-			}
-		case <-bb.context().Done():
-			converted.CleanupTempAttachments()
-			return enqueued, bb.context().Err()
+		kind := inflightOpMessage
+		var editTS int64
+		if isRetracted {
+			kind = inflightOpRetraction
+		} else if raw.DateEdited != 0 {
+			kind = inflightOpEdit
+			editTS = raw.DateEdited
 		}
+		if ok, sendErr := bb.enqueueIncomingMessage(converted, kind, editTS, true); !ok {
+			return enqueued, sendErr
+		}
+		enqueued++
 	}
 
 	return enqueued, nil
@@ -1279,19 +1299,122 @@ func (bb *blueBubbles) isNewEdit(guid string, dateEdited int64) bool {
 	return bb.isUnseenEdit(guid, dateEdited)
 }
 
+func (bb *blueBubbles) getInflightOpTTL() time.Duration {
+	if bb.inflightOpTTL > 0 {
+		return bb.inflightOpTTL
+	}
+	return defaultInflightOpTTL
+}
+
+func (bb *blueBubbles) getInflightOpCap() int {
+	if bb.inflightOpCap > 0 {
+		return bb.inflightOpCap
+	}
+	return maxTrackedInflightOps
+}
+
+func (bb *blueBubbles) pruneInflightGUIDLocked(guid string, cutoff time.Time) {
+	queue := bb.inflightOps[guid]
+	if len(queue) == 0 {
+		return
+	}
+	kept := queue[:0]
+	for _, op := range queue {
+		if !op.enqueuedAt.IsZero() && op.enqueuedAt.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, op)
+	}
+	for i := len(kept); i < len(queue); i++ {
+		queue[i] = inflightMessageOp{}
+	}
+	if len(kept) == 0 {
+		delete(bb.inflightOps, guid)
+	} else {
+		bb.inflightOps[guid] = kept
+	}
+}
+
+func (bb *blueBubbles) enforceInflightCapLocked(now time.Time) {
+	capLimit := bb.getInflightOpCap()
+	if len(bb.inflightOps) < capLimit {
+		return
+	}
+	cutoff := now.Add(-bb.getInflightOpTTL())
+	for guid := range bb.inflightOps {
+		bb.pruneInflightGUIDLocked(guid, cutoff)
+	}
+	if len(bb.inflightOps) < capLimit {
+		return
+	}
+	// Evict a batch (~10%, minimum 1) in a single pass so sustained pressure at
+	// capacity amortizes to O(1) per insert instead of scanning on every message.
+	// Prefer oldest plain-message-only GUIDs before touching live edit/retraction ops.
+	evictBatch := capLimit / 10
+	if evictBatch < 1 {
+		evictBatch = 1
+	}
+	targetLen := capLimit - evictBatch
+	if targetLen < 0 {
+		targetLen = 0
+	}
+	toEvict := len(bb.inflightOps) - targetLen
+	if toEvict <= 0 {
+		return
+	}
+
+	type inflightEvictCandidate struct {
+		guid      string
+		oldestID  uint64
+		plainOnly bool
+	}
+	candidates := make([]inflightEvictCandidate, 0, len(bb.inflightOps))
+	for guid, queue := range bb.inflightOps {
+		if len(queue) == 0 {
+			delete(bb.inflightOps, guid)
+			continue
+		}
+		plainOnly := true
+		for _, op := range queue {
+			if op.kind != inflightOpMessage {
+				plainOnly = false
+				break
+			}
+		}
+		candidates = append(candidates, inflightEvictCandidate{
+			guid:      guid,
+			oldestID:  queue[0].id,
+			plainOnly: plainOnly,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].plainOnly != candidates[j].plainOnly {
+			return candidates[i].plainOnly
+		}
+		return candidates[i].oldestID < candidates[j].oldestID
+	})
+	if toEvict > len(candidates) {
+		toEvict = len(candidates)
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(bb.inflightOps, candidates[i].guid)
+	}
+}
+
 func (bb *blueBubbles) isUnseenEdit(guid string, dateEdited int64) bool {
 	if guid == "" || dateEdited == 0 {
 		return false
 	}
 	bb.editedLock.Lock()
-	if queue := bb.inflightEdits[guid]; len(queue) > 0 {
-		maxInflight := queue[len(queue)-1]
-		for _, ts := range queue {
-			if ts > maxInflight {
-				maxInflight = ts
+	bb.pruneInflightGUIDLocked(guid, time.Now().Add(-bb.getInflightOpTTL()))
+	if queue := bb.inflightOps[guid]; len(queue) > 0 {
+		var maxInflight int64
+		for _, op := range queue {
+			if op.kind == inflightOpEdit && op.dateEdited > maxInflight {
+				maxInflight = op.dateEdited
 			}
 		}
-		if dateEdited <= maxInflight {
+		if maxInflight > 0 && dateEdited <= maxInflight {
 			bb.editedLock.Unlock()
 			return false
 		}
@@ -1319,28 +1442,95 @@ func (bb *blueBubbles) isUnseenEdit(guid string, dateEdited int64) bool {
 	return true
 }
 
-func (bb *blueBubbles) markEditInflight(guid string, dateEdited int64) {
-	if guid == "" || dateEdited == 0 {
-		return
+func (bb *blueBubbles) registerInflightOp(guid string, kind inflightMessageOpKind, dateEdited int64) uint64 {
+	if guid == "" {
+		return 0
 	}
+	now := time.Now()
 	bb.editedLock.Lock()
-	if bb.inflightEdits == nil {
-		bb.inflightEdits = make(map[string][]int64)
+	if bb.inflightOps == nil {
+		bb.inflightOps = make(map[string][]inflightMessageOp)
 	}
-	bb.inflightEdits[guid] = append(bb.inflightEdits[guid], dateEdited)
+	bb.pruneInflightGUIDLocked(guid, now.Add(-bb.getInflightOpTTL()))
+	if _, exists := bb.inflightOps[guid]; !exists {
+		bb.enforceInflightCapLocked(now)
+	}
+	bb.nextInflightOpID++
+	opID := bb.nextInflightOpID
+	bb.inflightOps[guid] = append(bb.inflightOps[guid], inflightMessageOp{
+		id:         opID,
+		kind:       kind,
+		dateEdited: dateEdited,
+		enqueuedAt: now,
+	})
 	bb.editedLock.Unlock()
+	return opID
 }
 
-func (bb *blueBubbles) markRetractionInflight(guid string) {
-	if guid == "" {
+func (bb *blueBubbles) cancelInflightOp(guid string, opID uint64) {
+	if guid == "" || opID == 0 {
 		return
 	}
 	bb.editedLock.Lock()
-	if bb.inflightRetractions == nil {
-		bb.inflightRetractions = make(map[string]struct{})
+	defer bb.editedLock.Unlock()
+	queue := bb.inflightOps[guid]
+	for i, op := range queue {
+		if op.id == opID {
+			if len(queue) == 1 {
+				delete(bb.inflightOps, guid)
+			} else {
+				copy(queue[i:], queue[i+1:])
+				queue[len(queue)-1] = inflightMessageOp{}
+				bb.inflightOps[guid] = queue[:len(queue)-1]
+			}
+			return
+		}
 	}
-	bb.inflightRetractions[guid] = struct{}{}
-	bb.editedLock.Unlock()
+}
+
+func (bb *blueBubbles) enqueueIncomingMessage(msg *imessage.Message, kind inflightMessageOpKind, dateEdited int64, blockUntilCtx bool) (bool, error) {
+	opID := bb.registerInflightOp(msg.GUID, kind, dateEdited)
+	msg.BridgeOperationID = opID
+	if kind == inflightOpEdit {
+		msg.BridgeEditTimestamp = dateEdited
+	} else {
+		msg.BridgeEditTimestamp = 0
+	}
+	if blockUntilCtx {
+		select {
+		case bb.messageChan <- msg:
+			return true, nil
+		case <-bb.context().Done():
+			bb.cancelInflightOp(msg.GUID, opID)
+			msg.CleanupTempAttachments()
+			return false, bb.context().Err()
+		}
+	}
+	select {
+	case bb.messageChan <- msg:
+		return true, nil
+	default:
+		bb.cancelInflightOp(msg.GUID, opID)
+		msg.CleanupTempAttachments()
+		return false, nil
+	}
+}
+
+func (bb *blueBubbles) markEditedLocked(guid string, dateEdited int64) bool {
+	if guid == "" || dateEdited == 0 {
+		return false
+	}
+	if bb.lastEdited == nil {
+		bb.lastEdited = make(map[string]int64)
+	}
+	if prev, ok := bb.lastEdited[guid]; ok && dateEdited <= prev {
+		return false
+	}
+	if len(bb.lastEdited) >= maxTrackedEditedMessages {
+		bb.lastEdited = make(map[string]int64)
+	}
+	bb.lastEdited[guid] = dateEdited
+	return true
 }
 
 func (bb *blueBubbles) markEdited(guid string, dateEdited int64) {
@@ -1348,20 +1538,12 @@ func (bb *blueBubbles) markEdited(guid string, dateEdited int64) {
 		return
 	}
 	bb.editedLock.Lock()
-	if bb.lastEdited == nil {
-		bb.lastEdited = make(map[string]int64)
-	}
-	if prev, ok := bb.lastEdited[guid]; ok && dateEdited <= prev {
-		bb.editedLock.Unlock()
-		return
-	}
-	if len(bb.lastEdited) >= maxTrackedEditedMessages {
-		bb.lastEdited = make(map[string]int64)
-	}
-	bb.lastEdited[guid] = dateEdited
+	updated := bb.markEditedLocked(guid, dateEdited)
 	bb.editedLock.Unlock()
 
-	bb.persistEditTS(guid, dateEdited)
+	if updated {
+		bb.persistEditTS(guid, dateEdited)
+	}
 }
 
 func (bb *blueBubbles) setPendingEdit(guid, newText string) {
@@ -1495,15 +1677,15 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 		return err
 	}
 
-	select {
-	case bb.messageChan <- message:
-		if data.DateRetracted != 0 {
-			bb.markRetractionInflight(data.GUID)
-		} else if data.DateEdited != 0 {
-			bb.markEditInflight(data.GUID, data.DateEdited)
-		}
-	default:
-		message.CleanupTempAttachments()
+	kind := inflightOpMessage
+	var editTS int64
+	if data.DateRetracted != 0 {
+		kind = inflightOpRetraction
+	} else if data.DateEdited != 0 {
+		kind = inflightOpEdit
+		editTS = data.DateEdited
+	}
+	if ok, _ := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
 		bb.log.Warn().Msg("Incoming message buffer is full")
 	}
 
@@ -1607,15 +1789,14 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 	}
 
 	if isNewEdit || message.IsRetracted {
-		select {
-		case bb.messageChan <- message:
-			if message.IsRetracted {
-				bb.markRetractionInflight(data.GUID)
-			} else if isNewEdit {
-				bb.markEditInflight(data.GUID, data.DateEdited)
-			}
-		default:
-			message.CleanupTempAttachments()
+		kind := inflightOpEdit
+		var editTS int64
+		if message.IsRetracted {
+			kind = inflightOpRetraction
+		} else {
+			editTS = data.DateEdited
+		}
+		if ok, _ := bb.enqueueIncomingMessage(message, kind, editTS, false); !ok {
 			bb.log.Warn().Msg("Incoming message buffer is full")
 		}
 	}
@@ -2117,18 +2298,30 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 	bb.contactsLock.RLock()
 	defer bb.contactsLock.RUnlock()
 
-	var matchedContact *Contact
+	type suffixCandidate struct {
+		contact       Contact
+		matchedNumber string
+	}
+
+	var (
+		exactDB    *Contact
+		exactOther *Contact
+		suffixDB   []suffixCandidate
+		suffixAPI  []suffixCandidate
+	)
+
 	isEmail := strings.Contains(address, "@")
+	trimmedEmail := strings.TrimSpace(address)
 	numericAddress := numericOnly(address)
 
 	for _, c := range bb.contacts {
-		var contact *Contact
+		exactMatch := false
+		var suffixMatchedNumber string
 
 		if isEmail {
 			for _, e := range c.Emails {
-				if strings.EqualFold(strings.TrimSpace(e.Address), strings.TrimSpace(address)) {
-					copied := c
-					contact = &copied
+				if strings.EqualFold(strings.TrimSpace(e.Address), trimmedEmail) {
+					exactMatch = true
 					break
 				}
 			}
@@ -2139,38 +2332,73 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 					continue
 				}
 				if numericPhone == numericAddress {
-					copied := c
-					contact = &copied
+					exactMatch = true
 					break
 				}
 				if len(numericPhone) >= 7 && len(numericPhone) <= 15 && strings.HasSuffix(numericAddress, numericPhone) {
-					copied := c
-					contact = &copied
-					break
+					if suffixMatchedNumber == "" {
+						suffixMatchedNumber = numericPhone
+					}
+					continue
 				}
 				// Require at least 10 digits on the incoming address for reverse suffix matching
 				// so SMS short codes (e.g. 262966) don't falsely match contacts' phone numbers.
 				if len(numericAddress) >= 10 && len(numericAddress) <= 15 && strings.HasSuffix(numericPhone, numericAddress) {
-					copied := c
-					contact = &copied
-					break
+					if suffixMatchedNumber == "" {
+						suffixMatchedNumber = numericPhone
+					}
 				}
 			}
 		}
 
-		// Contacts with a source type of "db" were imported into BB and preferable
-		if contact != nil && contact.SourceType == "db" {
-			return contact
+		if exactMatch {
+			if c.SourceType == "db" {
+				copied := c
+				exactDB = &copied
+				return exactDB
+			}
+			if exactOther == nil {
+				copied := c
+				exactOther = &copied
+			}
+			continue
 		}
 
-		// Contacts with a source type of "api" are stored on the mac and can be used as fallback in case an imported one isn't found
-		if contact != nil && matchedContact == nil {
-			copied := *contact
-			matchedContact = &copied
+		if suffixMatchedNumber != "" {
+			cand := suffixCandidate{contact: c, matchedNumber: suffixMatchedNumber}
+			if c.SourceType == "db" {
+				suffixDB = append(suffixDB, cand)
+			} else {
+				suffixAPI = append(suffixAPI, cand)
+			}
 		}
 	}
 
-	return matchedContact
+	// Exact matches across all sources always beat suffix matches; "db" breaks ties
+	// between exact matches (handled via immediate return above).
+	if exactOther != nil {
+		return exactOther
+	}
+
+	// Suffix-only fallback: leave ambiguous suffixes unresolved so contact order
+	// cannot pick the wrong person's name or avatar.
+	if len(suffixDB) > 1 {
+		return nil
+	}
+	if len(suffixDB) == 1 {
+		for _, apiCand := range suffixAPI {
+			if apiCand.matchedNumber != suffixDB[0].matchedNumber {
+				return nil
+			}
+		}
+		copied := suffixDB[0].contact
+		return &copied
+	}
+	if len(suffixAPI) == 1 {
+		copied := suffixAPI[0].contact
+		return &copied
+	}
+	return nil
 }
 
 func (bb *blueBubbles) SearchContactList(input string) ([]*imessage.Contact, error) {
@@ -3003,6 +3231,10 @@ func (bb *blueBubbles) CreateGroup(users []string) (*imessage.CreateGroupRespons
 	return nil, fmt.Errorf("%w: BlueBubbles requires a non-empty initial message to create a group chat", errors.ErrUnsupported)
 }
 
+func isCarrierGroupService(service string) bool {
+	return strings.EqualFold(service, "SMS") || strings.EqualFold(service, "RCS")
+}
+
 func (bb *blueBubbles) CreateGroupWithMessage(users []string, initialMessage string) (*imessage.CreateGroupResponse, error) {
 	bb.log.Trace().Interface("users", users).Msg("CreateGroupWithMessage")
 
@@ -3035,15 +3267,20 @@ func (bb *blueBubbles) CreateGroupWithMessage(users []string, initialMessage str
 		}
 		addresses = append(addresses, addr)
 
-		if explicitService == "SMS" {
-			service = "SMS"
-		} else if explicitService == "" || explicitService == "any" {
-			resolvedSvc := bb.getResolvedHandleService(addr)
-			if resolvedSvc == "" {
-				resolvedSvc = bb.lookupHandleService(addr)
-			}
-			if resolvedSvc == "SMS" {
+		// BlueBubbles /api/v1/chat/new supports "iMessage" and "SMS" (the carrier
+		// service). Route known RCS recipients through "SMS" rather than leaving
+		// the default "iMessage" service.
+		if service != "SMS" {
+			if isCarrierGroupService(explicitService) {
 				service = "SMS"
+			} else if explicitService == "" || explicitService == "any" {
+				resolvedSvc := bb.getResolvedHandleService(addr)
+				if resolvedSvc == "" {
+					resolvedSvc = bb.lookupHandleService(addr)
+				}
+				if isCarrierGroupService(resolvedSvc) {
+					service = "SMS"
+				}
 			}
 		}
 	}
@@ -4042,42 +4279,109 @@ func numericOnly(s string) string {
 
 // These functions are probably not necessary
 
-func (bb *blueBubbles) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
+func (bb *blueBubbles) completeInflightOp(messageID string, opID uint64, fallbackKind inflightMessageOpKind, fallbackEditTS int64, success bool) {
 	if messageID == "" {
 		return
 	}
 	bb.editedLock.Lock()
-	var editTS int64
-	var hasEdit bool
-	if queue := bb.inflightEdits[messageID]; len(queue) > 0 {
-		editTS = queue[0]
-		hasEdit = true
-		if len(queue) == 1 {
-			delete(bb.inflightEdits, messageID)
-		} else {
-			bb.inflightEdits[messageID] = queue[1:]
+	bb.pruneInflightGUIDLocked(messageID, time.Now().Add(-bb.getInflightOpTTL()))
+	queue := bb.inflightOps[messageID]
+	idx := -1
+	if opID != 0 {
+		for i, candidate := range queue {
+			if candidate.id == opID {
+				idx = i
+				break
+			}
 		}
+	} else if len(queue) > 0 {
+		idx = 0
 	}
-	_, hasRetraction := bb.inflightRetractions[messageID]
-	if hasRetraction {
-		delete(bb.inflightRetractions, messageID)
+
+	var op inflightMessageOp
+	if idx >= 0 {
+		op = queue[idx]
+		if len(queue) == 1 {
+			delete(bb.inflightOps, messageID)
+		} else {
+			copy(queue[idx:], queue[idx+1:])
+			queue[len(queue)-1] = inflightMessageOp{}
+			queue = queue[:len(queue)-1]
+			if success && op.kind == inflightOpRetraction {
+				for i := range queue {
+					if queue[i].id < op.id && queue[i].kind == inflightOpEdit {
+						queue[i].kind = inflightOpMessage
+						queue[i].dateEdited = 0
+					}
+				}
+			}
+			bb.inflightOps[messageID] = queue
+		}
+	} else if opID != 0 && success && fallbackKind != inflightOpMessage {
+		// Exact operation acknowledgment arrived after the tracking entry expired
+		// or was evicted under cap pressure; honor the operation metadata carried
+		// on the queued delivery itself.
+		op = inflightMessageOp{
+			id:         opID,
+			kind:       fallbackKind,
+			dateEdited: fallbackEditTS,
+		}
+		if op.kind == inflightOpRetraction && len(queue) > 0 {
+			for i := range queue {
+				if queue[i].id < op.id && queue[i].kind == inflightOpEdit {
+					queue[i].kind = inflightOpMessage
+					queue[i].dateEdited = 0
+				}
+			}
+			bb.inflightOps[messageID] = queue
+		}
+	} else {
+		bb.editedLock.Unlock()
+		return
 	}
-	if success && hasRetraction {
-		delete(bb.lastEdited, messageID)
-		delete(bb.inflightEdits, messageID)
+	var persistEditTS int64
+	if success {
+		switch op.kind {
+		case inflightOpRetraction:
+			delete(bb.lastEdited, messageID)
+		case inflightOpEdit:
+			if bb.markEditedLocked(messageID, op.dateEdited) {
+				persistEditTS = op.dateEdited
+			}
+		}
 	}
 	bb.editedLock.Unlock()
 
 	if !success {
 		return
 	}
-	if hasRetraction {
+	switch op.kind {
+	case inflightOpRetraction:
 		bb.deletePersistedEditTS(messageID)
+	case inflightOpEdit:
+		if persistEditTS != 0 {
+			bb.persistEditTS(messageID, persistEditTS)
+		}
+	}
+}
+
+func (bb *blueBubbles) SendMessageOperationBridgeResult(msg *imessage.Message, eventID id.EventID, success bool) {
+	if msg == nil || msg.GUID == "" {
 		return
 	}
-	if hasEdit {
-		bb.markEdited(messageID, editTS)
+	fallbackKind := inflightOpMessage
+	var fallbackEditTS int64
+	if msg.IsRetracted {
+		fallbackKind = inflightOpRetraction
+	} else if msg.BridgeEditTimestamp > 0 {
+		fallbackKind = inflightOpEdit
+		fallbackEditTS = msg.BridgeEditTimestamp
 	}
+	bb.completeInflightOp(msg.GUID, msg.BridgeOperationID, fallbackKind, fallbackEditTS, success)
+}
+
+func (bb *blueBubbles) SendMessageBridgeResult(chatID, messageID string, eventID id.EventID, success bool) {
+	bb.completeInflightOp(messageID, 0, inflightOpMessage, 0, success)
 }
 func (bb *blueBubbles) SendBackfillResult(chatID, backfillID string, success bool, idMap map[string][]id.EventID) {
 }

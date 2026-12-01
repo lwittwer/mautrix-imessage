@@ -36,15 +36,16 @@ type KeyValueQuery struct {
 }
 
 const (
-	KVSendStatusStart           = "com.beeper.send_status_start"
-	KVBridgeWasConnected        = "bridge_was_connected"
-	KVBridgeFirstConnect        = "bridge_first_connect"
-	KVBridgeInfoVersion         = "bridge_info_version"
-	KVLookedForPortals          = "looked_for_portals"
-	KVDoublePuppetLoggedOut     = "double_puppet_logged_out"
-	KVPortalServicePrefix       = "portal_service:"
-	KVRoomFeaturesPrefix        = "bluebubbles_room_features:"
-	KVRoomFeaturesAndroidPrefix = "bluebubbles_room_features_android:"
+	KVSendStatusStart               = "com.beeper.send_status_start"
+	KVBridgeWasConnected            = "bridge_was_connected"
+	KVBridgeFirstConnect            = "bridge_first_connect"
+	KVBridgeInfoVersion             = "bridge_info_version"
+	KVLookedForPortals              = "looked_for_portals"
+	KVDoublePuppetLoggedOut         = "double_puppet_logged_out"
+	KVPortalServicePrefix           = "portal_service:"
+	KVRoomFeaturesPrefix            = "bluebubbles_room_features:"
+	KVRoomFeaturesAndroidPrefix     = "bluebubbles_room_features_android:"
+	KVPendingTapbackRedactionPrefix = "pending_tapback_redaction:"
 
 	ExpectedBridgeInfoVersion = "1"
 )

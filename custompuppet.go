@@ -38,6 +38,9 @@ var (
 var _ bridge.DoublePuppet = (*User)(nil)
 
 func (user *User) SwitchCustomMXID(accessToken string, mxid id.UserID) error {
+	user.doublePuppetSwitchLock.Lock()
+	defer user.doublePuppetSwitchLock.Unlock()
+
 	if accessToken == "" && (mxid == "" || mxid == user.MXID) {
 		user.clearCustomMXID()
 		user.Update()
@@ -49,11 +52,14 @@ func (user *User) SwitchCustomMXID(accessToken string, mxid id.UserID) error {
 	if mxid != user.MXID {
 		return errors.New("mismatching mxid")
 	}
-	user.AccessToken = accessToken
-	err := user.startCustomMXID()
+	intent, err := user.validateCustomMXID(accessToken)
 	if err != nil {
 		return err
 	}
+	user.doublePuppetMu.Lock()
+	user.AccessToken = accessToken
+	user.DoublePuppetIntent = intent
+	user.doublePuppetMu.Unlock()
 	user.Update()
 	if user.bridge != nil && user.bridge.DB != nil && user.bridge.DB.KV != nil {
 		user.bridge.DB.KV.Delete(database.KVDoublePuppetLoggedOut)
@@ -62,28 +68,41 @@ func (user *User) SwitchCustomMXID(accessToken string, mxid id.UserID) error {
 }
 
 func (user *User) CustomIntent() *appservice.IntentAPI {
-	return user.DoublePuppetIntent
+	return user.getDoublePuppetIntent()
 }
 
 func (user *User) initDoublePuppet() {
+	user.doublePuppetSwitchLock.Lock()
+	defer user.doublePuppetSwitchLock.Unlock()
+
 	var err error
-	if len(user.AccessToken) > 0 {
-		err = user.startCustomMXID()
-		if errors.Is(err, mautrix.MUnknownToken) && len(user.bridge.Config.Bridge.LoginSharedSecret) > 0 {
+	user.doublePuppetMu.RLock()
+	accessToken := user.AccessToken
+	user.doublePuppetMu.RUnlock()
+	if len(accessToken) > 0 {
+		var intent *appservice.IntentAPI
+		intent, err = user.validateCustomMXID(accessToken)
+		if err == nil {
+			user.doublePuppetMu.Lock()
+			user.DoublePuppetIntent = intent
+			user.doublePuppetMu.Unlock()
+		} else if errors.Is(err, mautrix.MUnknownToken) && len(user.bridge.Config.Bridge.LoginSharedSecret) > 0 {
 			user.log.Debugln("Unknown token while starting custom puppet, trying to relogin with shared secret")
-			err = user.loginWithSharedSecret()
-			if err == nil {
-				err = user.startCustomMXID()
+			err = user.reloginWithSharedSecretLocked()
+			if err != nil {
+				user.clearCustomMXID()
 			}
+		} else {
+			user.clearCustomMXID()
 		}
 	} else if len(user.bridge.Config.Bridge.LoginSharedSecret) > 0 {
 		if user.bridge.DB != nil && user.bridge.DB.KV != nil && user.bridge.DB.KV.Get(database.KVDoublePuppetLoggedOut) == "true" {
 			user.log.Debugln("Skipping shared secret double puppet login because user logged out manually")
 			return
 		}
-		err = user.loginWithSharedSecret()
-		if err == nil {
-			err = user.startCustomMXID()
+		err = user.reloginWithSharedSecretLocked()
+		if err != nil {
+			user.clearCustomMXID()
 		}
 	} else {
 		user.log.Debugln("Double puppeting not configured (no access token or login_shared_secret); use login-matrix command to enable")
@@ -96,12 +115,12 @@ func (user *User) initDoublePuppet() {
 	}
 }
 
-func (user *User) loginWithSharedSecret() error {
+func (user *User) loginWithSharedSecretToken() (string, error) {
 	user.log.Debugfln("Logging in with shared secret")
 	loginSecret := user.bridge.Config.Bridge.LoginSharedSecret
 	client, err := user.bridge.AS.NewExternalMautrixClient(user.MXID, "", user.bridge.Config.Bridge.DoublePuppetServerURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req := mautrix.ReqLogin{
 		Identifier:               mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: string(user.MXID)},
@@ -119,15 +138,30 @@ func (user *User) loginWithSharedSecret() error {
 	}
 	resp, err := client.Login(&req)
 	if err != nil {
-		return fmt.Errorf("failed to log in with shared secret: %w", err)
+		return "", fmt.Errorf("failed to log in with shared secret: %w", err)
 	}
-	user.AccessToken = resp.AccessToken
+	return resp.AccessToken, nil
+}
+
+func (user *User) reloginWithSharedSecretLocked() error {
+	accessToken, err := user.loginWithSharedSecretToken()
+	if err != nil {
+		return err
+	}
+	intent, err := user.validateCustomMXID(accessToken)
+	if err != nil {
+		return err
+	}
+	user.doublePuppetMu.Lock()
+	user.AccessToken = accessToken
+	user.DoublePuppetIntent = intent
+	user.doublePuppetMu.Unlock()
 	user.Update()
 	return nil
 }
 
-func (user *User) newDoublePuppetIntent() (*appservice.IntentAPI, error) {
-	client, err := user.bridge.AS.NewExternalMautrixClient(user.MXID, user.AccessToken, user.bridge.Config.Bridge.DoublePuppetServerURL)
+func (user *User) newDoublePuppetIntent(accessToken string) (*appservice.IntentAPI, error) {
+	client, err := user.bridge.AS.NewExternalMautrixClient(user.MXID, accessToken, user.bridge.Config.Bridge.DoublePuppetServerURL)
 	if err != nil {
 		return nil, err
 	}
@@ -141,37 +175,34 @@ func (user *User) newDoublePuppetIntent() (*appservice.IntentAPI, error) {
 }
 
 func (user *User) clearCustomMXID() {
+	user.doublePuppetMu.Lock()
 	user.AccessToken = ""
 	user.NextBatch = ""
 	user.DoublePuppetIntent = nil
+	user.doublePuppetMu.Unlock()
 }
 
-func (user *User) startCustomMXID() error {
-	if len(user.AccessToken) == 0 {
-		user.clearCustomMXID()
-		return nil
-	}
-	intent, err := user.newDoublePuppetIntent()
+func (user *User) validateCustomMXID(accessToken string) (*appservice.IntentAPI, error) {
+	intent, err := user.newDoublePuppetIntent(accessToken)
 	if err != nil {
-		user.clearCustomMXID()
-		return fmt.Errorf("failed to create double puppet intent: %w", err)
+		return nil, fmt.Errorf("failed to create double puppet intent: %w", err)
 	}
 	resp, err := intent.Whoami()
 	if err != nil {
-		user.clearCustomMXID()
-		return fmt.Errorf("failed to ensure double puppet token is valid: %w", err)
+		return nil, fmt.Errorf("failed to ensure double puppet token is valid: %w", err)
 	}
 	if resp.UserID != user.MXID {
-		user.clearCustomMXID()
-		return ErrMismatchingMXID
+		return nil, ErrMismatchingMXID
 	}
-	user.DoublePuppetIntent = intent
-	return nil
+	return intent, nil
 }
 
 func (user *User) tryRelogin(cause error, action string) bool {
+	user.doublePuppetSwitchLock.Lock()
+	defer user.doublePuppetSwitchLock.Unlock()
+
 	user.log.Debugfln("Trying to relogin after '%v' while %s", cause, action)
-	err := user.loginWithSharedSecret()
+	err := user.reloginWithSharedSecretLocked()
 	if err != nil {
 		user.log.Errorfln("Failed to relogin after '%v' while %s: %v", cause, action, err)
 		return false

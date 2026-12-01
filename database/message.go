@@ -64,6 +64,33 @@ func (mq *MessageQuery) GetLastByGUID(chat string, guid string) *Message {
 		"FROM message WHERE portal_guid=$1 AND guid=$2 ORDER BY part DESC LIMIT 1", chat, guid)
 }
 
+func (mq *MessageQuery) GetAllByGUID(chat string, guid string) ([]*Message, error) {
+	rows, err := mq.db.Query("SELECT portal_guid, guid, part, mxid, sender_guid, handle_guid, timestamp "+
+		"FROM message WHERE portal_guid=$1 AND guid=$2 ORDER BY part ASC", chat, guid)
+	if err != nil {
+		mq.log.Errorfln("Failed to query messages for %s@%s: %v", guid, chat, err)
+		return nil, err
+	}
+	if rows == nil {
+		return nil, errors.New("nil rows returned from message query")
+	}
+	defer rows.Close()
+	var messages []*Message
+	for rows.Next() {
+		msg := mq.New()
+		if err := rows.Scan(&msg.PortalGUID, &msg.GUID, &msg.Part, &msg.MXID, &msg.SenderGUID, &msg.HandleGUID, &msg.Timestamp); err != nil {
+			mq.log.Errorln("Database scan failed:", err)
+			return nil, err
+		}
+		messages = append(messages, msg)
+	}
+	if err := rows.Err(); err != nil {
+		mq.log.Errorfln("Failed iterating messages for %s@%s: %v", guid, chat, err)
+		return nil, err
+	}
+	return messages, nil
+}
+
 func (mq *MessageQuery) FindChatByGUID(guid string) (chatGUID string) {
 	err := mq.db.QueryRow("SELECT portal_guid FROM message WHERE guid=$1", guid).Scan(&chatGUID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -206,4 +233,13 @@ func (msg *Message) Delete() {
 	if err != nil {
 		msg.log.Warnfln("Failed to delete %s.%d@%s: %v", msg.GUID, msg.Part, msg.PortalGUID, err)
 	}
+}
+
+func (msg *Message) DeletePart() error {
+	_, err := msg.db.Exec("DELETE FROM message WHERE portal_guid=$1 AND guid=$2 AND part=$3", msg.PortalGUID, msg.GUID, msg.Part)
+	if err != nil {
+		msg.log.Warnfln("Failed to delete %s.%d@%s: %v", msg.GUID, msg.Part, msg.PortalGUID, err)
+		return err
+	}
+	return nil
 }

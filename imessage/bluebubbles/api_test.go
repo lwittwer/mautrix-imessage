@@ -214,10 +214,16 @@ func TestContactConversionAndMatching(t *testing.T) {
 		t.Fatalf("expected DB contact to win over API contact, got %+v", matched)
 	}
 
-	// 10-digit national number without country code should still match +1-prefixed contact.
+	// Exact match on API contact "(555) 123-4567" beats suffix match on DB contact "+1 555-123-4567".
 	matchedLocal := bb.matchHandleToContact("5551234567")
-	if matchedLocal == nil || matchedLocal.FirstName != "DB" {
-		t.Fatalf("expected 10-digit local number to match +1 contact, got %+v", matchedLocal)
+	if matchedLocal == nil || matchedLocal.FirstName != "API" {
+		t.Fatalf("expected exact 10-digit API match to beat +1 DB suffix, got %+v", matchedLocal)
+	}
+
+	// Unambiguous 10-digit local number with no exact match still matches a single +1-prefixed contact.
+	matchedUnambiguousSuffix := bb.matchHandleToContact("5551262966")
+	if matchedUnambiguousSuffix == nil || matchedUnambiguousSuffix.FirstName != "ShortCode" {
+		t.Fatalf("expected unambiguous 10-digit suffix to match +1 contact, got %+v", matchedUnambiguousSuffix)
 	}
 
 	// SMS short code (e.g. 262966) must NOT falsely match a contact whose number ends in 262966.
@@ -3783,5 +3789,728 @@ func TestContactRefreshLoopNotifiesContactsRefreshedListener(t *testing.T) {
 	bbSuccess.Stop()
 	if got := lbSuccess.refreshed.Load(); got < 1 {
 		t.Fatalf("expected at least 1 OnContactsRefreshed call, got %d", got)
+	}
+}
+
+func TestOriginalMessageAckDoesNotConsumeFailedEdit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. FIFO bridge results: enqueue original then edit, ack original true, ack edit false.
+	orig1 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-1",
+		"isFromMe": false,
+		"text": "original",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	edit1 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-1",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+
+	if err := bb.handleNewMessage(orig1); err != nil {
+		t.Fatalf("handleNewMessage orig1 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("handleMessageUpdated edit1 failed: %v", err)
+	}
+
+	origMsg1 := <-bb.MessageChan()
+	editMsg1 := <-bb.MessageChan()
+	if origMsg1.BridgeOperationID == 0 || editMsg1.BridgeOperationID == 0 || origMsg1.BridgeOperationID == editMsg1.BridgeOperationID {
+		t.Fatalf("expected distinct non-zero operation IDs, got orig=%d edit=%d", origMsg1.BridgeOperationID, editMsg1.BridgeOperationID)
+	}
+
+	// Ack original as successful: MUST NOT consume or persist the queued edit timestamp.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$orig1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
+		t.Fatalf("original message ack must not persist edit timestamp, got %q", gotKV)
+	}
+
+	// Ack edit as failed: edit must remain eligible for replay.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "", false)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != "" {
+		t.Fatalf("failed edit must not persist edit timestamp, got %q", gotKV)
+	}
+
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("replay handleMessageUpdated edit1 failed: %v", err)
+	}
+	select {
+	case replayed := <-bb.MessageChan():
+		if replayed.GUID != "msg-orig-edit-1" || replayed.Text != "edited" || !replayed.IsEdited {
+			t.Fatalf("unexpected replayed edit: %+v", replayed)
+		}
+	default:
+		t.Fatal("expected failed edit to remain eligible for replay")
+	}
+
+	// Ack replayed edit as successful: timestamp persists and duplicate update is suppressed.
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-orig-edit-1", "$edit1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected persisted edit timestamp %d after successful replay, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(edit1); err != nil {
+		t.Fatalf("duplicate handleMessageUpdated edit1 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected duplicate edit after successful replay to be suppressed, got %+v", dup)
+	default:
+	}
+
+	// 2. Operation-bound ack via imessage.ReportMessageBridgeResult handles out-of-order completion.
+	orig2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-2",
+		"isFromMe": false,
+		"text": "original 2",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	edit2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-edit-2",
+		"isFromMe": false,
+		"text": "edited 2",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+
+	if err := bb.handleNewMessage(orig2); err != nil {
+		t.Fatalf("handleNewMessage orig2 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("handleMessageUpdated edit2 failed: %v", err)
+	}
+	origMsg2 := <-bb.MessageChan()
+	editMsg2 := <-bb.MessageChan()
+
+	// Edit fails before original completes; edit is replayed, then original succeeds.
+	imessage.ReportMessageBridgeResult(bb, editMsg2, "", false)
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("replay handleMessageUpdated edit2 failed: %v", err)
+	}
+	var replayedEdit2 *imessage.Message
+	select {
+	case replayedEdit2 = <-bb.MessageChan():
+	default:
+		t.Fatal("expected edit2 to be replayed after operation-specific failure")
+	}
+	// Original succeeds now: must complete ONLY origMsg2, not replayedEdit2.
+	imessage.ReportMessageBridgeResult(bb, origMsg2, "$orig2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != "" {
+		t.Fatalf("late original ack must not persist replayed edit2 timestamp, got %q", gotKV)
+	}
+	imessage.ReportMessageBridgeResult(bb, replayedEdit2, "$edit2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected persisted edit2 timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(edit2); err != nil {
+		t.Fatalf("duplicate handleMessageUpdated edit2 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected duplicate edit2 to be suppressed, got %+v", dup)
+	default:
+	}
+
+	// 3. Original + retraction queued together: original ack must not consume retraction.
+	bb.markEdited("msg-orig-retract-1", editTS)
+	orig3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-retract-1",
+		"isFromMe": false,
+		"text": "original 3",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	retract3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-orig-retract-1",
+		"isFromMe": false,
+		"dateCreated": %d,
+		"dateRetracted": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS+1000))
+	if err := bb.handleNewMessage(orig3); err != nil {
+		t.Fatalf("handleNewMessage orig3 failed: %v", err)
+	}
+	if err := bb.handleMessageUpdated(retract3); err != nil {
+		t.Fatalf("handleMessageUpdated retract3 failed: %v", err)
+	}
+	origMsg3 := <-bb.MessageChan()
+	retractMsg3 := <-bb.MessageChan()
+
+	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("original ack must not delete persisted edit KV for queued retraction, got %q", gotKV)
+	}
+	imessage.ReportMessageBridgeResult(bb, retractMsg3, "", false)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-orig-retract-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("failed retraction must not delete persisted edit KV, got %q", gotKV)
+	}
+}
+
+func TestCreateGroupServiceSelectionForRCSAndCarrierCases(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		gotCreate      []CreateChatRequest
+		probedAfterSMS atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/handle/+15551110002":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110002", Service: "iMessage"},
+			})
+		case "/api/v1/handle/+15551110003":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110003", Service: "RCS"},
+			})
+		case "/api/v1/chat/any;-;+15551110003":
+			_ = json.NewEncoder(w).Encode(ChatResponse{
+				Status: 200,
+				Data:   &Chat{GUID: "any;-;+15551110003"},
+			})
+		case "/api/v1/handle/+15551110004":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110004", Service: "RCS"},
+			})
+		case "/api/v1/handle/+15551110006":
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110006", Service: "SMS"},
+			})
+		case "/api/v1/handle/+15551110007":
+			probedAfterSMS.Add(1)
+			_ = json.NewEncoder(w).Encode(ResolveIdentifierResponse{
+				Status: 200,
+				Data:   Handle{Address: "+15551110007", Service: "iMessage"},
+			})
+		case "/api/v1/chat/new":
+			var req CreateChatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotCreate = append(gotCreate, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(CreateChatResponse{
+				Status: 200,
+				Data:   Chat{GUID: req.Service + ";+;chat-group-1", GroupID: "grp-1"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+	bb.usingPrivateAPI.Store(true)
+
+	// 1. Explicit RCS;-;<addr> mixed with iMessage -> carrier service "SMS" (not "iMessage").
+	if _, err := bb.CreateGroupWithMessage([]string{"RCS;-;+15551110001", "iMessage;-;+15551110002"}, "Hello explicit RCS"); err != nil {
+		t.Fatalf("explicit RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 2a. any;-;<addr> resolved to RCS via ResolveIdentifier cache -> carrier service "SMS".
+	cachedAnyRCS, err := bb.ResolveIdentifier("+15551110003")
+	if err != nil || cachedAnyRCS != "any;-;+15551110003" {
+		t.Fatalf("expected any;-;+15551110003, got %q (err=%v)", cachedAnyRCS, err)
+	}
+	if _, err := bb.CreateGroupWithMessage([]string{cachedAnyRCS, "iMessage;-;+15551110002"}, "Hello cached any RCS"); err != nil {
+		t.Fatalf("cached any RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 2b. Direct any;-;<addr> probed via /api/v1/handle -> RCS -> carrier service "SMS".
+	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110004", "iMessage;-;+15551110002"}, "Hello direct any RCS"); err != nil {
+		t.Fatalf("direct any RCS CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 3. iMessage-only group -> stays "iMessage".
+	if _, err := bb.CreateGroupWithMessage([]string{"iMessage;-;+15551110002", "iMessage;-;alice@example.com"}, "Hello iMessage"); err != nil {
+		t.Fatalf("iMessage-only CreateGroupWithMessage failed: %v", err)
+	}
+
+	// 4. Explicit SMS and any;-; resolved to SMS -> "SMS", and subsequent any;-; handles are not probed once SMS is chosen.
+	if _, err := bb.CreateGroupWithMessage([]string{"SMS;-;+15551110005", "any;-;+15551110007"}, "Hello explicit SMS"); err != nil {
+		t.Fatalf("explicit SMS CreateGroupWithMessage failed: %v", err)
+	}
+	if got := probedAfterSMS.Load(); got != 0 {
+		t.Fatalf("expected handle probing to short-circuit once service=='SMS', got %d probe(s)", got)
+	}
+	if _, err := bb.CreateGroupWithMessage([]string{"any;-;+15551110006", "iMessage;-;+15551110002"}, "Hello any SMS"); err != nil {
+		t.Fatalf("any SMS CreateGroupWithMessage failed: %v", err)
+	}
+
+	wantServices := []string{"SMS", "SMS", "SMS", "iMessage", "SMS", "SMS"}
+	if len(gotCreate) != len(wantServices) {
+		t.Fatalf("expected %d CreateChatRequest calls, got %d: %+v", len(wantServices), len(gotCreate), gotCreate)
+	}
+	for i, want := range wantServices {
+		if gotCreate[i].Service != want {
+			t.Fatalf("case %d (%q): expected service=%q, got %q (req=%+v)", i, gotCreate[i].Message, want, gotCreate[i].Service, gotCreate[i])
+		}
+	}
+}
+
+func TestInflightOpsBoundedByTTLAndCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+	bb.inflightOpTTL = time.Minute
+	bb.inflightOpCap = 3
+
+	baseMs := time.Now().Add(-time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. Cap enforcement evicts oldest plain-message-only entries while preserving live edits.
+	editPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-live-edit",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated failed: %v", err)
+	}
+	<-bb.MessageChan()
+
+	for i := 0; i < 6; i++ {
+		plain := json.RawMessage(fmt.Sprintf(`{
+			"guid": "msg-orphan-%d",
+			"isFromMe": false,
+			"text": "plain",
+			"dateCreated": %d,
+			"chats": [{"guid": "iMessage;-;+15551234567"}],
+			"handle": {"address": "+15551234567", "service": "iMessage"}
+		}`, i, baseMs))
+		if err := bb.handleNewMessage(plain); err != nil {
+			t.Fatalf("handleNewMessage %d failed: %v", i, err)
+		}
+		<-bb.MessageChan()
+	}
+
+	bb.editedLock.Lock()
+	gotLen := len(bb.inflightOps)
+	_, hasEdit := bb.inflightOps["msg-live-edit"]
+	bb.editedLock.Unlock()
+	if gotLen > 3 {
+		t.Fatalf("expected inflightOps to stay bounded at cap 3, got %d", gotLen)
+	}
+	if !hasEdit {
+		t.Fatal("expected live edit entry to be preserved when evicting plain-message orphans")
+	}
+
+	// 2. Expired plain-message orphan is pruned before legacy FIFO SendMessageBridgeResult.
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-ttl-fifo"] = []inflightMessageOp{
+		{id: 999001, kind: inflightOpMessage, enqueuedAt: time.Now().Add(-2 * time.Minute)},
+	}
+	bb.editedLock.Unlock()
+
+	editTTLPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-ttl-fifo",
+		"isFromMe": false,
+		"text": "fresh edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editTTLPayload); err != nil {
+		t.Fatalf("handleMessageUpdated ttl failed: %v", err)
+	}
+	<-bb.MessageChan()
+
+	bb.SendMessageBridgeResult("iMessage;-;+15551234567", "msg-ttl-fifo", "$evt-ttl", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-ttl-fifo"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected expired orphan to be pruned so fresh edit is acked, got KV=%q", gotKV)
+	}
+
+	// 3. Batch eviction at cap=20 evicts 10% (2 oldest plain entries) in one pass while keeping live edits.
+	bb.editedLock.Lock()
+	bb.inflightOps = make(map[string][]inflightMessageOp)
+	bb.inflightOpCap = 20
+	bb.editedLock.Unlock()
+
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated batch test failed: %v", err)
+	}
+	<-bb.MessageChan()
+	for i := 0; i < 20; i++ {
+		plain := json.RawMessage(fmt.Sprintf(`{
+			"guid": "msg-batch-%d",
+			"isFromMe": false,
+			"text": "plain",
+			"dateCreated": %d,
+			"chats": [{"guid": "iMessage;-;+15551234567"}],
+			"handle": {"address": "+15551234567", "service": "iMessage"}
+		}`, i, baseMs))
+		if err := bb.handleNewMessage(plain); err != nil {
+			t.Fatalf("handleNewMessage batch %d failed: %v", i, err)
+		}
+		<-bb.MessageChan()
+	}
+	bb.editedLock.Lock()
+	batchLen := len(bb.inflightOps)
+	_, hasBatchEdit := bb.inflightOps["msg-live-edit"]
+	_, hasOldest0 := bb.inflightOps["msg-batch-0"]
+	_, hasOldest1 := bb.inflightOps["msg-batch-1"]
+	bb.editedLock.Unlock()
+	if batchLen != 19 {
+		t.Fatalf("expected 10%% batch eviction (20 -> 18 + 1 new = 19), got %d", batchLen)
+	}
+	if !hasBatchEdit || hasOldest0 || hasOldest1 {
+		t.Fatalf("expected live edit preserved and oldest 2 plain entries evicted: edit=%v b0=%v b1=%v", hasBatchEdit, hasOldest0, hasOldest1)
+	}
+}
+
+func TestAgedEditOperationAckPersistsAndSuppressesReplay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fb := newFakeBridge(srv.URL, "secret-pw")
+	api, err := NewBlueBubblesConnector(fb)
+	if err != nil {
+		t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+	}
+	bb := api.(*blueBubbles)
+
+	baseMs := time.Now().Add(-20 * time.Minute).UnixMilli()
+	editTS := baseMs + 5000
+
+	// 1. Age a queued edit past the 10-minute default TTL, then report exact success with its BridgeOperationID.
+	editPayload := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-edit-1",
+		"isFromMe": false,
+		"text": "slowly bridged edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("handleMessageUpdated failed: %v", err)
+	}
+	editMsg := <-bb.MessageChan()
+	if editMsg.BridgeOperationID == 0 || editMsg.BridgeEditTimestamp != editTS {
+		t.Fatalf("expected operation metadata on queued edit, got opID=%d editTS=%d", editMsg.BridgeOperationID, editMsg.BridgeEditTimestamp)
+	}
+
+	// Age the tracking entry by 11 minutes (> defaultInflightOpTTL of 10m).
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-aged-edit-1"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
+	bb.editedLock.Unlock()
+
+	imessage.ReportMessageBridgeResult(bb, editMsg, "$evt-aged-1", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-edit-1"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected aged edit ack to persist timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(editPayload); err != nil {
+		t.Fatalf("replay handleMessageUpdated failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected acknowledged aged edit to be suppressed on replay, got %+v", dup)
+	default:
+	}
+
+	// 2. Even if the tracking entry was already evicted before ack, exact success still persists and suppresses replay.
+	editPayload2 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-evicted-edit-2",
+		"isFromMe": false,
+		"text": "evicted tracking edit",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+		t.Fatalf("handleMessageUpdated 2 failed: %v", err)
+	}
+	editMsg2 := <-bb.MessageChan()
+	bb.editedLock.Lock()
+	delete(bb.inflightOps, "msg-evicted-edit-2")
+	bb.editedLock.Unlock()
+
+	imessage.ReportMessageBridgeResult(bb, editMsg2, "$evt-evicted-2", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-evicted-edit-2"); gotKV != strconv.FormatInt(editTS, 10) {
+		t.Fatalf("expected evicted edit ack to persist timestamp %d, got %q", editTS, gotKV)
+	}
+	if err := bb.handleMessageUpdated(editPayload2); err != nil {
+		t.Fatalf("replay handleMessageUpdated 2 failed: %v", err)
+	}
+	select {
+	case dup := <-bb.MessageChan():
+		t.Fatalf("expected acknowledged evicted edit to be suppressed on replay, got %+v", dup)
+	default:
+	}
+
+	// 3. An expired plain original ack must NOT disturb a newer queued edit for the same GUID.
+	origPayload3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-orig-3",
+		"isFromMe": false,
+		"text": "original",
+		"dateCreated": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs))
+	editPayload3 := json.RawMessage(fmt.Sprintf(`{
+		"guid": "msg-aged-orig-3",
+		"isFromMe": false,
+		"text": "edited",
+		"dateCreated": %d,
+		"dateEdited": %d,
+		"chats": [{"guid": "iMessage;-;+15551234567"}],
+		"handle": {"address": "+15551234567", "service": "iMessage"}
+	}`, baseMs, editTS))
+	if err := bb.handleNewMessage(origPayload3); err != nil {
+		t.Fatalf("handleNewMessage 3 failed: %v", err)
+	}
+	origMsg3 := <-bb.MessageChan()
+	bb.editedLock.Lock()
+	bb.inflightOps["msg-aged-orig-3"][0].enqueuedAt = time.Now().Add(-11 * time.Minute)
+	bb.editedLock.Unlock()
+	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+		t.Fatalf("handleMessageUpdated 3 failed: %v", err)
+	}
+	editMsg3 := <-bb.MessageChan()
+
+	// Expired original acks true -> must NOT persist or pop editMsg3.
+	imessage.ReportMessageBridgeResult(bb, origMsg3, "$orig3", true)
+	if gotKV := fb.GetKV(kvEditedPrefix + "msg-aged-orig-3"); gotKV != "" {
+		t.Fatalf("expired original ack must not persist newer edit timestamp, got %q", gotKV)
+	}
+	// editMsg3 fails -> must remain replayable.
+	imessage.ReportMessageBridgeResult(bb, editMsg3, "", false)
+	if err := bb.handleMessageUpdated(editPayload3); err != nil {
+		t.Fatalf("replay handleMessageUpdated 3 failed: %v", err)
+	}
+	select {
+	case <-bb.MessageChan():
+	default:
+		t.Fatal("expected failed editMsg3 to remain replayable after expired original ack")
+	}
+}
+
+func TestMatchHandleToContactPrefersExactOverSuffixInBothOrders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	bb, _ := newTestConnector(t, srv.URL)
+
+	suffixAvatar := "c3VmZml4" // base64("suffix")
+	exactAvatar := "ZXhhY3Q="  // base64("exact")
+
+	suffixDB := Contact{
+		FirstName:    "Suffix",
+		LastName:     "Match",
+		SourceType:   "db",
+		Avatar:       &suffixAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "555-123-4567"}},
+	}
+	exactDB := Contact{
+		FirstName:    "Exact",
+		LastName:     "Match",
+		SourceType:   "db",
+		Avatar:       &exactAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "+1 (555) 123-4567"}},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "db suffix before exact", contacts: []Contact{suffixDB, exactDB}},
+		{name: "db exact before suffix", contacts: []Contact{exactDB, suffixDB}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLastRefresh = time.Now()
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("+15551234567")
+			if matched == nil || matched.FirstName != "Exact" || matched.Avatar == nil || *matched.Avatar != exactAvatar {
+				t.Fatalf("expected exact DB contact to win, got %+v", matched)
+			}
+
+			info, err := bb.GetContactInfo("+15551234567")
+			if err != nil {
+				t.Fatalf("GetContactInfo failed: %v", err)
+			}
+			if info.Name() != "Exact Match" || string(info.Avatar) != "exact" {
+				t.Fatalf("expected reconciled contact info 'Exact Match' with 'exact' avatar, got name=%q avatar=%q", info.Name(), string(info.Avatar))
+			}
+		})
+	}
+
+	suffixAPI := Contact{
+		FirstName:    "SuffixAPI",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "555-123-4567"}},
+	}
+	exactAPI := Contact{
+		FirstName:    "ExactAPI",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 555-123-4567"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "api suffix before exact", contacts: []Contact{suffixAPI, exactAPI}},
+		{name: "api exact before suffix", contacts: []Contact{exactAPI, suffixAPI}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("+15551234567")
+			if matched == nil || matched.FirstName != "ExactAPI" {
+				t.Fatalf("expected exact API contact to win, got %+v", matched)
+			}
+		})
+	}
+
+	// Cross-source exact vs suffix: exact macOS ("api") match beats imported ("db") suffix in both orders.
+	ukDBSuffix := Contact{
+		FirstName:    "UK",
+		LastName:     "Suffix",
+		SourceType:   "db",
+		Avatar:       &suffixAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "+44 2125550100"}},
+	}
+	usAPIExact := Contact{
+		FirstName:    "US",
+		LastName:     "Exact",
+		SourceType:   "api",
+		Avatar:       &exactAvatar,
+		PhoneNumbers: []PhoneNumber{{Address: "2125550100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "db suffix before api exact", contacts: []Contact{ukDBSuffix, usAPIExact}},
+		{name: "api exact before db suffix", contacts: []Contact{usAPIExact, ukDBSuffix}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLastRefresh = time.Now()
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("2125550100")
+			if matched == nil || matched.FirstName != "US" || matched.Avatar == nil || *matched.Avatar != exactAvatar {
+				t.Fatalf("expected exact API contact to beat DB suffix, got %+v", matched)
+			}
+		})
+	}
+
+	// Exact tie-breaker: "db" wins over "api" when both have the exact number, in both orders.
+	usDBExact := Contact{
+		FirstName:    "USDB",
+		LastName:     "Exact",
+		SourceType:   "db",
+		PhoneNumbers: []PhoneNumber{{Address: "212-555-0100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "api exact before db exact", contacts: []Contact{usAPIExact, usDBExact}},
+		{name: "db exact before api exact", contacts: []Contact{usDBExact, usAPIExact}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			matched := bb.matchHandleToContact("2125550100")
+			if matched == nil || matched.FirstName != "USDB" {
+				t.Fatalf("expected DB exact match to break tie over API exact, got %+v", matched)
+			}
+		})
+	}
+
+	// Ambiguous suffix matches with no exact match must remain unresolved (nil) in both orders.
+	usDBSuffix := Contact{
+		FirstName:    "US",
+		LastName:     "Suffix",
+		SourceType:   "db",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 2125550100"}},
+	}
+	usAPISuffix := Contact{
+		FirstName:    "USAPI",
+		LastName:     "Suffix",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+1 2125550100"}},
+	}
+	ukAPISuffix := Contact{
+		FirstName:    "UKAPI",
+		LastName:     "Suffix",
+		SourceType:   "api",
+		PhoneNumbers: []PhoneNumber{{Address: "+44 2125550100"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{name: "ambiguous db suffixes UK then US", contacts: []Contact{ukDBSuffix, usDBSuffix}},
+		{name: "ambiguous db suffixes US then UK", contacts: []Contact{usDBSuffix, ukDBSuffix}},
+		{name: "ambiguous api suffixes UK then US", contacts: []Contact{ukAPISuffix, usAPISuffix}},
+		{name: "ambiguous api suffixes US then UK", contacts: []Contact{usAPISuffix, ukAPISuffix}},
+		{name: "ambiguous cross-source suffixes DB then API", contacts: []Contact{ukDBSuffix, usAPISuffix}},
+		{name: "ambiguous cross-source suffixes API then DB", contacts: []Contact{usAPISuffix, ukDBSuffix}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bb.contactsLock.Lock()
+			bb.contacts = tc.contacts
+			bb.contactsLock.Unlock()
+
+			if matched := bb.matchHandleToContact("2125550100"); matched != nil {
+				t.Fatalf("expected ambiguous suffix match to remain unresolved (nil), got %+v", matched)
+			}
+		})
 	}
 }

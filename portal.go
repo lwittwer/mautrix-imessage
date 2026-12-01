@@ -139,8 +139,8 @@ func (portal *Portal) reIDInto(newGUID string, newPortal *Portal, lock, mergeExi
 			br.Log.Warnfln("Got chat ID change %s->%s, but portal with new ID already exists. Nuking old portal and not changing ID", portal.GUID, newGUID)
 			portal.stopLoopInto(newPortal)
 			portal.unlockedDelete()
-			if len(portal.MXID) > 0 && portal.bridge.user.DoublePuppetIntent != nil {
-				_, _ = portal.bridge.user.DoublePuppetIntent.LeaveRoom(portal.MXID)
+			if dpIntent := portal.bridge.user.getDoublePuppetIntent(); len(portal.MXID) > 0 && dpIntent != nil {
+				_, _ = dpIntent.LeaveRoom(portal.MXID)
 			}
 			portal.Cleanup(false)
 			return false
@@ -498,7 +498,11 @@ func (portal *Portal) MarkEncrypted() {
 
 func (portal *Portal) ReceiveMatrixEvent(_ bridge.User, evt *event.Event) {
 	if !portal.enqueueMatrixEvent(evt) {
-		portal.log.Debugfln("Dropping Matrix event %s for stopped portal", evt.ID)
+		target := portal.resolveRedirectTarget()
+		if target == portal {
+			target = nil
+		}
+		portal.handleDrainedMatrixEvent(evt, target)
 	}
 }
 
@@ -644,7 +648,34 @@ func (portal *Portal) handleDrainedMessage(msg *imessage.Message, target *Portal
 	}
 	msg.CleanupTempAttachments()
 	if portal.bridge != nil && portal.bridge.IM != nil {
-		portal.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, "", false)
+		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, "", false)
+	}
+}
+
+func (portal *Portal) handleDrainedMatrixEvent(evt *event.Event, target *Portal) {
+	if evt == nil {
+		return
+	}
+	for hops := 0; target != nil && hops < 8; hops++ {
+		if resolved := target.resolveRedirectTarget(); resolved != nil {
+			target = resolved
+		}
+		if len(target.MXID) == 0 {
+			break
+		}
+		if target.enqueueMatrixEvent(evt) {
+			return
+		}
+		next := target.resolveRedirectTarget()
+		if next == nil || next == target {
+			break
+		}
+		target = next
+	}
+	portal.log.Warnfln("Dropping drained Matrix event %s (%s) after portal stopped without active redirect target", evt.ID, evt.Type)
+	if portal.bridge != nil && portal.bridge.Config != nil && portal.MXID != "" &&
+		(evt.Type == event.EventMessage || evt.Type == event.EventSticker || evt.Type == event.EventReaction || evt.Type == event.EventRedaction) {
+		portal.sendErrorMessage(evt, errors.New("portal closed before event could be bridged"), "Portal closed before event could be bridged", true, status.MsgStatusPermFailure, "")
 	}
 }
 
@@ -822,7 +853,7 @@ func (portal *Portal) markRead(intent *appservice.IntentAPI, eventID id.EventID,
 	}
 
 	var extra CustomReadReceipt
-	if intent == portal.bridge.user.DoublePuppetIntent {
+	if intent.IsCustomPuppet || intent == portal.bridge.user.getDoublePuppetIntent() {
 		extra.DoublePuppetSource = portal.bridge.Name
 	}
 	if !readAt.IsZero() {
@@ -845,7 +876,7 @@ func (portal *Portal) HandleiMessageReadReceipt(rr *imessage.ReadReceipt) {
 	}
 	var intent *appservice.IntentAPI
 	if rr.IsFromMe {
-		intent = portal.bridge.user.DoublePuppetIntent
+		intent = portal.bridge.user.getDoublePuppetIntent()
 	} else if rr.SenderGUID == rr.ChatGUID {
 		intent = portal.MainIntent()
 	} else {
@@ -885,6 +916,18 @@ func (portal *Portal) handleMessageLoop() {
 					drained = append(drained, msg)
 				}
 			default:
+				goto drainedMessages
+			}
+		}
+	drainedMessages:
+		var drainedMatrix []*event.Event
+		for {
+			select {
+			case evt := <-portal.MatrixMessages:
+				if evt != nil {
+					drainedMatrix = append(drainedMatrix, evt)
+				}
+			default:
 				goto drainedAll
 			}
 		}
@@ -894,6 +937,9 @@ func (portal *Portal) handleMessageLoop() {
 
 		for _, msg := range drained {
 			portal.handleDrainedMessage(msg, target)
+		}
+		for _, evt := range drainedMatrix {
+			portal.handleDrainedMatrixEvent(evt, target)
 		}
 		if portal.loopDone != nil {
 			close(portal.loopDone)
@@ -1495,7 +1541,7 @@ func (portal *Portal) sendErrorMessage(evt *event.Event, rootErr error, humanRea
 	}
 
 	errorIntent := portal.bridge.Bot
-	if !portal.Encrypted {
+	if !portal.Encrypted && (portal.bridge.Config.Bridge.MessageStatusEvents || portal.bridge.Config.Bridge.SendErrorNotices) {
 		// Bridge bot isn't present in unencrypted DMs
 		errorIntent = portal.MainIntent()
 	}
@@ -1641,6 +1687,9 @@ func (portal *Portal) sendSuccessMessageStatus(eventID id.EventID, service, hand
 }
 
 func (portal *Portal) addDedup(eventID id.EventID, body string) {
+	if portal.bridge != nil && portal.bridge.IM != nil && portal.bridge.IM.Capabilities().MessageSendResponses {
+		return
+	}
 	portal.messageDedupLock.Lock()
 	if portal.messageDedup != nil {
 		portal.messageDedup[strings.TrimSpace(body)] = SentMessage{
@@ -2723,7 +2772,7 @@ func (portal *Portal) handleIMError(msg *imessage.Message, dbMessage *database.M
 
 func (portal *Portal) getIntentForMessage(msg *imessage.Message, dbMessage *database.Message) *appservice.IntentAPI {
 	if msg.IsFromMe {
-		intent := portal.bridge.user.DoublePuppetIntent
+		intent := portal.bridge.user.getDoublePuppetIntent()
 		if dbMessage != nil && portal.isDuplicate(dbMessage, msg) {
 			return nil
 		} else if intent == nil {
@@ -2769,7 +2818,7 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 		if explicitResult {
 			success = bridgeSuccess
 		}
-		portal.bridge.IM.SendMessageBridgeResult(msg.ChatGUID, msg.GUID, eventID, success)
+		imessage.ReportMessageBridgeResult(portal.bridge.IM, msg, eventID, success)
 	}()
 
 	// Look up the message in the database
@@ -2789,13 +2838,26 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 		return ""
 	}
 
+	// Always route explicit retractions through HandleMessageRevoke even when
+	// GetLastByGUID finds no mapping (either because the unsend already completed
+	// or because the DB is unreadable).
+	if msg.IsRetracted {
+		explicitResult = true
+		if portal.HandleMessageRevoke(*msg) {
+			portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
+			bridgeSuccess = true
+		} else {
+			portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Failed to revoke message")
+		}
+		return ""
+	}
+
 	// If the message exists in the database, handle edits or retractions
 	if dbMessage != nil && dbMessage.MXID != "" {
 		// DEVNOTE: It seems sometimes the message is just edited to remove data instead of actually retracting it
 		explicitResult = true
 
-		if msg.IsRetracted ||
-			(len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0) {
+		if len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0 {
 
 			// Retract existing message
 			if portal.HandleMessageRevoke(*msg) {
@@ -2874,7 +2936,7 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 	if len(dbMessage.MXID) > 0 {
 		portal.sendDeliveryReceipt(dbMessage.MXID, "", "", false)
 		if !msg.IsFromMe && msg.IsRead {
-			err := portal.markRead(portal.bridge.user.DoublePuppetIntent, dbMessage.MXID, time.Time{})
+			err := portal.markRead(portal.bridge.user.getDoublePuppetIntent(), dbMessage.MXID, time.Time{})
 			if err != nil {
 				portal.log.Warnln("Failed to mark %s as read after bridging: %v", dbMessage.MXID, err)
 			}
@@ -2898,18 +2960,22 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 	}
 	senderGUID := msg.Sender.String()
 
+	key := tapbackBatchKey{
+		targetGUID: target.GUID,
+		targetPart: target.Part,
+		senderGUID: senderGUID,
+	}
 	existing := portal.bridge.DB.Tapback.GetByGUID(portal.GUID, target.GUID, target.Part, senderGUID)
 	if msg.Tapback.Remove {
 		if existing == nil {
+			portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 			return
 		}
-		_, err := intent.RedactEvent(portal.MXID, existing.MXID)
-		if err != nil {
-			portal.log.Warnfln("Failed to remove tapback from %s: %v", msg.SenderText(), err)
-		}
+		portal.redactReplacedTapbacks(key, intent, msg.SenderText(), existing.MXID)
 		existing.Delete()
 		return
 	} else if existing != nil && existing.Type == msg.Tapback.Type && existing.Emoji == msg.Tapback.CustomEmoji {
+		portal.redactReplacedTapbacks(key, intent, msg.SenderText())
 		portal.log.Debugfln("Ignoring tapback from %s to %s: type is same", msg.SenderText(), target.GUID)
 		return
 	}
@@ -2922,10 +2988,9 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		},
 	}
 
+	var prevMXID id.EventID
 	if existing != nil {
-		if _, err := intent.RedactEvent(portal.MXID, existing.MXID); err != nil {
-			portal.log.Warnfln("Failed to redact old tapback from %s: %v", msg.SenderText(), err)
-		}
+		prevMXID = existing.MXID
 	}
 
 	resp, err := intent.SendMassagedMessageEvent(portal.MXID, event.EventReaction, &content, msg.Time.UnixMilli())
@@ -2934,6 +2999,8 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		portal.log.Errorfln("Failed to send tapback from %s: %v", msg.SenderText(), err)
 		return
 	}
+
+	portal.redactReplacedTapbacks(key, intent, msg.SenderText(), prevMXID)
 
 	if existing == nil {
 		tapback := portal.bridge.DB.Tapback.New()
@@ -2952,32 +3019,45 @@ func (portal *Portal) HandleiMessageTapback(msg *imessage.Message) {
 		existing.Type = msg.Tapback.Type
 		existing.Emoji = msg.Tapback.CustomEmoji
 		existing.MXID = resp.EventID
-		existing.HandleGUID = msg.ChatGUID
 		existing.Update()
 	}
 }
 
 func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
-	dbMessage := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID)
-	if dbMessage == nil {
+	dbMessages, err := portal.bridge.DB.Message.GetAllByGUID(portal.GUID, msg.GUID)
+	if err != nil {
+		portal.log.Errorfln("Failed to load message parts for revoke %s: %v", msg.GUID, err)
+		return false
+	}
+	if len(dbMessages) == 0 {
 		return true
 	}
 	intent := portal.getIntentForMessage(&msg, nil)
 	if intent == nil {
 		return false
 	}
-	_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
-	if err != nil {
-		if errors.Is(err, mautrix.MForbidden) {
-			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
-			if err != nil {
-				portal.log.Errorln("Failed to redact %s: %v", msg.GUID, err)
+	allSucceeded := true
+	for _, dbMessage := range dbMessages {
+		if dbMessage.MXID == "" {
+			if err := dbMessage.DeletePart(); err != nil {
+				allSucceeded = false
 			}
+			continue
 		}
-	} else {
-		dbMessage.Delete()
+		_, err := intent.RedactEvent(portal.MXID, dbMessage.MXID)
+		if err != nil && errors.Is(err, mautrix.MForbidden) && intent != portal.MainIntent() {
+			_, err = portal.MainIntent().RedactEvent(portal.MXID, dbMessage.MXID)
+		}
+		if err == nil || errors.Is(err, mautrix.MNotFound) {
+			if delErr := dbMessage.DeletePart(); delErr != nil {
+				allSucceeded = false
+			}
+		} else {
+			portal.log.Errorfln("Failed to redact %s.%d (%s): %v", msg.GUID, dbMessage.Part, dbMessage.MXID, err)
+			allSucceeded = false
+		}
 	}
-	return true
+	return allSucceeded
 }
 
 func (portal *Portal) Delete() {
