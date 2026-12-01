@@ -1,12 +1,18 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.mau.fi/util/dbutil"
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
@@ -269,5 +275,84 @@ func TestReadyGateDropsEarlyHandlersOnStop(t *testing.T) {
 	}
 	if br.user != nil {
 		t.Fatalf("expected dropped handlers not to load br.user during shutdown, got %+v", br.user)
+	}
+}
+
+func TestGetSpaceRoomConcurrentCreatesSingleSpace(t *testing.T) {
+	db := newTestUserDB(t, "user_space_room_concurrent_test")
+
+	var createCount atomic.Int32
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/createRoom") {
+			n := createCount.Add(1)
+			// Widen the window for concurrent callers to observe an empty SpaceRoom.
+			time.Sleep(20 * time.Millisecond)
+			_, _ = fmt.Fprintf(w, `{"room_id":"!space-%d:example.com"}`, n)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	as := appservice.Create()
+	as.HomeserverDomain = "example.com"
+	as.Registration = &appservice.Registration{
+		SenderLocalpart: "imessagebot",
+		AppToken:        "app-token",
+	}
+	if err := as.SetHomeserverURL(mxSrv.URL); err != nil {
+		t.Fatalf("SetHomeserverURL failed: %v", err)
+	}
+	client, err := mautrix.NewClient(mxSrv.URL, "@bot:example.com", "tok")
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	bot := as.NewIntentAPI("bot")
+	bot.Client = client
+	bot.UserID = "@bot:example.com"
+	as.StateStore.MarkRegistered(bot.UserID)
+
+	br := &IMBridge{
+		DB: db,
+		Config: &config.Config{
+			BaseConfig: &bridgeconfig.BaseConfig{},
+			Bridge: config.BridgeConfig{
+				User:                    "@alice:example.com",
+				PersonalFilteringSpaces: true,
+			},
+		},
+	}
+	br.Log = log.DefaultLogger
+	br.AS = as
+	br.Bot = bot
+	user := br.ensureUser()
+
+	const workers = 16
+	results := make([]id.RoomID, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			results[i] = user.GetSpaceRoom()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := createCount.Load(); got != 1 {
+		t.Fatalf("expected exactly one space room creation, got %d", got)
+	}
+	for i, roomID := range results {
+		if roomID != "!space-1:example.com" {
+			t.Fatalf("worker %d got space room %q, expected !space-1:example.com", i, roomID)
+		}
+	}
+	if dbUser := db.User.GetByMXID("@alice:example.com"); dbUser == nil || dbUser.SpaceRoom != "!space-1:example.com" {
+		t.Fatalf("expected space room persisted, got %+v", dbUser)
 	}
 }

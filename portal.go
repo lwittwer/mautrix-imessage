@@ -1546,7 +1546,7 @@ func (portal *Portal) sendErrorMessage(evt *event.Event, rootErr error, humanRea
 		errorIntent = portal.MainIntent()
 	}
 
-	if portal.bridge.Config.Bridge.MessageStatusEvents {
+	if portal.bridge.Config.Bridge.MessageStatusEvents && !portal.isForeignRoomEvent(evt) {
 		reason := event.MessageStatusGenericError
 		msgStatusCode := event.MessageStatusRetriable
 		switch checkpointStatus {
@@ -1724,6 +1724,26 @@ func (portal *Portal) addTimeoutDedup(eventID id.EventID, key string) {
 	portal.messageDedupLock.Unlock()
 }
 
+// isForeignRoomEvent reports whether evt was sent in a different Matrix room
+// than this portal's current room. This happens when queued outbound events
+// are drained from a retired portal into a surviving portal whose room was not
+// merged with the retired one (e.g. reIDInto nukes or non-Hungry merges). The
+// event ID does not exist in portal.MXID in that case, so it must not be
+// recorded as the Matrix mapping for an iMessage GUID, used as an echo dedup
+// target, or referenced by status events sent into portal.MXID.
+func (portal *Portal) isForeignRoomEvent(evt *event.Event) bool {
+	return evt != nil && evt.RoomID != "" && portal.MXID != "" && evt.RoomID != portal.MXID
+}
+
+// addDedupForEvent registers an echo dedup entry for evt unless evt comes from a
+// foreign room, in which case the echo must be bridged as a new event.
+func (portal *Portal) addDedupForEvent(evt *event.Event, body string) {
+	if portal.isForeignRoomEvent(evt) {
+		return
+	}
+	portal.addDedup(evt.ID, body)
+}
+
 func (portal *Portal) shouldHandleMessage(evt *event.Event) error {
 	if portal.bridge.Config.Bridge.MaxHandleSeconds == 0 {
 		return nil
@@ -1770,6 +1790,10 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		return
 	}
 	portal.log.Debugln("Starting handling Matrix message", evt.ID)
+	foreignRoom := portal.isForeignRoomEvent(evt)
+	if foreignRoom {
+		portal.log.Debugfln("Matrix message %s was redirected from %s into %s; its echo will be bridged as a new event", evt.ID, evt.RoomID, portal.MXID)
+	}
 
 	var messageReplyID string
 	var messageReplyPart int
@@ -1833,7 +1857,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		} else if msg.MsgType == event.MsgEmote {
 			msg.Body = "/me " + msg.Body
 		}
-		portal.addDedup(evt.ID, msg.Body)
+		portal.addDedupForEvent(evt, msg.Body)
 		resp, err = portal.bridge.IM.SendMessage(portal.getTargetGUID("text message", evt.ID, ""), msg.Body, messageReplyID, messageReplyPart, imessageRichLink, metadata)
 	} else if len(msg.URL) > 0 || msg.File != nil {
 		resp, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart, metadata)
@@ -1852,7 +1876,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 			statusCode = status.MsgStatusTimeout
 			humanReadable = "Timed out waiting for remote server response; message may still be delivered"
 			_, isVoice := evt.Content.Raw["org.matrix.msc3245.voice"]
-			if !wasEdit && !isVoice {
+			if !wasEdit && !isVoice && !foreignRoom {
 				dedupKey := msg.Body
 				if msg.FileName != "" {
 					dedupKey = msg.FileName
@@ -1875,8 +1899,18 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		portal.sendErrorMessage(evt, err, humanReadable, certain, statusCode, "")
 	} else if resp != nil {
 		portal.noteMessageService(resp.Service)
-		portal.sendDeliveryReceipt(evt.ID, resp.Service, resp.ChatGUID, !portal.bridge.IM.Capabilities().MessageStatusCheckpoints)
-		if !wasEdit {
+		sendCheckpoint := !portal.bridge.IM.Capabilities().MessageStatusCheckpoints
+		if foreignRoom {
+			// evt.ID doesn't exist in portal.MXID: only report the checkpoint
+			// (which carries the original room ID) and don't map the GUID to
+			// the foreign event so that the echo bridges into this room.
+			if sendCheckpoint {
+				portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
+			}
+		} else {
+			portal.sendDeliveryReceipt(evt.ID, resp.Service, resp.ChatGUID, sendCheckpoint)
+		}
+		if !wasEdit && !foreignRoom {
 			dbMessage := portal.bridge.DB.Message.New()
 			dbMessage.PortalGUID = portal.GUID
 			dbMessage.HandleGUID = resp.ChatGUID
@@ -1912,7 +1946,7 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 		filename = msg.FileName
 		caption = msg.Body
 	}
-	portal.addDedup(evt.ID, filename)
+	portal.addDedupForEvent(evt, filename)
 	if evt.Sender != portal.bridge.user.MXID {
 		portal.addRelaybotFormat(evt.Sender, msg)
 		caption = msg.Body
@@ -1948,7 +1982,7 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 			hasUsableThumbnail = err == nil && !url.IsEmpty() && portal.bridge.IM.Capabilities().SendCaptions
 		}
 		if !hasUsableThumbnail {
-			portal.addDedup(evt.ID, caption)
+			portal.addDedupForEvent(evt, caption)
 			return portal.bridge.IM.SendMessage(portal.getTargetGUID("media message (+viewer)", evt.ID, ""), caption, messageReplyID, messageReplyPart, nil, metadata)
 		}
 	}
@@ -2020,7 +2054,7 @@ func (portal *Portal) sendUnsupportedCheckpoint(evt *event.Event, step status.Me
 	portal.log.Errorf("Sending unsupported checkpoint for %s: %+v", evt.ID, err)
 	portal.bridge.SendMessageCheckpoint(evt, step, err, status.MsgStatusUnsupported, 0)
 
-	if portal.bridge.Config.Bridge.MessageStatusEvents {
+	if portal.bridge.Config.Bridge.MessageStatusEvents && !portal.isForeignRoomEvent(evt) {
 		content := event.BeeperMessageStatusEventContent{
 			Network: portal.getBridgeInfoStateKey(),
 			RelatesTo: event.RelatesTo{
@@ -2146,6 +2180,7 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 		return
 	}
 
+	foreignRoom := portal.isForeignRoomEvent(evt)
 	targetChatGUID := portal.getTargetGUID("reaction", evt.ID, target.HandleGUID)
 	var resp *imessage.SendResponse
 	var err error
@@ -2156,6 +2191,14 @@ func (portal *Portal) HandleMatrixReaction(evt *event.Event) {
 	}
 	if err != nil {
 		doError("Failed to send tapback %d to %s: %v", tapbackType, target.GUID, err)
+	} else if foreignRoom {
+		// The reaction event lives in another room, so don't store it as the
+		// tapback's Matrix mapping: the echo will bridge (and replace any
+		// existing reaction) in this room.
+		portal.log.Debugfln("Handled redirected Matrix reaction %s from %s into iMessage tapback %s", evt.ID, evt.RoomID, resp.GUID)
+		if !portal.bridge.IM.Capabilities().MessageStatusCheckpoints {
+			portal.bridge.SendMessageSuccessCheckpoint(evt, status.MsgStepRemote, 0)
+		}
 	} else if existing == nil {
 		// TODO should timestamp be stored?
 		portal.log.Debugfln("Handled Matrix reaction %s into new iMessage tapback %s", evt.ID, resp.GUID)
@@ -3034,7 +3077,9 @@ func (portal *Portal) HandleMessageRevoke(msg imessage.Message) bool {
 	}
 	intent := portal.getIntentForMessage(&msg, nil)
 	if intent == nil {
-		return false
+		// e.g. own message retracted while double puppeting is disabled: the
+		// Matrix event still has to be redacted, so use the portal bot.
+		intent = portal.MainIntent()
 	}
 	allSucceeded := true
 	for _, dbMessage := range dbMessages {
@@ -3200,7 +3245,11 @@ func (portal *Portal) HandleMatrixMeta(sender bridge.User, evt *event.Event) {
 		return
 	}
 	if !portal.enqueueMatrixEvent(evt) {
-		portal.log.Debugfln("Dropping Matrix meta event %s for stopped portal", evt.ID)
+		target := portal.resolveRedirectTarget()
+		if target == portal {
+			target = nil
+		}
+		portal.handleDrainedMatrixEvent(evt, target)
 	}
 }
 

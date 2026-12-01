@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -110,12 +111,13 @@ func (portal *Portal) forwardBackfill() {
 		go portal.bridge.IM.SendBackfillResult(portal.GUID, backfillID, false, nil)
 		return
 	}
-	// Select the final non-remove reaction per (target, sender) before filtering
-	// by stored GUID so replaying a batch containing ❤️ then 👍 does not drop 👍
-	// and resurrect the superseded ❤️.
+	// Select the final tapback event (including removals) per (target, sender)
+	// before filtering by stored GUID so replaying a batch containing ❤️ then 👍
+	// does not drop 👍 and resurrect the superseded ❤️, and a batch containing
+	// [add ❤️, remove ❤️] does not resurrect the removed ❤️.
 	lastTapbackIdxByKey := make(map[tapbackBatchKey]int, len(messages))
 	for i, msg := range messages {
-		if msg.Tapback == nil || msg.Tapback.Remove {
+		if msg.Tapback == nil {
 			continue
 		}
 		lastTapbackIdxByKey[tapbackBatchKey{
@@ -128,17 +130,24 @@ func (portal *Portal) forwardBackfill() {
 	filtered := make([]*imessage.Message, 0, len(messages))
 	for i, msg := range messages {
 		if msg.Tapback != nil {
-			if !msg.Tapback.Remove {
-				key := tapbackBatchKey{
-					targetGUID: msg.Tapback.TargetGUID,
-					targetPart: msg.Tapback.TargetPart,
-					senderGUID: msg.Sender.String(),
-				}
-				if lastTapbackIdxByKey[key] != i {
-					portal.log.Debugfln("Skipping superseded tapback %s in forward backfill batch", msg.GUID)
-					msg.CleanupTempAttachments()
-					continue
-				}
+			key := tapbackBatchKey{
+				targetGUID: msg.Tapback.TargetGUID,
+				targetPart: msg.Tapback.TargetPart,
+				senderGUID: msg.Sender.String(),
+			}
+			if lastTapbackIdxByKey[key] != i {
+				portal.log.Debugfln("Skipping superseded tapback %s in forward backfill batch", msg.GUID)
+				msg.CleanupTempAttachments()
+				continue
+			}
+			if msg.Tapback.Remove {
+				// The final state for this (target, sender) is "no reaction".
+				// sendBackfill never emits removals, so apply it directly: this
+				// redacts any reaction stored before the batch (and retries
+				// pending redactions) without emitting the superseded add.
+				portal.HandleiMessageTapback(msg)
+				msg.CleanupTempAttachments()
+				continue
 			}
 			if portal.bridge.DB.Tapback.GetByTapbackGUID(portal.GUID, msg.GUID) != nil {
 				portal.retryPendingTapbackRedactions(msg, nil)
@@ -235,11 +244,23 @@ type tapbackBatchKey struct {
 	senderGUID string
 }
 
-const maxPendingTapbackRedactionAttempts = 5
+const (
+	maxPendingTapbackRedactionAttempts = 5
+	// pendingTapbackRedactionTTL bounds how long a failed tapback redaction is
+	// kept in kv_store waiting for a retry.
+	pendingTapbackRedactionTTL = 7 * 24 * time.Hour
+	// pendingTapbackRedactionSweepInterval is how often orphaned pending
+	// tapback redactions (whose sender never reacts to the target again) are
+	// retried or expired.
+	pendingTapbackRedactionSweepInterval = time.Hour
+)
 
 type pendingTapbackRedaction struct {
 	EventID  id.EventID `json:"event_id"`
 	Attempts int        `json:"attempts"`
+	// FirstFailedAt is the unix millisecond timestamp when the redaction was
+	// first queued. Zero for legacy entries, which the sweep stamps.
+	FirstFailedAt int64 `json:"first_failed_at,omitempty"`
 }
 
 func (portal *Portal) pendingTapbackRedactionKVKey(key tapbackBatchKey) string {
@@ -313,6 +334,12 @@ func (portal *Portal) redactReplacedTapbacks(key tapbackBatchKey, intent *appser
 	}
 	if len(targets) == 0 {
 		return
+	}
+	nowMs := time.Now().UnixMilli()
+	for i := range targets {
+		if targets[i].FirstFailedAt == 0 {
+			targets[i].FirstFailedAt = nowMs
+		}
 	}
 	if intent == nil {
 		portal.setPendingTapbackRedactions(key, targets)
@@ -748,5 +775,112 @@ func (portal *Portal) updateBackfillStatus(backfillState *database.BackfillState
 	})
 	if err != nil {
 		portal.log.Errorln("Error sending backfill status event:", err)
+	}
+}
+
+func decodePendingTapbackRedactions(raw string) ([]pendingTapbackRedaction, bool) {
+	var entries []pendingTapbackRedaction
+	if err := json.Unmarshal([]byte(raw), &entries); err == nil {
+		return entries, true
+	}
+	var legacyIDs []id.EventID
+	if err := json.Unmarshal([]byte(raw), &legacyIDs); err != nil {
+		return nil, false
+	}
+	entries = make([]pendingTapbackRedaction, 0, len(legacyIDs))
+	for _, evtID := range legacyIDs {
+		if evtID != "" {
+			entries = append(entries, pendingTapbackRedaction{EventID: evtID})
+		}
+	}
+	return entries, true
+}
+
+// sweepPendingTapbackRedactions retries or expires orphaned
+// pending_tapback_redaction:* entries. Normally these are only retried when
+// the same sender reacts to the same target again; if that never happens the
+// entry would otherwise stay in kv_store forever. Each sweep retries every
+// entry once with the portal's main intent (counting toward
+// maxPendingTapbackRedactionAttempts) and drops entries older than
+// pendingTapbackRedactionTTL, entries for portals that no longer exist, and
+// undecodable rows. Writes are compare-and-swap so a concurrent live update of
+// the same key wins.
+func (br *IMBridge) sweepPendingTapbackRedactions(now time.Time) {
+	if br == nil || br.DB == nil || br.DB.KV == nil {
+		return
+	}
+	rows, err := br.DB.KV.GetPrefix(database.KVPendingTapbackRedactionPrefix)
+	if err != nil {
+		br.ZLog.Warn().Err(err).Msg("Failed to list pending tapback redactions")
+		return
+	}
+	nowMs := now.UnixMilli()
+	cutoffMs := now.Add(-pendingTapbackRedactionTTL).UnixMilli()
+	for kvKey, raw := range rows {
+		var keyParts []any
+		var portalGUID string
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(kvKey, database.KVPendingTapbackRedactionPrefix)), &keyParts); err == nil && len(keyParts) == 4 {
+			portalGUID, _ = keyParts[0].(string)
+		}
+		entries, ok := decodePendingTapbackRedactions(raw)
+		var portal *Portal
+		if ok && portalGUID != "" {
+			portal = br.GetPortalByGUIDIfExists(portalGUID)
+		}
+		var remaining []pendingTapbackRedaction
+		if portal != nil && portal.MXID != "" {
+			intent := portal.MainIntent()
+			for _, entry := range entries {
+				if entry.EventID == "" {
+					continue
+				}
+				if entry.FirstFailedAt == 0 {
+					entry.FirstFailedAt = nowMs
+				} else if entry.FirstFailedAt < cutoffMs {
+					portal.log.Warnfln("Expiring pending tapback redaction %s after %s", entry.EventID, pendingTapbackRedactionTTL)
+					continue
+				}
+				if _, redactErr := intent.RedactEvent(portal.MXID, entry.EventID); redactErr == nil || errors.Is(redactErr, mautrix.MNotFound) {
+					portal.log.Debugfln("Cleared orphaned pending tapback redaction %s", entry.EventID)
+					continue
+				} else {
+					entry.Attempts++
+					if entry.Attempts >= maxPendingTapbackRedactionAttempts {
+						portal.log.Warnfln("Giving up redacting orphaned tapback %s after %d attempts: %v", entry.EventID, entry.Attempts, redactErr)
+						continue
+					}
+				}
+				remaining = append(remaining, entry)
+			}
+		} else {
+			br.ZLog.Debug().Str("key", kvKey).Msg("Dropping pending tapback redaction for missing portal or undecodable entry")
+		}
+		newValue := ""
+		if len(remaining) > 0 {
+			encoded, err := json.Marshal(remaining)
+			if err != nil {
+				continue
+			}
+			newValue = string(encoded)
+		}
+		if newValue == raw {
+			continue
+		}
+		if _, err := br.DB.KV.CompareAndSwap(kvKey, raw, newValue); err != nil {
+			br.ZLog.Warn().Err(err).Str("key", kvKey).Msg("Failed to update pending tapback redaction")
+		}
+	}
+}
+
+func (br *IMBridge) pendingTapbackRedactionSweepLoop() {
+	ticker := time.NewTicker(pendingTapbackRedactionSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-br.stop:
+			return
+		case now := <-ticker.C:
+			br.sweepPendingTapbackRedactions(now)
+		}
 	}
 }

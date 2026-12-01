@@ -75,6 +75,55 @@ func (kvq *KeyValueQuery) Delete(key string) {
 	}
 }
 
+// GetPrefix returns all kv_store rows whose key starts with prefix.
+func (kvq *KeyValueQuery) GetPrefix(prefix string) (map[string]string, error) {
+	if prefix == "" {
+		return nil, errors.New("prefix must not be empty")
+	}
+	rows, err := kvq.db.Query("SELECT key, value FROM kv_store WHERE key LIKE $1 ESCAPE '\\'", escapeLikePrefix(prefix))
+	if err != nil {
+		return nil, fmt.Errorf("failed to query kv_store for prefix %s: %w", prefix, err)
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, fmt.Errorf("failed to scan kv_store row for prefix %s: %w", prefix, err)
+		}
+		if strings.HasPrefix(key, prefix) {
+			out[key] = value
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating kv_store rows for prefix %s: %w", prefix, err)
+	}
+	return out, nil
+}
+
+// CompareAndSwap replaces the value of key with newValue only if its current
+// value is still oldValue. An empty newValue deletes the row. It reports
+// whether the row was changed.
+func (kvq *KeyValueQuery) CompareAndSwap(key, oldValue, newValue string) (bool, error) {
+	var query string
+	args := []any{key, oldValue}
+	if newValue == "" {
+		query = "DELETE FROM kv_store WHERE key=$1 AND value=$2"
+	} else {
+		query = "UPDATE kv_store SET value=$3 WHERE key=$1 AND value=$2"
+		args = append(args, newValue)
+	}
+	res, err := kvq.db.Exec(query, args...)
+	if err != nil {
+		return false, fmt.Errorf("failed to compare-and-swap %s: %w", key, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return true, nil
+	}
+	return n > 0, nil
+}
+
 func escapeLikePrefix(prefix string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(prefix) + "%"
