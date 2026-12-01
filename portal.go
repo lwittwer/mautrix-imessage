@@ -2838,13 +2838,26 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
 		return ""
 	}
 
+	// Always route explicit retractions through HandleMessageRevoke even when
+	// GetLastByGUID finds no mapping (either because the unsend already completed
+	// or because the DB is unreadable).
+	if msg.IsRetracted {
+		explicitResult = true
+		if portal.HandleMessageRevoke(*msg) {
+			portal.zlog.Debug().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Revoked message")
+			bridgeSuccess = true
+		} else {
+			portal.zlog.Warn().Str("messageGUID", msg.GUID).Str("chatGUID", msg.ChatGUID).Msg("Failed to revoke message")
+		}
+		return ""
+	}
+
 	// If the message exists in the database, handle edits or retractions
 	if dbMessage != nil && dbMessage.MXID != "" {
 		// DEVNOTE: It seems sometimes the message is just edited to remove data instead of actually retracting it
 		explicitResult = true
 
-		if msg.IsRetracted ||
-			(len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0) {
+		if len(msg.Attachments) == 0 && len(msg.Text) == 0 && len(msg.Subject) == 0 {
 
 			// Retract existing message
 			if portal.HandleMessageRevoke(*msg) {

@@ -3719,18 +3719,43 @@ func TestHandleMessageRevokeMultipartPartialRedactionFailure(t *testing.T) {
 		t.Fatalf("expected both photo and caption redacted exactly once, got %v", gotRedacted)
 	}
 
-	// 3. Already-completed unsend (successful DB query returning 0 parts) still acknowledges success.
-	if !portal.HandleMessageRevoke(*retractMsg) {
-		t.Fatal("expected HandleMessageRevoke with 0 stored parts to return true")
+	// 3. Replaying the explicit retraction through HandleiMessage after all mappings are gone
+	//    must still acknowledge success and issue no additional Matrix redactions.
+	portal.HandleiMessage(retractMsg)
+
+	recIM.mu.Lock()
+	thirdResults := append([]struct {
+		chatID    string
+		messageID string
+		success   bool
+	}(nil), recIM.results...)
+	recIM.mu.Unlock()
+	if len(thirdResults) != 3 || !thirdResults[2].success {
+		t.Fatalf("expected replayed HandleiMessage retraction with 0 stored parts to report success, got %+v", thirdResults)
+	}
+	mu.Lock()
+	afterThirdRedacts := len(redacted)
+	mu.Unlock()
+	if afterThirdRedacts != 2 {
+		t.Fatalf("expected no additional redactions on replayed completed unsend, got %d", afterThirdRedacts)
 	}
 
-	// 4. Unreadable DB (closed database) must fail HandleMessageRevoke so the unsend remains retryable.
+	// 4. Unreadable DB (closed database) must report failure through HandleiMessage so the unsend remains retryable.
 	_ = rawDB.Close()
 	if _, err := db.Message.GetAllByGUID(portal.GUID, "msg-photo-caption"); err == nil {
 		t.Fatal("expected GetAllByGUID to return an error when database is closed")
 	}
-	if portal.HandleMessageRevoke(*retractMsg) {
-		t.Fatal("expected HandleMessageRevoke to return false when DB read fails")
+	portal.HandleiMessage(retractMsg)
+
+	recIM.mu.Lock()
+	fourthResults := append([]struct {
+		chatID    string
+		messageID string
+		success   bool
+	}(nil), recIM.results...)
+	recIM.mu.Unlock()
+	if len(fourthResults) != 4 || fourthResults[3].success {
+		t.Fatalf("expected HandleiMessage retraction on closed DB to report failure, got %+v", fourthResults)
 	}
 	mu.Lock()
 	afterClosedRedacts := len(redacted)
