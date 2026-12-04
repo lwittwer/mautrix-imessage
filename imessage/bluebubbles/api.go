@@ -1213,7 +1213,7 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 			continue
 		}
 
-		downloadAttachments := !isRetracted && (!alreadySeen || bb.shouldDownloadEditAttachments(len(raw.Attachments)))
+		downloadAttachments := !isRetracted && (!alreadySeen || bb.shouldDownloadEditAttachments(countEffectiveAttachments(raw.Attachments)))
 		converted, convErr := bb.convertBBMessageToiMessageWithOptions(raw, downloadAttachments)
 		if convErr != nil {
 			bb.log.Warn().Err(convErr).Str("guid", raw.GUID).Str("chatGUID", chatID).Msg("Failed to convert catch-up message")
@@ -1856,7 +1856,7 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 	// Only download attachments when forwarding a genuine new edit that may re-upload
 	// a single combined attachment+caption; delivery/read/retract updates, suppressed
 	// echoes, and caption-only edits do not need media fetched to disk.
-	downloadAttachments := isNewEdit && !isRetracted && bb.shouldDownloadEditAttachments(len(data.Attachments))
+	downloadAttachments := isNewEdit && !isRetracted && bb.shouldDownloadEditAttachments(countEffectiveAttachments(data.Attachments))
 	message, err := bb.convertBBMessageToiMessageWithOptions(data, downloadAttachments)
 	if err != nil {
 		bb.log.Warn().Err(err).RawJSON("rawMessage", rawMessage).Str("event", "handleMessageUpdated").Msg("Failed to convert message data")
@@ -4007,6 +4007,16 @@ func isEmptyHiddenPluginPayload(attachment Attachment) bool {
 		strings.Contains(uti, "pluginpayloadattachment")
 }
 
+func countEffectiveAttachments(attachments []Attachment) int {
+	n := 0
+	for _, att := range attachments {
+		if !isEmptyHiddenPluginPayload(att) {
+			n++
+		}
+	}
+	return n
+}
+
 func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.Message, error) {
 	return bb.convertBBMessageToiMessageWithOptions(bbMessage, true)
 }
@@ -4103,16 +4113,16 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 	if len(bbMessage.Attachments) > 0 {
 		message.Attachments = make([]*imessage.Attachment, len(bbMessage.Attachments))
 		for i, bbAttachment := range bbMessage.Attachments {
+			if isEmptyHiddenPluginPayload(bbAttachment) {
+				// Leave a nil slot until rich-link substitute indices have been resolved.
+				continue
+			}
 			if !downloadAttachments {
 				message.Attachments[i] = &imessage.Attachment{
 					GUID:     bbAttachment.GUID,
 					FileName: bbAttachment.TransferName,
 					MimeType: bbAttachment.MimeType,
 				}
-				continue
-			}
-			if isEmptyHiddenPluginPayload(bbAttachment) {
-				// Leave a nil slot until rich-link substitute indices have been resolved.
 				continue
 			}
 			downloaded, err := bb.downloadAttachmentWithMetadata(bbAttachment.GUID, &bbAttachment)
@@ -4144,8 +4154,9 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 	}
 
 	// Rich-link processing above needs the original attachment indices. Only now
-	// remove the nil slots belonging to skipped empty plugin payloads.
-	if downloadAttachments && len(message.Attachments) > 0 {
+	// remove the nil slots belonging to skipped empty plugin payloads (in both
+	// download and metadata-only modes so edit attachment counts match delivery).
+	if len(message.Attachments) > 0 {
 		remaining := message.Attachments[:0]
 		for _, attachment := range message.Attachments {
 			if attachment != nil {

@@ -13,8 +13,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
@@ -59,7 +62,8 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 				Attachments: []Attachment{att},
 			}
 
-			// When downloadAttachments is false, no HTTP requests are made and metadata stays intact.
+			// When downloadAttachments is false, no HTTP requests are made and
+			// skipped empty plugin payloads are filtered consistently with delivery.
 			metaOnly, err := bb.convertBBMessageToiMessageWithOptions(raw, false)
 			if err != nil {
 				t.Fatal(err)
@@ -70,7 +74,11 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 				t.Fatalf("downloadAttachments=false generated requests: %v", requests)
 			}
 			mu.Unlock()
-			if len(metaOnly.Attachments) != 1 || metaOnly.Attachments[0].GUID != "test" {
+			if tc.skip {
+				if metaOnly.Attachments != nil {
+					t.Fatalf("downloadAttachments=false kept skipped payload: %#v", metaOnly.Attachments)
+				}
+			} else if len(metaOnly.Attachments) != 1 || metaOnly.Attachments[0].GUID != "test" {
 				t.Fatalf("downloadAttachments=false lost metadata: %+v", metaOnly.Attachments)
 			}
 
@@ -375,5 +383,124 @@ func TestLegacyDownloadAttachmentDoesNotFalseWarnOnInfoError(t *testing.T) {
 		if entry["level"] == "warn" {
 			t.Fatalf("legacy group-photo /info 404 should not log iCloud warning, got: %s", line)
 		}
+	}
+}
+
+type captionConfigBridge struct {
+	*fakeBridge
+	captionInMessage bool
+}
+
+func (b *captionConfigBridge) IsCaptionInMessage() bool {
+	return b.captionInMessage
+}
+
+func TestEditAttachmentFilteringConsistency(t *testing.T) {
+	emptyPayload := Attachment{
+		GUID:           "att-empty-plugin",
+		TransferName:   "empty.pluginPayloadAttachment",
+		HideAttachment: true,
+		TotalBytes:     0,
+	}
+	realPhoto := Attachment{
+		GUID:           "att-real-photo",
+		TransferName:   "photo.jpg",
+		MimeType:       "image/jpeg",
+		HideAttachment: false,
+		TotalBytes:     9,
+		TransferState:  5,
+	}
+
+	for _, captionInMessage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("captionInMessage=%v", captionInMessage), func(t *testing.T) {
+			var mu sync.Mutex
+			var requestedPaths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requestedPaths = append(requestedPaths, r.URL.Path)
+				mu.Unlock()
+				switch r.URL.Path {
+				case "/api/v1/attachment/" + realPhoto.GUID:
+					_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: realPhoto})
+				case "/api/v1/attachment/" + realPhoto.GUID + "/download":
+					_, _ = w.Write([]byte("photo-bin"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			fb := &captionConfigBridge{
+				fakeBridge:       newFakeBridge(srv.URL, "secret-pw"),
+				captionInMessage: captionInMessage,
+			}
+			api, err := NewBlueBubblesConnector(fb)
+			if err != nil {
+				t.Fatalf("NewBlueBubblesConnector failed: %v", err)
+			}
+			bb := api.(*blueBubbles)
+
+			baseMs := time.Now().Add(-time.Minute).UnixMilli()
+			editMsg := Message{
+				GUID:        "edit-msg-1",
+				DateCreated: baseMs,
+				DateEdited:  baseMs + 5000,
+				Text:        "edited caption",
+				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
+				Handle:      Handle{Address: "+15551234567", Service: "iMessage"},
+				Attachments: []Attachment{emptyPayload, realPhoto},
+			}
+			rawJSON, err := json.Marshal(editMsg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Delivery conversion and edit conversion must agree on the filtered attachment list.
+			delivered, err := bb.convertBBMessageToiMessage(editMsg)
+			if err != nil {
+				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
+			}
+			defer delivered.CleanupTempAttachments()
+			if len(delivered.Attachments) != 1 || delivered.Attachments[0].GUID != realPhoto.GUID {
+				t.Fatalf("expected 1 filtered attachment (%s) on delivery, got %+v", realPhoto.GUID, delivered.Attachments)
+			}
+			mu.Lock()
+			requestedPaths = nil
+			mu.Unlock()
+
+			if err := bb.handleMessageUpdated(rawJSON); err != nil {
+				t.Fatalf("handleMessageUpdated failed: %v", err)
+			}
+
+			var forwarded *imessage.Message
+			select {
+			case forwarded = <-bb.MessageChan():
+			default:
+				t.Fatal("expected edited message to be enqueued")
+			}
+			defer forwarded.CleanupTempAttachments()
+
+			if len(forwarded.Attachments) != 1 || forwarded.Attachments[0].GUID != realPhoto.GUID {
+				t.Fatalf("expected 1 filtered attachment (%s) on edit, got %+v", realPhoto.GUID, forwarded.Attachments)
+			}
+
+			mu.Lock()
+			paths := append([]string(nil), requestedPaths...)
+			mu.Unlock()
+			for _, p := range paths {
+				if strings.Contains(p, emptyPayload.GUID) {
+					t.Fatalf("empty hidden plugin payload must never be requested: %v", paths)
+				}
+			}
+			if captionInMessage {
+				if len(paths) != 2 || forwarded.Attachments[0].PathOnDisk == "" {
+					t.Fatalf("captionInMessage=true edit with 1 effective attachment must download it; paths=%v att=%+v", paths, forwarded.Attachments[0])
+				}
+			} else {
+				if len(paths) != 0 || forwarded.Attachments[0].PathOnDisk != "" {
+					t.Fatalf("captionInMessage=false edit must stay metadata-only; paths=%v att=%+v", paths, forwarded.Attachments[0])
+				}
+			}
+		})
 	}
 }
