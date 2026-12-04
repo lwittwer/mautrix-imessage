@@ -19,8 +19,10 @@ package imessage
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -227,6 +229,39 @@ type PlatformConfig struct {
 	BlueBubblesURL                  string `yaml:"bluebubbles_url"`
 	BlueBubblesPassword             string `yaml:"bluebubbles_password"`
 	BlueBubblesCustomEmojiReactions bool   `yaml:"bluebubbles_custom_emoji_reactions"`
+}
+
+func (pc *PlatformConfig) Validate() error {
+	if pc == nil {
+		return errors.New("imessage config is nil")
+	}
+	switch pc.Platform {
+	case "mac", "ios", "android", "mac-nosip":
+		return nil
+	case "bluebubbles":
+		rawURL := strings.TrimSpace(pc.BlueBubblesURL)
+		if rawURL == "" {
+			return errors.New("imessage.bluebubbles_url is required for platform bluebubbles")
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return fmt.Errorf("invalid imessage.bluebubbles_url: %w", err)
+		}
+		switch u.Scheme {
+		case "http", "https":
+		default:
+			return fmt.Errorf("imessage.bluebubbles_url must include an http:// or https:// scheme (got %q)", u.Scheme)
+		}
+		if u.Host == "" {
+			return errors.New("imessage.bluebubbles_url must include a host")
+		}
+		return nil
+	default:
+		if _, ok := Implementations[pc.Platform]; ok {
+			return nil
+		}
+		return fmt.Errorf("unsupported imessage.platform %q", pc.Platform)
+	}
 }
 
 func (pc *PlatformConfig) BridgeName() string {

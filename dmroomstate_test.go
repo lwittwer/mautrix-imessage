@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +11,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -207,5 +210,90 @@ func TestUpdateBridgeInfoReportsFailedStateWrites(t *testing.T) {
 		if portal.updateBridgeInfo() {
 			t.Fatalf("expected UpdateBridgeInfo to report failure when %s fails", failType)
 		}
+	}
+}
+
+func TestShouldSetDMRoomMetadata(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
+	cases := []struct {
+		name      string
+		guid      string
+		encrypted bool
+		mode      config.PrivateChatPortalMetaMode
+		want      bool
+	}{
+		{"dm encrypted never", "iMessage;-;+15550001", true, config.PrivateChatPortalMetaNever, false},
+		{"dm unencrypted never", "iMessage;-;+15550001", false, config.PrivateChatPortalMetaNever, false},
+		{"dm encrypted default", "iMessage;-;+15550001", true, config.PrivateChatPortalMetaDefault, true},
+		{"dm unencrypted default", "iMessage;-;+15550001", false, config.PrivateChatPortalMetaDefault, false},
+		{"dm unencrypted always", "iMessage;-;+15550001", false, config.PrivateChatPortalMetaAlways, true},
+		{"group never", "iMessage;+;chat123", true, config.PrivateChatPortalMetaNever, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			portal := newRoomStateTestPortal(t, fake, tc.guid)
+			portal.Encrypted = tc.encrypted
+			portal.bridge.Config.Bridge.PrivateChatPortalMeta = tc.mode
+			if got := portal.shouldSetDMRoomMetadata(); got != tc.want {
+				t.Fatalf("shouldSetDMRoomMetadata() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConvertIMAttachmentDeletesTempEvenWhenConfigFalse(t *testing.T) {
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true}}
+	portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
+	portal.bridge.Config.IMessage.DeleteMediaAfterUpload = false
+
+	tmpPath := filepath.Join(t.TempDir(), "bb-attachment-test.bin")
+	if err := os.WriteFile(tmpPath, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	att := &imessage.Attachment{
+		GUID:          "att-temp-1",
+		PathOnDisk:    tmpPath,
+		FileName:      "test.bin",
+		MimeType:      "application/octet-stream",
+		IsTemp:        true,
+		DownloadError: "stop-before-upload",
+	}
+	_, _, _ = portal.convertIMAttachment(&imessage.Message{GUID: "m1"}, att, portal.MainIntent())
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp attachment to be deleted even when delete_media_after_upload=false, stat err=%v", err)
+	}
+}
+
+func TestSetRoomAvatarEmptyURIEmitsEmptyStringNotNull(t *testing.T) {
+	// Clearing a room avatar with SetRoomAvatar(roomID, id.ContentURI{}) must
+	// serialize "url":"" rather than {"url":null} (which ContentURI.MarshalJSON
+	// emits when marshaling RoomAvatarEventContent via SendStateEvent).
+	fake := &fakeDirectChatsServer{validTokens: map[string]bool{"good-token": true, "app-token": true}}
+	portal := newRoomStateTestPortal(t, fake, "iMessage;-;+15550001")
+	if _, err := portal.bridge.Bot.SetRoomAvatar(portal.MXID, id.ContentURI{}); err != nil {
+		t.Fatalf("SetRoomAvatar failed: %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	var body json.RawMessage
+	for key, raw := range fake.stateBodies {
+		if strings.Contains(key, "/state/m.room.avatar/") {
+			body = raw
+			break
+		}
+	}
+	if len(body) == 0 {
+		t.Fatalf("expected m.room.avatar state PUT, got %v", fake.requests)
+	}
+	if strings.Contains(string(body), "null") {
+		t.Fatalf("expected empty string url rather than null in m.room.avatar payload, got %s", body)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	urlVal, ok := parsed["url"].(string)
+	if !ok || urlVal != "" {
+		t.Fatalf("expected string \"\" for url, got %s", body)
 	}
 }

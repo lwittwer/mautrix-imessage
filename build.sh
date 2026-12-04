@@ -95,3 +95,38 @@ if ! $portable && [[ -z ${NO_HEIF:-} && -f "$HEIF_PATH/libheif.1.dylib" ]]; then
 fi
 
 go build -tags "$build_tags" -ldflags "-X main.Tag=$(git describe --exact-match --tags 2>/dev/null) -X main.Commit=$(git rev-parse HEAD) -X 'main.BuildTime=$(date '+%b %_d %Y, %H:%M:%S')'" "$@"
+
+if $portable && [[ $host_os == Darwin ]]; then
+	out_bin="./mautrix-imessage"
+	args=("$@")
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		case "${args[$i]}" in
+			-o)
+				if ((i + 1 < ${#args[@]})); then
+					out_bin="${args[$((i + 1))]}"
+				fi
+				;;
+			-o=*)
+				out_bin="${args[$i]#-o=}"
+				;;
+		esac
+	done
+
+	if [[ -f "$out_bin" ]]; then
+		if [[ -n ${OLM_PREFIX:-} ]]; then
+			bad_libs=$(otool -L "$out_bin" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew/|/usr/local/)' || true)
+			if [[ -n "$bad_libs" ]]; then
+				echo "Portable build links non-system libraries:" >&2
+				echo "$bad_libs" >&2
+				exit 1
+			fi
+		fi
+		if [[ -n ${MACOSX_DEPLOYMENT_TARGET:-} ]]; then
+			minos=$(otool -l "$out_bin" | awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }')
+			if [[ -n "$minos" && "$(printf '%s\n%s\n' "$minos" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -n 1)" != "$MACOSX_DEPLOYMENT_TARGET" ]]; then
+				echo "Portable build minos ($minos) exceeds MACOSX_DEPLOYMENT_TARGET ($MACOSX_DEPLOYMENT_TARGET)" >&2
+				exit 1
+			fi
+		fi
+	fi
+fi

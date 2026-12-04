@@ -32,6 +32,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libolm-dev
 
+      - name: Check no untracked local agent notes committed
+        run: |
+          tracked="$(git ls-files AGENTS.md CLAUDE.local.md)"
+          if [ -n "$tracked" ]; then
+            echo "Local machine-specific notes must not be committed:"
+            echo "$tracked"
+            exit 1
+          fi
+
       - name: Check gofmt
         run: |
           unformatted="$(gofmt -l .)"

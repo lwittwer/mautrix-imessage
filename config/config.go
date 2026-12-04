@@ -44,3 +44,10 @@ type Config struct {
 		PeriodicResolve int    `yaml:"periodic_resolve"`
 	} `yaml:"hacky_startup_test"`
 }
+
+func (c *Config) Validate() error {
+	if err := c.Bridge.Validate(); err != nil {
+		return err
+	}
+	return c.IMessage.Validate()
+}

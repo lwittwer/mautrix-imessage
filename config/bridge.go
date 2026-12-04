@@ -18,6 +18,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 	"strings"
 	"text/template"
@@ -26,6 +27,23 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
+
+type PrivateChatPortalMetaMode string
+
+const (
+	PrivateChatPortalMetaDefault PrivateChatPortalMetaMode = "default"
+	PrivateChatPortalMetaAlways  PrivateChatPortalMetaMode = "always"
+	PrivateChatPortalMetaNever   PrivateChatPortalMetaMode = "never"
+)
+
+func (m PrivateChatPortalMetaMode) IsValid() bool {
+	switch m {
+	case "", PrivateChatPortalMetaDefault, PrivateChatPortalMetaAlways, PrivateChatPortalMetaNever:
+		return true
+	default:
+		return false
+	}
+}
 
 type DeferredConfig struct {
 	StartDaysAgo   int `yaml:"start_days_ago"`
@@ -80,13 +98,13 @@ type BridgeConfig struct {
 		MimeType   string   `yaml:"mime_type"`
 		Extension  string   `yaml:"extension"`
 	} `yaml:"convert_video"`
-	CommandPrefix          string `yaml:"command_prefix"`
-	ForceUniformDMSenders  bool   `yaml:"force_uniform_dm_senders"`
-	DisableSMSPortals      bool   `yaml:"disable_sms_portals"`
-	RerouteSMSGroupReplies bool   `yaml:"reroute_mms_group_replies"`
-	FederateRooms          bool   `yaml:"federate_rooms"`
-	CaptionInMessage       bool   `yaml:"caption_in_message"`
-	PrivateChatPortalMeta  string `yaml:"private_chat_portal_meta"`
+	CommandPrefix          string                    `yaml:"command_prefix"`
+	ForceUniformDMSenders  bool                      `yaml:"force_uniform_dm_senders"`
+	DisableSMSPortals      bool                      `yaml:"disable_sms_portals"`
+	RerouteSMSGroupReplies bool                      `yaml:"reroute_mms_group_replies"`
+	FederateRooms          bool                      `yaml:"federate_rooms"`
+	CaptionInMessage       bool                      `yaml:"caption_in_message"`
+	PrivateChatPortalMeta  PrivateChatPortalMetaMode `yaml:"private_chat_portal_meta"`
 
 	Encryption bridgeconfig.EncryptionConfig `yaml:"encryption"`
 
@@ -111,6 +129,9 @@ func (bc BridgeConfig) GetManagementRoomTexts() bridgeconfig.ManagementRoomTexts
 }
 
 func (bc BridgeConfig) Validate() error {
+	if !bc.PrivateChatPortalMeta.IsValid() {
+		return fmt.Errorf("invalid private_chat_portal_meta %q (must be default, always, or never)", bc.PrivateChatPortalMeta)
+	}
 	return nil
 }
 

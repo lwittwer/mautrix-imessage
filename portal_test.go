@@ -343,8 +343,9 @@ func TestUpdateAvatarCleansUpTempFile(t *testing.T) {
 	}
 
 	portal := &Portal{
-		Portal: &database.Portal{GUID: "iMessage;+;chat123"},
-		log:    log.DefaultLogger,
+		Portal:     &database.Portal{GUID: "iMessage;+;chat123"},
+		Identifier: imessage.ParseIdentifier("iMessage;+;chat123"),
+		log:        log.DefaultLogger,
 	}
 
 	// Set matching hash so UpdateAvatar returns early without calling UploadBytes,

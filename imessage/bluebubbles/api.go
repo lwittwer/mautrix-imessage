@@ -3565,6 +3565,9 @@ func (bb *blueBubbles) wsUrl() (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported bluebubbles_url scheme %q", u.Scheme)
 	}
+	if u.Host == "" {
+		return "", errors.New("invalid bluebubbles_url: missing host")
+	}
 
 	u.Path = bb.joinBasePath(u.Path, "socket.io/")
 
@@ -3586,6 +3589,14 @@ func (bb *blueBubbles) apiURL(path string, queryParams map[string]string) (strin
 	if err != nil {
 		bb.log.Error().Err(err).Msg("Error parsing BlueBubbles URL")
 		return "", fmt.Errorf("invalid bluebubbles_url: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("unsupported bluebubbles_url scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", errors.New("invalid bluebubbles_url: missing host")
 	}
 
 	u.Path = bb.joinBasePath(u.Path, path)
@@ -3620,6 +3631,7 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.cause }
+func (e *redactedError) Timeout() bool { return isTimeoutError(e.cause) }
 
 func isTimeoutError(err error) bool {
 	if err == nil {
@@ -4256,6 +4268,7 @@ func (bb *blueBubbles) downloadAttachment(guid string) (attachment *imessage.Att
 	closeErr := tempFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
+		copyErr = bb.sanitizeError(copyErr)
 		bb.log.Error().Err(copyErr).Msg("Error copying response body to temp file")
 		return nil, copyErr
 	}

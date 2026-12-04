@@ -280,6 +280,10 @@ func (br *IMBridge) Init() {
 	br.IPC.SetHandler("backfill-status", br.ipcBackfillStatus)
 
 	br.Log.Debugln("Initializing iMessage connector")
+	if err := br.Config.IMessage.Validate(); err != nil {
+		br.Log.Fatalln("Invalid iMessage connector configuration:", err)
+		os.Exit(14)
+	}
 	var err error
 	br.IM, err = imessage.NewAPI(br)
 	if err != nil {
