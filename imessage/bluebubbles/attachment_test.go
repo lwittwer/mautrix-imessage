@@ -110,6 +110,80 @@ func TestEmptyHiddenPluginPayloadDownloads(t *testing.T) {
 	}
 }
 
+func TestEmptyHiddenPluginPayloadJSONTotalBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rawJSON  string
+		wantSkip bool
+	}{
+		{
+			name:     "explicit zero totalBytes skips",
+			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"meta.pluginPayloadAttachment","totalBytes":0}`,
+			wantSkip: true,
+		},
+		{
+			name:     "positive totalBytes downloads",
+			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":12}`,
+			wantSkip: false,
+		},
+		{
+			name:     "missing totalBytes does not skip",
+			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment"}`,
+			wantSkip: false,
+		},
+		{
+			name:     "null totalBytes does not skip",
+			rawJSON:  `{"guid":"att-1","hideAttachment":true,"transferName":"hero.pluginPayloadAttachment","totalBytes":null}`,
+			wantSkip: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var att Attachment
+			if err := json.Unmarshal([]byte(tc.rawJSON), &att); err != nil {
+				t.Fatalf("json.Unmarshal failed: %v", err)
+			}
+			if got := isEmptyHiddenPluginPayload(att); got != tc.wantSkip {
+				t.Fatalf("isEmptyHiddenPluginPayload(%+v) = %v, want %v", att, got, tc.wantSkip)
+			}
+
+			var mu sync.Mutex
+			var requests []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests = append(requests, r.URL.Path)
+				mu.Unlock()
+				if strings.HasSuffix(r.URL.Path, "/download") {
+					_, _ = w.Write([]byte("preview-data"))
+				} else {
+					_ = json.NewEncoder(w).Encode(AttachmentResponse{Status: 200, Data: att})
+				}
+			}))
+			defer srv.Close()
+
+			bb, _ := newTestConnector(t, srv.URL)
+			msg, err := bb.convertBBMessageToiMessage(Message{
+				Chats:       []Chat{{GUID: "iMessage;-;+15551234567"}},
+				Attachments: []Attachment{att},
+			})
+			if err != nil {
+				t.Fatalf("convertBBMessageToiMessage failed: %v", err)
+			}
+			defer msg.CleanupTempAttachments()
+
+			mu.Lock()
+			gotReqs := len(requests)
+			mu.Unlock()
+			if tc.wantSkip {
+				if gotReqs != 0 || msg.Attachments != nil {
+					t.Fatalf("expected skipped attachment with 0 requests and nil attachments, got reqs=%d atts=%#v", gotReqs, msg.Attachments)
+				}
+			} else if gotReqs != 2 || len(msg.Attachments) != 1 || msg.Attachments[0].GUID != "att-1" {
+				t.Fatalf("expected attachment to be downloaded, got reqs=%d atts=%+v", gotReqs, msg.Attachments)
+			}
+		})
+	}
+}
+
 func TestSkippedPluginPayloadPreservesRichLinkIndicesAcrossPositions(t *testing.T) {
 	hero := makeTestPNG(t, 64, 32)
 	icon := makeTestPNG(t, 16, 16)
@@ -244,7 +318,8 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 		warn        bool
 		wantState   int
 	}{
-		{"source iCloud", 0, 5, "download", nil, true, 0},
+		{"stale source iCloud overridden by fresh info", 0, 5, "download", nil, false, 5},
+		{"both iCloud", 0, 0, "download", nil, true, 0},
 		{"info iCloud", 5, 0, "download", nil, true, 0},
 		{"ordinary HTTP failure", 5, 5, "download", nil, false, 5},
 		{"download deadline", 5, 5, "download", context.DeadlineExceeded, true, 5},
@@ -323,6 +398,7 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 				}
 
 				warnings := 0
+				innerErrors := 0
 				for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
 					if line == "" {
 						continue
@@ -338,10 +414,18 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 							!strings.Contains(entry["message"].(string), "not downloaded locally") {
 							t.Fatalf("unclear warning: %v", entry)
 						}
+					} else if entry["level"] == "error" && entry["guid"] == "failed" {
+						innerErrors++
 					}
 				}
 				if (warnings == 1) != tc.warn || warnings > 1 {
 					t.Fatalf("got %d warnings, want warning=%v; logs=%s", warnings, tc.warn, logs.String())
+				}
+				if tc.warn && innerErrors != 0 {
+					t.Fatalf("expected no duplicate inner error log when iCloud/timeout warning fired, got %d; logs=%s", innerErrors, logs.String())
+				}
+				if !tc.warn && innerErrors != 1 {
+					t.Fatalf("expected 1 inner error log when no iCloud/timeout warning fired, got %d; logs=%s", innerErrors, logs.String())
 				}
 			}
 		})

@@ -279,7 +279,7 @@ func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config, canConve
 		zlog.Warn().
 			Str("option", "imessage.bluebubbles_custom_emoji_reactions").
 			Bool("value", true).
-			Msg("bluebubbles_custom_emoji_reactions is enabled; BlueBubbles Server 1.9.12 only accepts the 6 classic tapbacks on /api/v1/message/react, so verify server support before relying on custom emoji reactions")
+			Msg("bluebubbles_custom_emoji_reactions is enabled; older BlueBubbles servers only accept the 6 classic tapbacks on /api/v1/message/react, so verify server support before relying on custom emoji reactions")
 	}
 	if cfg.BaseConfig != nil && cfg.Homeserver.Software == bridgeconfig.SoftwareHungry {
 		if cfg.Bridge.PrivateChatPortalMeta != config.PrivateChatPortalMetaNever {

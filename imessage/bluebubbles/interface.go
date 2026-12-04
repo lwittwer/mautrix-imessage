@@ -231,21 +231,47 @@ type Message struct {
 }
 
 type Attachment struct {
-	OriginalRowID  int    `json:"originalROWID,omitempty"`
-	GUID           string `json:"guid,omitempty"`
-	UTI            string `json:"uti,omitempty"`
-	MimeType       string `json:"mimeType,omitempty"`
-	TransferName   string `json:"transferName,omitempty"`
-	TotalBytes     int64  `json:"totalBytes,omitempty"`
-	TransferState  int    `json:"transferState,omitempty"`
-	IsOutgoing     bool   `json:"isOutgoing,omitempty"`
-	HideAttachment bool   `json:"hideAttachment,omitempty"`
-	IsSticker      bool   `json:"isSticker,omitempty"`
-	OriginalGUID   string `json:"originalGuid,omitempty"`
-	HasLivePhoto   bool   `json:"hasLivePhoto,omitempty"`
-	Height         int64  `json:"height,omitempty"`
-	Width          int64  `json:"width,omitempty"`
-	Metadata       any    `json:"metadata,omitempty"`
+	OriginalRowID     int    `json:"originalROWID,omitempty"`
+	GUID              string `json:"guid,omitempty"`
+	UTI               string `json:"uti,omitempty"`
+	MimeType          string `json:"mimeType,omitempty"`
+	TransferName      string `json:"transferName,omitempty"`
+	TotalBytes        int64  `json:"totalBytes"`
+	TransferState     int    `json:"transferState,omitempty"`
+	IsOutgoing        bool   `json:"isOutgoing,omitempty"`
+	HideAttachment    bool   `json:"hideAttachment,omitempty"`
+	IsSticker         bool   `json:"isSticker,omitempty"`
+	OriginalGUID      string `json:"originalGuid,omitempty"`
+	HasLivePhoto      bool   `json:"hasLivePhoto,omitempty"`
+	Height            int64  `json:"height,omitempty"`
+	Width             int64  `json:"width,omitempty"`
+	Metadata          any    `json:"metadata,omitempty"`
+	totalBytesMissing bool
+}
+
+func (a *Attachment) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	type alias Attachment
+	aux := struct {
+		*alias
+		TotalBytes *int64 `json:"totalBytes"`
+	}{
+		alias: (*alias)(a),
+	}
+	if err := json.Unmarshal(trimmed, &aux); err != nil {
+		return err
+	}
+	if aux.TotalBytes == nil {
+		a.TotalBytes = 0
+		a.totalBytesMissing = true
+	} else {
+		a.TotalBytes = *aux.TotalBytes
+		a.totalBytesMissing = false
+	}
+	return nil
 }
 
 type AttachmentResponse struct {

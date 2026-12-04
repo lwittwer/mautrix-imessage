@@ -3998,7 +3998,7 @@ func parseThreadOriginatorPart(part string) (int, error) {
 }
 
 func isEmptyHiddenPluginPayload(attachment Attachment) bool {
-	if !attachment.HideAttachment || attachment.TotalBytes != 0 {
+	if !attachment.HideAttachment || attachment.totalBytesMissing || attachment.TotalBytes != 0 {
 		return false
 	}
 	name := strings.ToLower(strings.TrimSpace(attachment.TransferName))
@@ -4269,6 +4269,8 @@ func (bb *blueBubbles) downloadAttachment(guid string) (*imessage.Attachment, er
 func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Attachment) (attachment *imessage.Attachment, err error) {
 	var attachmentResponse AttachmentResponse
 	infoReceived := false
+	localIOFailure := false
+	failureMsg := ""
 	defer func() {
 		if err == nil {
 			return
@@ -4280,17 +4282,27 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 			if fileName == "" {
 				fileName = metadata.TransferName
 			}
-			if !infoReceived || metadata.TransferState == 0 {
+			if !infoReceived {
 				transferState = metadata.TransferState
 			}
 		}
-		if isTimeoutError(err) || ((metadata != nil || infoReceived) && transferState == 0) {
+		timedOut := !localIOFailure && isTimeoutError(err)
+		iCloudState := !localIOFailure && (metadata != nil || infoReceived) && transferState == 0
+		if timedOut || iCloudState {
+			warnMsg := "Attachment download failed; file may be iCloud-only and not downloaded locally"
+			if timedOut {
+				warnMsg = "Attachment download timed out; file may be iCloud-only or not downloaded locally"
+			}
 			bb.log.Warn().
 				Err(err).
 				Str("attachmentGUID", guid).
 				Str("fileName", fileName).
 				Int("transferState", transferState).
-				Msg("Attachment download failed: file may only exist in iCloud and is not downloaded locally")
+				Msg(warnMsg)
+			return
+		}
+		if failureMsg != "" {
+			bb.log.Error().Err(err).Str("guid", guid).Msg(failureMsg)
 		}
 	}()
 
@@ -4298,7 +4310,7 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 
 	err = bb.apiGet(fmt.Sprintf("/api/v1/attachment/%s", guid), nil, &attachmentResponse)
 	if err != nil {
-		bb.log.Err(err).Str("guid", guid).Msg("Failed to get attachment from BlueBubbles")
+		failureMsg = "Failed to get attachment from BlueBubbles"
 		return nil, err
 	}
 	infoReceived = true
@@ -4311,27 +4323,27 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 
 	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, bb.sanitizeError(err)
+		return nil, err
 	}
 
 	response, err := bb.getHTTPClient(clientMedia).Do(req)
 	if err != nil {
-		err = bb.sanitizeError(err)
-		bb.log.Error().Err(err).Str("guid", guid).Msg("Error downloading attachment from BlueBubbles")
+		failureMsg = "Error downloading attachment from BlueBubbles"
 		return nil, err
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		bodySnippet, _ := io.ReadAll(io.LimitReader(response.Body, 256))
-		err = bb.sanitizeError(checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet))
-		bb.log.Error().Err(err).Str("guid", guid).Msg("BlueBubbles attachment download failed")
+		err = checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet)
+		failureMsg = "BlueBubbles attachment download failed"
 		return nil, err
 	}
 
 	tempFile, err := os.CreateTemp(os.TempDir(), "bb-attachment-*")
 	if err != nil {
-		bb.log.Error().Err(err).Msg("Error creating temp file")
+		localIOFailure = true
+		failureMsg = "Error creating temp file"
 		return nil, err
 	}
 	tempPath := tempFile.Name()
@@ -4340,13 +4352,13 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 	closeErr := tempFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
-		err = bb.sanitizeError(copyErr)
-		bb.log.Error().Err(err).Msg("Error copying response body to temp file")
-		return nil, err
+		failureMsg = "Error copying response body to temp file"
+		return nil, copyErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(tempPath)
-		bb.log.Error().Err(closeErr).Msg("Error closing temp file")
+		localIOFailure = true
+		failureMsg = "Error closing temp file"
 		return nil, closeErr
 	}
 
