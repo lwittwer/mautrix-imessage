@@ -264,6 +264,43 @@ func (br *IMBridge) ensureConnection() {
 	}
 }
 
+func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config, canConvertHEIF bool) {
+	if zlog == nil || cfg == nil {
+		return
+	}
+	if cfg.Bridge.ConvertHEIF && !canConvertHEIF {
+		zlog.Warn().
+			Str("option", "bridge.convert_heif").
+			Bool("value", true).
+			Bool("libheif_built", false).
+			Msg("convert_heif is enabled, but this binary was built without libheif; HEIC/HEIF images will be sent unconverted")
+	}
+	if cfg.IMessage.Platform == "bluebubbles" && cfg.IMessage.BlueBubblesCustomEmojiReactions {
+		zlog.Warn().
+			Str("option", "imessage.bluebubbles_custom_emoji_reactions").
+			Bool("value", true).
+			Msg("bluebubbles_custom_emoji_reactions is enabled; BlueBubbles Server 1.9.12 only accepts the 6 classic tapbacks on /api/v1/message/react, so verify server support before relying on custom emoji reactions")
+	}
+	if cfg.BaseConfig != nil && cfg.Homeserver.Software == bridgeconfig.SoftwareHungry {
+		if cfg.Bridge.PrivateChatPortalMeta != config.PrivateChatPortalMetaNever {
+			zlog.Warn().
+				Str("option", "bridge.private_chat_portal_meta").
+				Str("value", string(cfg.Bridge.PrivateChatPortalMeta)).
+				Str("recommended", string(config.PrivateChatPortalMetaNever)).
+				Str("homeserver_software", string(cfg.Homeserver.Software)).
+				Msg("private_chat_portal_meta is not set to never on hungryserv; setting m.room.name or m.room.avatar on DM rooms causes Beeper to display them as group chats")
+		}
+		if cfg.Bridge.SyncDirectChatList {
+			zlog.Warn().
+				Str("option", "bridge.sync_direct_chat_list").
+				Bool("value", true).
+				Bool("recommended", false).
+				Str("homeserver_software", string(cfg.Homeserver.Software)).
+				Msg("sync_direct_chat_list is enabled on hungryserv; hungryserv rejects double-puppet m.direct PUT requests with M_UNKNOWN_TOKEN")
+		}
+	}
+}
+
 func (br *IMBridge) Init() {
 	br.DB = database.New(br.Bridge.DB, br.Log.Sub("Database"))
 
@@ -284,6 +321,7 @@ func (br *IMBridge) Init() {
 		br.Log.Fatalln("Invalid iMessage connector configuration:", err)
 		os.Exit(14)
 	}
+	logStartupConfigWarnings(br.ZLog, br.Config, CanConvertHEIF)
 	var err error
 	br.IM, err = imessage.NewAPI(br)
 	if err != nil {

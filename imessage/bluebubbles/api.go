@@ -3997,6 +3997,16 @@ func parseThreadOriginatorPart(part string) (int, error) {
 	return strconv.Atoi(parts[0])
 }
 
+func isEmptyHiddenPluginPayload(attachment Attachment) bool {
+	if !attachment.HideAttachment || attachment.TotalBytes != 0 {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(attachment.TransferName))
+	uti := strings.ToLower(strings.TrimSpace(attachment.UTI))
+	return strings.HasSuffix(name, ".pluginpayloadattachment") ||
+		strings.Contains(uti, "pluginpayloadattachment")
+}
+
 func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.Message, error) {
 	return bb.convertBBMessageToiMessageWithOptions(bbMessage, true)
 }
@@ -4101,7 +4111,11 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 				}
 				continue
 			}
-			downloaded, err := bb.downloadAttachment(bbAttachment.GUID)
+			if isEmptyHiddenPluginPayload(bbAttachment) {
+				// Leave a nil slot until rich-link substitute indices have been resolved.
+				continue
+			}
+			downloaded, err := bb.downloadAttachmentWithMetadata(bbAttachment.GUID, &bbAttachment)
 			if err != nil {
 				bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 				message.Attachments[i] = &imessage.Attachment{
@@ -4127,6 +4141,22 @@ func (bb *blueBubbles) convertBBMessageToiMessageWithOptions(bbMessage Message, 
 
 	if parsedRL := parseRichLinkPayload(bbMessage); parsedRL != nil {
 		bb.applyRichLinkAttachments(bbMessage, parsedRL, &message)
+	}
+
+	// Rich-link processing above needs the original attachment indices. Only now
+	// remove the nil slots belonging to skipped empty plugin payloads.
+	if downloadAttachments && len(message.Attachments) > 0 {
+		remaining := message.Attachments[:0]
+		for _, attachment := range message.Attachments {
+			if attachment != nil {
+				remaining = append(remaining, attachment)
+			}
+		}
+		if len(remaining) == 0 {
+			message.Attachments = nil
+		} else {
+			message.Attachments = remaining
+		}
 	}
 
 	message.ThreadID = bbMessage.Chats[0].GroupID
@@ -4221,15 +4251,46 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) (*imessage.ChatI
 	return chatInfo, nil
 }
 
-func (bb *blueBubbles) downloadAttachment(guid string) (attachment *imessage.Attachment, err error) {
+func (bb *blueBubbles) downloadAttachment(guid string) (*imessage.Attachment, error) {
+	return bb.downloadAttachmentWithMetadata(guid, nil)
+}
+
+func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Attachment) (attachment *imessage.Attachment, err error) {
+	var attachmentResponse AttachmentResponse
+	infoReceived := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		err = bb.sanitizeError(err)
+		fileName := attachmentResponse.Data.TransferName
+		transferState := attachmentResponse.Data.TransferState
+		if metadata != nil {
+			if fileName == "" {
+				fileName = metadata.TransferName
+			}
+			if !infoReceived || metadata.TransferState == 0 {
+				transferState = metadata.TransferState
+			}
+		}
+		if isTimeoutError(err) || ((metadata != nil || infoReceived) && transferState == 0) {
+			bb.log.Warn().
+				Err(err).
+				Str("attachmentGUID", guid).
+				Str("fileName", fileName).
+				Int("transferState", transferState).
+				Msg("Attachment download failed: file may only exist in iCloud and is not downloaded locally")
+		}
+	}()
+
 	bb.log.Trace().Str("guid", guid).Msg("downloadAttachment")
 
-	var attachmentResponse AttachmentResponse
 	err = bb.apiGet(fmt.Sprintf("/api/v1/attachment/%s", guid), nil, &attachmentResponse)
 	if err != nil {
 		bb.log.Err(err).Str("guid", guid).Msg("Failed to get attachment from BlueBubbles")
 		return nil, err
 	}
+	infoReceived = true
 
 	downloadPath := fmt.Sprintf("/api/v1/attachment/%s/download", guid)
 	reqURL, err := bb.apiURL(downloadPath, nil)
@@ -4268,9 +4329,9 @@ func (bb *blueBubbles) downloadAttachment(guid string) (attachment *imessage.Att
 	closeErr := tempFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
-		copyErr = bb.sanitizeError(copyErr)
-		bb.log.Error().Err(copyErr).Msg("Error copying response body to temp file")
-		return nil, copyErr
+		err = bb.sanitizeError(copyErr)
+		bb.log.Error().Err(err).Msg("Error copying response body to temp file")
+		return nil, err
 	}
 	if closeErr != nil {
 		_ = os.Remove(tempPath)

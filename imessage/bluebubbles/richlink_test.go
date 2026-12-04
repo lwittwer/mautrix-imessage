@@ -697,8 +697,8 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			PayloadData:     payload,
 			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
-				{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment", HideAttachment: true},
-				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, Width: 640, Height: 360},
+				{GUID: "att-icon", TransferName: "icon.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(iconBytes))},
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes)), Width: 640, Height: 360},
 			},
 		}
 
@@ -753,7 +753,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			PayloadData:     payload,
 			Chats:           []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
-				{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", HideAttachment: true},
+				{GUID: "att-plist", TransferName: "meta.pluginPayloadAttachment", HideAttachment: true, TotalBytes: 1},
 				{GUID: "att-hero", TransferName: "preview.bin", HideAttachment: true},
 				{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain", HideAttachment: false},
 			},
@@ -808,7 +808,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
-				{GUID: "att-fail", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true},
+				{GUID: "att-fail", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: 1},
 			},
 		}
 
@@ -839,7 +839,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
-				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true},
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))},
 			},
 		}
 
@@ -867,7 +867,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
-				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true},
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))},
 			},
 		}
 
@@ -908,7 +908,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			Chats: []Chat{{GUID: "iMessage;-;+15551234567"}},
 			Attachments: []Attachment{
 				{GUID: "att-visible", TransferName: "notes.txt", MimeType: "text/plain", HideAttachment: false},
-				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true},
+				{GUID: "att-hero", TransferName: "hero.pluginPayloadAttachment", HideAttachment: true, TotalBytes: int64(len(heroBytes))},
 			},
 		}
 
