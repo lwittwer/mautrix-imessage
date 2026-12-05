@@ -63,6 +63,7 @@ const (
 	defaultContactRefreshInterval = 1 * time.Hour
 	defaultPendingEditTTL         = 60 * time.Second
 	defaultPendingGroupActionTTL  = 60 * time.Second
+	defaultGroupPhotoCacheTTL     = 10 * time.Second
 	defaultCatchUpExtraMargin     = 30 * time.Second
 	defaultEditRetractLookback    = 20 * time.Minute
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
@@ -90,6 +91,13 @@ type pendingEdit struct {
 
 type pendingGroupName struct {
 	name      string
+	expiresAt time.Time
+}
+
+// groupPhotoCacheEntry remembers a chat's groupPhotoGuid ("" when absent) from
+// GetChatInfo so the GetGroupAvatar call that follows doesn't refetch the chat.
+type groupPhotoCacheEntry struct {
+	guid      string
 	expiresAt time.Time
 }
 
@@ -158,6 +166,9 @@ type blueBubbles struct {
 	retractionTombstoneTTL time.Duration
 	pendingEdits           map[string]pendingEdit
 	pendingGroupNames      map[string]pendingGroupName
+
+	groupPhotoLock sync.Mutex
+	groupPhotos    map[string]groupPhotoCacheEntry
 
 	httpClient      *http.Client
 	probeHTTPClient *http.Client
@@ -234,6 +245,7 @@ func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
 		inflightOps:            make(map[string][]inflightMessageOp),
 		pendingEdits:           make(map[string]pendingEdit),
 		pendingGroupNames:      make(map[string]pendingGroupName),
+		groupPhotos:            make(map[string]groupPhotoCacheEntry),
 
 		httpClient:      &http.Client{Timeout: defaultHTTPTimeout},
 		probeHTTPClient: &http.Client{Timeout: defaultProbeHTTPTimeout},
@@ -2607,6 +2619,7 @@ func (bb *blueBubbles) GetChatInfo(chatID, threadID string) (*imessage.ChatInfo,
 		bb.log.Error().Err(err).Str("chatID", chatID).Str("threadID", threadID).Msg("Failed to fetch chat info")
 		return nil, err
 	}
+	bb.rememberGroupPhoto(chatID, chatGroupPhotoGUID(chatResponse.Data))
 
 	chatInfo, err := bb.convertBBChatToiMessageChat(*chatResponse.Data)
 	if err != nil {
@@ -2617,33 +2630,91 @@ func (bb *blueBubbles) GetChatInfo(chatID, threadID string) (*imessage.ChatInfo,
 	return chatInfo, nil
 }
 
+func chatGroupPhotoGUID(chat *Chat) string {
+	if len(chat.Properties) < 1 || chat.Properties[0].GroupPhotoGUID == nil {
+		return ""
+	}
+	return *chat.Properties[0].GroupPhotoGUID
+}
+
+func (bb *blueBubbles) rememberGroupPhoto(chatID, guid string) {
+	now := time.Now()
+	bb.groupPhotoLock.Lock()
+	defer bb.groupPhotoLock.Unlock()
+	if bb.groupPhotos == nil {
+		bb.groupPhotos = make(map[string]groupPhotoCacheEntry)
+	}
+	for k, v := range bb.groupPhotos {
+		if now.After(v.expiresAt) {
+			delete(bb.groupPhotos, k)
+		}
+	}
+	bb.groupPhotos[chatID] = groupPhotoCacheEntry{
+		guid:      guid,
+		expiresAt: now.Add(defaultGroupPhotoCacheTTL),
+	}
+}
+
+func (bb *blueBubbles) consumeGroupPhoto(chatID string) (string, bool) {
+	now := time.Now()
+	bb.groupPhotoLock.Lock()
+	defer bb.groupPhotoLock.Unlock()
+	p, ok := bb.groupPhotos[chatID]
+	if !ok {
+		return "", false
+	}
+	delete(bb.groupPhotos, chatID)
+	if now.After(p.expiresAt) {
+		return "", false
+	}
+	return p.guid, true
+}
+
 func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.Attachment, error) {
 	bb.log.Trace().Str("chatID", chatID).Msg("GetGroupAvatar")
 
-	chatResponse, err := bb.getChatInfo(chatID)
-	if err != nil {
-		bb.log.Error().Err(err).Str("chatID", chatID).Msg("Failed to fetch chat info")
-		return nil, err
+	photoGUID, ok := bb.consumeGroupPhoto(chatID)
+	if !ok {
+		chatResponse, err := bb.getChatInfo(chatID)
+		if err != nil {
+			bb.log.Error().Err(err).Str("chatID", chatID).Msg("Failed to fetch chat info")
+			return nil, err
+		}
+		photoGUID = chatGroupPhotoGUID(chatResponse.Data)
 	}
 
-	if chatResponse.Data.Properties == nil ||
-		len(chatResponse.Data.Properties) < 1 {
+	if photoGUID == "" {
 		return nil, nil
 	}
 
-	properties := chatResponse.Data.Properties[0]
-
-	if properties.GroupPhotoGUID == nil {
-		return nil, nil
-	}
-
-	attachment, err := bb.downloadAttachment(*properties.GroupPhotoGUID)
+	attachment, err := bb.downloadGroupPhoto(photoGUID)
 	if err != nil {
 		bb.log.Error().Err(err).Str("chatID", chatID).Msg("Failed to download group avatar")
 		return nil, err
 	}
 
 	return attachment, nil
+}
+
+// downloadGroupPhoto fetches a group photo without the attachment metadata
+// request: callers don't use the file name, and BlueBubbles reports no MIME
+// type for GroupPhotoImage attachments, so it is sniffed from the bytes.
+func (bb *blueBubbles) downloadGroupPhoto(guid string) (*imessage.Attachment, error) {
+	tempPath, failureMsg, _, err := bb.downloadAttachmentFile(guid)
+	if err != nil {
+		err = bb.sanitizeError(err)
+		if failureMsg != "" {
+			bb.log.Error().Err(err).Str("guid", guid).Msg(failureMsg)
+		}
+		return nil, err
+	}
+
+	return &imessage.Attachment{
+		GUID:       guid,
+		PathOnDisk: tempPath,
+		FileName:   "GroupPhotoImage",
+		IsTemp:     true,
+	}, nil
 }
 
 // These functions all provide "channels" to allow concurrent processing in the bridge
@@ -4266,6 +4337,53 @@ func (bb *blueBubbles) downloadAttachment(guid string) (*imessage.Attachment, er
 	return bb.downloadAttachmentWithMetadata(guid, nil)
 }
 
+// downloadAttachmentFile downloads an attachment's bytes into a temp file and
+// returns its path. It doesn't log: on error, failureMsg describes the failed
+// step and localIOFailure reports whether it was a local file error.
+func (bb *blueBubbles) downloadAttachmentFile(guid string) (tempPath, failureMsg string, localIOFailure bool, err error) {
+	downloadPath := fmt.Sprintf("/api/v1/attachment/%s/download", guid)
+	reqURL, err := bb.apiURL(downloadPath, nil)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	response, err := bb.getHTTPClient(clientMedia).Do(req)
+	if err != nil {
+		return "", "Error downloading attachment from BlueBubbles", false, err
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		bodySnippet, _ := io.ReadAll(io.LimitReader(response.Body, 256))
+		err = checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet)
+		return "", "BlueBubbles attachment download failed", false, err
+	}
+
+	tempFile, err := os.CreateTemp(os.TempDir(), "bb-attachment-*")
+	if err != nil {
+		return "", "Error creating temp file", true, err
+	}
+	tempPath = tempFile.Name()
+
+	_, copyErr := io.Copy(tempFile, response.Body)
+	closeErr := tempFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(tempPath)
+		return "", "Error copying response body to temp file", false, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tempPath)
+		return "", "Error closing temp file", true, closeErr
+	}
+
+	return tempPath, "", false, nil
+}
+
 func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Attachment) (attachment *imessage.Attachment, err error) {
 	var attachmentResponse AttachmentResponse
 	infoReceived := false
@@ -4315,53 +4433,10 @@ func (bb *blueBubbles) downloadAttachmentWithMetadata(guid string, metadata *Att
 	}
 	infoReceived = true
 
-	downloadPath := fmt.Sprintf("/api/v1/attachment/%s/download", guid)
-	reqURL, err := bb.apiURL(downloadPath, nil)
+	tempPath, failureMsg, localIOFailure, err := bb.downloadAttachmentFile(guid)
 	if err != nil {
 		return nil, err
 	}
-
-	req, err := http.NewRequestWithContext(bb.context(), http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	response, err := bb.getHTTPClient(clientMedia).Do(req)
-	if err != nil {
-		failureMsg = "Error downloading attachment from BlueBubbles"
-		return nil, err
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		bodySnippet, _ := io.ReadAll(io.LimitReader(response.Body, 256))
-		err = checkHTTPStatus(http.MethodGet, downloadPath, response, bodySnippet)
-		failureMsg = "BlueBubbles attachment download failed"
-		return nil, err
-	}
-
-	tempFile, err := os.CreateTemp(os.TempDir(), "bb-attachment-*")
-	if err != nil {
-		localIOFailure = true
-		failureMsg = "Error creating temp file"
-		return nil, err
-	}
-	tempPath := tempFile.Name()
-
-	_, copyErr := io.Copy(tempFile, response.Body)
-	closeErr := tempFile.Close()
-	if copyErr != nil {
-		_ = os.Remove(tempPath)
-		failureMsg = "Error copying response body to temp file"
-		return nil, copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tempPath)
-		localIOFailure = true
-		failureMsg = "Error closing temp file"
-		return nil, closeErr
-	}
-
 	return &imessage.Attachment{
 		GUID:       guid,
 		PathOnDisk: tempPath,
