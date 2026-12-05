@@ -2121,7 +2121,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 
 	// Only convert when sending to iMessage. SMS/RCS users probably don't want CAF.
 	if portal.effectiveService() == "iMessage" && isMSC3245Voice && strings.HasPrefix(mimeType, "audio/") {
-		filePath, err = ffmpeg.ConvertPath(context.TODO(), filePath, ".caf", []string{}, []string{"-c:a", "libopus"}, false)
+		filePath, err = convertVoiceMemoToCAF(context.TODO(), filePath)
 		mimeType = "audio/x-caf"
 		isVoiceMemo = true
 		filename = filepath.Base(filePath)

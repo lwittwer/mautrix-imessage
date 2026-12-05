@@ -6,9 +6,34 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"strings"
 	"time"
+
+	"go.mau.fi/util/ffmpeg"
 )
+
+// convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
+// format iMessage uses for audio messages, and returns the new file's path.
+//
+// FFmpeg 8.1 and newer refuse to mux Opus into CAF, so where macOS's afconvert
+// is available, ffmpeg only decodes to WAV and afconvert writes the CAF.
+func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error) {
+	if _, err := exec.LookPath("afconvert"); err != nil {
+		return ffmpeg.ConvertPath(ctx, inputPath, ".caf", []string{}, []string{"-c:a", "libopus"}, false)
+	}
+	wavPath, err := ffmpeg.ConvertPath(ctx, inputPath, ".wav", []string{}, []string{}, false)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(wavPath)
+	cafPath := strings.TrimSuffix(wavPath, ".wav") + ".caf"
+	if out, err := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", wavPath, cafPath).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	return cafPath, nil
+}
 
 const (
 	voiceAnalysisSampleRate = 8000
