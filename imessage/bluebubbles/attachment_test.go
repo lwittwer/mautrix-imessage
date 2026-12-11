@@ -307,10 +307,10 @@ func TestAttachmentDownloadFailureWarnings(t *testing.T) {
 }
 
 func TestLegacyDownloadAttachmentDoesNotFalseWarnOnInfoError(t *testing.T) {
-	// Legacy callers like GetGroupAvatar call downloadAttachment(guid) without
-	// source Attachment metadata. When /api/v1/attachment/{guid} fails with an
-	// ordinary non-timeout HTTP error, TransferState is unknown and must not be
-	// reported as an iCloud-only attachment.
+	// Callers without source Attachment metadata pass nil to downloadAttachment.
+	// When /api/v1/attachment/{guid} fails with an ordinary non-timeout HTTP
+	// error, TransferState is unknown and must not be reported as an iCloud-only
+	// attachment.
 	bb, _ := newTestConnector(t)
 	var logs bytes.Buffer
 	bb.log = zerolog.New(&logs)

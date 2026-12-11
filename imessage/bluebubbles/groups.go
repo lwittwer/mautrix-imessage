@@ -42,21 +42,27 @@ func chatPhotoGUID(chat *Chat) string {
 }
 
 func (bb *blueBubbles) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
+	bb.groupPhotoLock.Lock()
+	seq := bb.groupPhotoSeq
+	bb.groupPhotoLock.Unlock()
+
 	chat, err := bb.getChat(chatID)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now()
 	bb.groupPhotoLock.Lock()
-	if bb.groupPhotos == nil {
-		bb.groupPhotos = make(map[string]groupPhoto)
-	}
-	for id, p := range bb.groupPhotos {
-		if now.After(p.expires) {
-			delete(bb.groupPhotos, id)
+	if bb.groupPhotoSeq == seq {
+		if bb.groupPhotos == nil {
+			bb.groupPhotos = make(map[string]groupPhoto)
 		}
+		for id, p := range bb.groupPhotos {
+			if now.After(p.expires) {
+				delete(bb.groupPhotos, id)
+			}
+		}
+		bb.groupPhotos[chatID] = groupPhoto{chatPhotoGUID(chat), now.Add(groupPhotoTTL)}
 	}
-	bb.groupPhotos[chatID] = groupPhoto{chatPhotoGUID(chat), now.Add(groupPhotoTTL)}
 	bb.groupPhotoLock.Unlock()
 	return bb.convertBBChatToiMessageChat(*chat), nil
 }
@@ -78,7 +84,9 @@ func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.LocalFile, error
 	if p.guid == "" {
 		return nil, nil
 	}
-	// The avatar never reads the file name or MIME type, so skip the info request.
+	// Skip the attachment info request: UpdateAvatar doesn't use the file name,
+	// and sniffs the downloaded bytes' MIME type instead of trusting the
+	// original metadata (e.g. HEIC when BlueBubbles downloads JPEG).
 	return bb.downloadAttachmentData(p.guid, nil, nil)
 }
 
@@ -263,28 +271,30 @@ func (bb *blueBubbles) SetGroupAvatar(chatID, filename string, data []byte) erro
 	if filename == "" {
 		filename = "avatar.jpg"
 	}
-	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("set group avatar", chatID, apiRequest{
+	err := bb.groupAdmin("set group avatar", chatID, apiRequest{
 		method: http.MethodPost,
 		path:   "/icon",
 		client: clientMedia,
 		send:   true,
 		body:   form{fileKey: "icon", fileName: filename, file: data},
-	}))
+	})
+	bb.forgetGroupPhoto(chatID)
+	return err
 }
 
 func (bb *blueBubbles) RemoveGroupAvatar(chatID string) error {
-	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"}))
+	err := bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"})
+	bb.forgetGroupPhoto(chatID)
+	return err
 }
 
-// forgetGroupPhoto drops the photo GetChatInfo saw for chatID once a change
-// to it succeeded (err is nil), so GetGroupAvatar fetches the chat again.
-func (bb *blueBubbles) forgetGroupPhoto(chatID string, err error) error {
-	if err == nil {
-		bb.groupPhotoLock.Lock()
-		delete(bb.groupPhotos, chatID)
-		bb.groupPhotoLock.Unlock()
-	}
-	return err
+// forgetGroupPhoto invalidates any cached groupPhotoGuid for chatID and bumps
+// groupPhotoSeq so an in-flight GetChatInfo cannot publish a pre-change photo.
+func (bb *blueBubbles) forgetGroupPhoto(chatID string) {
+	bb.groupPhotoLock.Lock()
+	bb.groupPhotoSeq++
+	delete(bb.groupPhotos, chatID)
+	bb.groupPhotoLock.Unlock()
 }
 
 func (bb *blueBubbles) LeaveGroup(chatID string) error {

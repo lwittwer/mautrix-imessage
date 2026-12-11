@@ -173,6 +173,9 @@ func (bb *blueBubbles) emitReceiptOrDelivery(raw Message) {
 }
 
 func (bb *blueBubbles) handleNewMessage(data Message) error {
+	if data.ItemType == itemTypeAvatar && len(data.Chats) > 0 && data.Chats[0].GUID != "" {
+		bb.forgetGroupPhoto(data.Chats[0].GUID)
+	}
 	if data.ItemType == itemTypeName && len(data.Chats) > 0 &&
 		bb.echoes.consume("rename:"+data.Chats[0].GUID, data.GroupTitle) {
 		bb.log.Debug().Str("chatGUID", data.Chats[0].GUID).Str("groupTitle", data.GroupTitle).Msg("Suppressing echo of Matrix-initiated group rename")

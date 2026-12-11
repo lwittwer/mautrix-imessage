@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.mau.fi/mautrix-imessage/imessage"
@@ -131,7 +134,7 @@ func TestResolveIdentifier(t *testing.T) {
 
 // Group sync calls GetChatInfo and then GetGroupAvatar for the same chat. The
 // avatar reuses the chat just fetched and downloads the photo without the
-// attachment info request, whose file name and MIME type it never used (#23).
+// attachment info request (UpdateAvatar sniffs the downloaded file's MIME type) (#23).
 func TestGroupAvatarReusesChatInfo(t *testing.T) {
 	t.Parallel()
 	photo := "group-photo-1"
@@ -150,6 +153,7 @@ func TestGroupAvatarReusesChatInfo(t *testing.T) {
 	if err != nil || avatar == nil {
 		t.Fatalf("expected the group photo, got %+v, %v", avatar, err)
 	}
+	t.Cleanup(avatar.Remove)
 	if data, err := os.ReadFile(avatar.Path); err != nil || string(data) != "\x89PNG\r\n\x1a\nimage" {
 		t.Fatalf("unexpected avatar data %q, %v", data, err)
 	}
@@ -164,16 +168,19 @@ func TestGroupAvatarReusesChatInfo(t *testing.T) {
 	}
 
 	// Without a recent GetChatInfo, the avatar fetches the chat itself.
-	if avatar, err := bb.GetGroupAvatar(group); err != nil || avatar == nil {
+	avatar, err = bb.GetGroupAvatar(group)
+	if err != nil || avatar == nil {
 		t.Fatalf("expected the group photo, got %+v, %v", avatar, err)
 	}
+	t.Cleanup(avatar.Remove)
 	if n := f.count("GET", "/api/v1/chat/"); n != 3 {
 		t.Errorf("expected a fresh chat request, got %d chat requests", n)
 	}
 }
 
-// Setting or removing the group photo drops the photo a GetChatInfo just
-// before it saw, so group sync doesn't write the old photo back to Matrix.
+// Setting, removing, or receiving a group photo change drops the photo a
+// GetChatInfo just before it saw, so group sync doesn't write an old photo back
+// to Matrix or miss a new one.
 func TestGroupAvatarChangeDropsCachedPhoto(t *testing.T) {
 	t.Parallel()
 	oldPhoto, newPhoto := "group-photo-old", "group-photo-new"
@@ -183,12 +190,54 @@ func TestGroupAvatarChangeDropsCachedPhoto(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		before, after *string
-		change        func(bb *blueBubbles) error
+		wantErr       bool
+		setup         func(f *fakeBB)
+		change        func(t *testing.T, bb *blueBubbles) error
 	}{
-		{"set", nil, &newPhoto, func(bb *blueBubbles) error {
-			return bb.SetGroupAvatar(group, "group.png", []byte("png-data"))
-		}},
-		{"remove", &oldPhoto, nil, func(bb *blueBubbles) error { return bb.RemoveGroupAvatar(group) }},
+		{
+			name:   "set",
+			before: nil,
+			after:  &newPhoto,
+			change: func(_ *testing.T, bb *blueBubbles) error {
+				return bb.SetGroupAvatar(group, "group.png", []byte("png-data"))
+			},
+		},
+		{
+			name:    "set error still drops cache",
+			before:  &oldPhoto,
+			after:   &newPhoto,
+			wantErr: true,
+			setup: func(f *fakeBB) {
+				f.on("POST /api/v1/chat/"+group+"/icon", fail(http.StatusInternalServerError, "timed out after apply"))
+			},
+			change: func(_ *testing.T, bb *blueBubbles) error {
+				return bb.SetGroupAvatar(group, "group.png", []byte("png-data"))
+			},
+		},
+		{
+			name:   "remove",
+			before: &oldPhoto,
+			after:  nil,
+			change: func(_ *testing.T, bb *blueBubbles) error {
+				return bb.RemoveGroupAvatar(group)
+			},
+		},
+		{
+			name:   "live incoming avatar change",
+			before: &oldPhoto,
+			after:  &newPhoto,
+			change: func(t *testing.T, bb *blueBubbles) error {
+				t.Helper()
+				evt := json.RawMessage(`{"guid":"av-1","itemType":3,"groupActionType":1,"dateCreated":1700000000000,"chats":[{"guid":"` + group + `"}],"attachments":[{"guid":"` + newPhoto + `","transferName":"avatar.jpg","mimeType":"image/jpeg"}]}`)
+				if err := bb.handleEvent(NewMessage, evt); err != nil {
+					return err
+				}
+				if msg, ok := recvMessage(bb, nil); ok {
+					t.Cleanup(func() { imessage.RemoveTempFiles(msg) })
+				}
+				return nil
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -198,19 +247,179 @@ func TestGroupAvatarChangeDropsCachedPhoto(t *testing.T) {
 			f.on("DELETE /api/v1/chat/"+group+"/icon", reply(nil))
 			f.addAttachment(Attachment{GUID: oldPhoto}, []byte("old"))
 			f.addAttachment(Attachment{GUID: newPhoto}, []byte("new"))
+			if tc.setup != nil {
+				tc.setup(f)
+			}
 			bb, _ := f.connector()
 			bb.usingPrivateAPI.Store(true)
 
 			if _, err := bb.GetChatInfo(group); err != nil {
 				t.Fatal(err)
 			}
-			if err := tc.change(bb); err != nil {
+			err := tc.change(t, bb)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected change error, got nil")
+			} else if !tc.wantErr && err != nil {
 				t.Fatal(err)
 			}
 			f.on("GET /api/v1/chat/"+group, chatWith(tc.after))
 			avatar, err := bb.GetGroupAvatar(group)
+			if avatar != nil {
+				t.Cleanup(avatar.Remove)
+			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.after == nil {
+				if avatar != nil {
+					t.Fatalf("expected no avatar after removal, got %+v", avatar)
+				}
+				return
+			}
+			if avatar == nil {
+				t.Fatal("expected the new photo, got none")
+			}
+			if data, err := os.ReadFile(avatar.Path); err != nil || string(data) != "new" {
+				t.Fatalf("expected the new photo, got %q, %v", data, err)
+			}
+		})
+	}
+}
+
+// An in-flight GetChatInfo whose response body finishes after a concurrent
+// group avatar change (set, remove, or live incoming event) must not
+// repopulate the cache with the pre-change photo.
+func TestGroupAvatarInFlightChatInfoDoesNotRestoreStaleCache(t *testing.T) {
+	t.Parallel()
+	oldPhoto, newPhoto := "group-photo-old", "group-photo-new"
+	for _, tc := range []struct {
+		name          string
+		before, after *string
+		change        func(t *testing.T, bb *blueBubbles) error
+	}{
+		{
+			name:   "set",
+			before: nil,
+			after:  &newPhoto,
+			change: func(_ *testing.T, bb *blueBubbles) error {
+				return bb.SetGroupAvatar(group, "group.png", []byte("png-data"))
+			},
+		},
+		{
+			name:   "remove",
+			before: &oldPhoto,
+			after:  nil,
+			change: func(_ *testing.T, bb *blueBubbles) error {
+				return bb.RemoveGroupAvatar(group)
+			},
+		},
+		{
+			name:   "live incoming avatar change",
+			before: &oldPhoto,
+			after:  &newPhoto,
+			change: func(t *testing.T, bb *blueBubbles) error {
+				t.Helper()
+				evt := json.RawMessage(`{"guid":"av-2","itemType":3,"groupActionType":1,"dateCreated":1700000000000,"chats":[{"guid":"` + group + `"}],"attachments":[{"guid":"` + newPhoto + `","transferName":"avatar.jpg","mimeType":"image/jpeg"}]}`)
+				if err := bb.handleEvent(NewMessage, evt); err != nil {
+					return err
+				}
+				if msg, ok := recvMessage(bb, nil); ok {
+					t.Cleanup(func() { imessage.RemoveTempFiles(msg) })
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			headersFlushed := make(chan struct{})
+			releaseBody := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseBody) }) }
+
+			writeJSON := func(w http.ResponseWriter, v any) {
+				if err := json.NewEncoder(w).Encode(v); err != nil {
+					t.Errorf("encode response: %v", err)
+				}
+			}
+			writeBytes := func(w http.ResponseWriter, b []byte) {
+				if _, err := w.Write(b); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}
+
+			var chatGets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/chat/"+group:
+					n := chatGets.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					photo := tc.after
+					if n == 1 {
+						photo = tc.before
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+						close(headersFlushed)
+						<-releaseBody
+					}
+					writeJSON(w, map[string]any{
+						"status": 200,
+						"data":   Chat{GUID: group, Properties: []ChatProperties{{GroupPhotoGUID: photo}}},
+					})
+				case (r.Method == http.MethodPost || r.Method == http.MethodDelete) && r.URL.Path == "/api/v1/chat/"+group+"/icon":
+					w.Header().Set("Content-Type", "application/json")
+					writeBytes(w, []byte(`{"status":200}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/attachment/"+newPhoto:
+					w.Header().Set("Content-Type", "application/json")
+					writeJSON(w, map[string]any{
+						"status": 200,
+						"data":   Attachment{GUID: newPhoto, TransferName: "avatar.jpg", MimeType: "image/jpeg"},
+					})
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/attachment/"+newPhoto+"/download":
+					writeBytes(w, []byte("new"))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/attachment/"+oldPhoto+"/download":
+					writeBytes(w, []byte("old"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			// Register Close before release so LIFO cleanup unblocks the handler before closing srv.
+			t.Cleanup(srv.Close)
+			t.Cleanup(release)
+
+			bb := New(newFakeBridge(srv.URL, "secret-pw")).(*blueBubbles)
+			bb.usingPrivateAPI.Store(true)
+
+			infoErr := make(chan error, 1)
+			go func() {
+				_, err := bb.GetChatInfo(group)
+				infoErr <- err
+			}()
+
+			select {
+			case <-headersFlushed:
+			case err := <-infoErr:
+				t.Fatalf("GetChatInfo finished before flushing headers: %v", err)
+			}
+			if err := tc.change(t, bb); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if err := <-infoErr; err != nil {
+				t.Fatal(err)
+			}
+
+			avatar, err := bb.GetGroupAvatar(group)
+			if avatar != nil {
+				t.Cleanup(avatar.Remove)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := chatGets.Load(); got != 2 {
+				t.Fatalf("expected GetGroupAvatar to refetch the chat, got %d chat requests", got)
 			}
 			if tc.after == nil {
 				if avatar != nil {
