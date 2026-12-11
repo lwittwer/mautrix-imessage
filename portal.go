@@ -2510,8 +2510,25 @@ func parseEventContent(evt *event.Event) error {
 	return evt.Content.ParseRaw(evt.Type)
 }
 
+// getTargetMessage finds the stored part that ref (a reply or tapback target)
+// points at. If that part isn't stored but the message's last stored part is
+// lower, the part was folded into it when bridging (e.g. a caption merged into
+// its attachment by caption_in_message, or a hidden attachment dropped), so
+// that part is the target. It never falls forward to a higher part.
+func (portal *Portal) getTargetMessage(ref imessage.PartRef) *database.Message {
+	message := portal.bridge.DB.Message.GetByGUID(portal.GUID, ref.GUID, ref.Part)
+	if message != nil || ref.Part <= 0 {
+		return message
+	}
+	if last := portal.bridge.DB.Message.GetLastByGUID(portal.GUID, ref.GUID); last != nil && last.Part < ref.Part {
+		portal.log.Debugfln("Target %s.%d isn't stored, using its last part %d", ref.GUID, ref.Part, last.Part)
+		return last
+	}
+	return nil
+}
+
 func (portal *Portal) GetReplyEvent(replyTo imessage.PartRef) (id.EventID, *event.Event) {
-	message := portal.bridge.DB.Message.GetByGUID(portal.GUID, replyTo.GUID, replyTo.Part)
+	message := portal.getTargetMessage(replyTo)
 	if message != nil {
 		evt, err := portal.MainIntent().GetEvent(portal.MXID, message.MXID)
 		if err != nil {
@@ -2565,11 +2582,17 @@ func (portal *Portal) convertContent(guid string, msg *imessage.MessageContent, 
 }
 
 func (portal *Portal) convertiMessage(msg *imessage.Text, intent *appservice.IntentAPI) []*ConvertedMessage {
+	return portal.convertiMessageReplyingTo(msg, msg.ReplyTo, intent)
+}
+
+// convertiMessageReplyingTo is convertiMessage with the reply target replyTo
+// in place of msg.ReplyTo, so callers can resolve it without changing msg.
+func (portal *Portal) convertiMessageReplyingTo(msg *imessage.Text, replyTo *imessage.PartRef, intent *appservice.IntentAPI) []*ConvertedMessage {
 	parts := portal.convertContent(msg.GUID, &msg.MessageContent, msg.IsAudioMessage, intent)
-	if msg.ReplyTo == nil {
+	if replyTo == nil {
 		return parts
 	}
-	replyToMXID, replyToEvt := portal.GetReplyEvent(*msg.ReplyTo)
+	replyToMXID, replyToEvt := portal.GetReplyEvent(*replyTo)
 	if replyToMXID == "" {
 		return parts
 	}
@@ -2850,7 +2873,7 @@ func (portal *Portal) handleIMGroupChange(msg *imessage.MessageHeader, apply fun
 
 func (portal *Portal) HandleiMessageTapback(msg *imessage.Tapback) {
 	portal.log.Debugln("Starting handling of iMessage tapback", msg.GUID, "to", msg.Target.GUID)
-	target := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Target.GUID, msg.Target.Part)
+	target := portal.getTargetMessage(msg.Target)
 	if target == nil {
 		portal.log.Debugfln("Unknown tapback target %s.%d", msg.Target.GUID, msg.Target.Part)
 		return

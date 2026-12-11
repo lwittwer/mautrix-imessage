@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -14,6 +15,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -194,6 +196,50 @@ func TestReplyFallbackQuotesTarget(t *testing.T) {
 			}
 			if !strings.Contains(content.Body, tc.wantBody) || !strings.Contains(content.FormattedBody, "<mx-reply>") {
 				t.Errorf("expected a quoted fallback, got %q / %q", content.Body, content.FormattedBody)
+			}
+		})
+	}
+}
+
+// A reply resolves to the stored part it targets. A missing part falls back
+// to the message's last stored part only if that's lower, as when a caption
+// was merged into its attachment by caption_in_message.
+func TestReplyTargetPartFallback(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		hungry bool
+		stored []int
+		target imessage.PartRef
+		want   func(*Portal) id.EventID
+	}{
+		{name: "caption folded into part 0", stored: []int{0}, target: imessage.PartRef{GUID: "msg", Part: 1},
+			want: func(*Portal) id.EventID { return "$msg.0" }},
+		{name: "exact part wins", stored: []int{0, 1}, target: imessage.PartRef{GUID: "msg", Part: 1},
+			want: func(*Portal) id.EventID { return "$msg.1" }},
+		{name: "missing part 0 doesn't fall forward", stored: []int{1}, target: imessage.PartRef{GUID: "msg"},
+			want: func(*Portal) id.EventID { return "" }},
+		{name: "missing middle part doesn't fall forward", stored: []int{0, 2}, target: imessage.PartRef{GUID: "msg", Part: 1},
+			want: func(*Portal) id.EventID { return "" }},
+		{name: "unknown message on hungryserv", hungry: true, target: imessage.PartRef{GUID: "msg", Part: 1},
+			want: func(p *Portal) id.EventID { return p.deterministicEventID("msg", 1) }},
+		{name: "folded part on hungryserv", hungry: true, stored: []int{0}, target: imessage.PartRef{GUID: "msg", Part: 1},
+			want: func(*Portal) id.EventID { return "$msg.0" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var opts []func(*config.Config)
+			if tc.hungry {
+				opts = append(opts, withHungryBatchSend)
+			}
+			br, _, _ := newTestBridge(t, opts...)
+			portal := seedPortal(t, br, "iMessage;+;chat-parts", room)
+			for _, part := range tc.stored {
+				seedMessage(br, portal, "msg", part, id.EventID(fmt.Sprintf("$msg.%d", part)))
+			}
+			if got, _ := portal.GetReplyEvent(tc.target); got != tc.want(portal) {
+				t.Fatalf("got reply target %q, want %q", got, tc.want(portal))
 			}
 		})
 	}

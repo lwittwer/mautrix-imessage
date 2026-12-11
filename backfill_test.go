@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -438,5 +439,206 @@ func TestBatchSendBackfillReadState(t *testing.T) {
 				t.Fatalf("mark_read_by = %v (present %v), want present %v", mark, marked, tc.wantMark)
 			}
 		})
+	}
+}
+
+// partTapback is r.tapback targeting part of target.
+func (r *tapbackRoom) partTapback(guid, target string, part int, offset time.Duration, typ imessage.TapbackType, remove bool) *imessage.Tapback {
+	tb := r.tapback(guid, target, offset, typ, remove)
+	tb.Target.Part = part
+	return tb
+}
+
+// Tapbacks on the caption bubble of a photo whose caption was merged into the
+// photo's event (only part 0 stored) land on that event. Before, they were
+// dropped as "Unknown tapback target".
+func TestTapbackOnFoldedPart(t *testing.T) {
+	t.Parallel()
+	r := newTapbackRoom(t)
+	r.portal.HandleiMessageTapback(r.partTapback("love-1", "target-1", 1, time.Second, imessage.TapbackLove, false))
+	evts := r.hs.events(room, "m.reaction")
+	if len(evts) != 1 || evts[0].JSON()["m.relates_to"].(map[string]any)["event_id"] != "$target-1" {
+		t.Fatalf("expected one reaction to $target-1, got %d", len(evts))
+	}
+	if tb := r.stored("target-1"); tb == nil || tb.GUID != "love-1" || tb.MessagePart != 0 || tb.MXID != evts[0].ID {
+		t.Fatalf("expected the tapback stored on part 0, got %+v", tb)
+	}
+
+	r.portal.HandleiMessageTapback(r.partTapback("love-2", "target-1", 1, 2*time.Second, imessage.TapbackLove, true))
+	if !slices.Equal(r.redactions(), []string{string(evts[0].ID)}) || r.stored("target-1") != nil {
+		t.Fatalf("expected the removal to redact and forget the tapback, got redactions %v and %+v", r.redactions(), r.stored("target-1"))
+	}
+}
+
+// Tapbacks from one sender on both bubbles of a folded photo+caption collapse
+// onto its one event in a backfill batch: the last one wins, without a
+// duplicate reaction or a tapback primary key collision. That holds whether
+// the target was stored before the batch or is in it.
+func TestBackfillTapbacksCollapseOnFoldedPart(t *testing.T) {
+	t.Parallel()
+	for _, inBatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("target in batch %v", inBatch), func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, func(cfg *config.Config) { cfg.Bridge.CaptionInMessage = true })
+			target := "target-1"
+			var batch []imessage.Message
+			if inBatch {
+				target = "photo-1"
+				batch = append(batch, &imessage.Text{
+					MessageHeader: imessage.MessageHeader{GUID: target, ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+					MessageContent: imessage.MessageContent{Body: "caption", Attachments: []imessage.Attachment{
+						&imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)}}},
+				})
+			}
+			batch = append(batch,
+				r.partTapback("love-1", target, 0, 10*time.Second, imessage.TapbackLove, false),
+				r.partTapback("like-1", target, 1, 20*time.Second, imessage.TapbackLike, false))
+			r.backfill(batch...)
+
+			if got := r.reactions(); !slices.Equal(got, []string{like}) {
+				t.Fatalf("expected only the last tapback bridged, got %v", got)
+			}
+			if tb := r.stored(target); tb == nil || tb.GUID != "like-1" || tb.MXID != r.reactionIDs()[0] {
+				t.Fatalf("expected the last tapback stored on part 0, got %+v", tb)
+			}
+			if tb := r.br.DB.Tapback.GetByGUID(r.portal.GUID, target, 1, friendID.String()); tb != nil {
+				t.Fatalf("expected nothing stored on part 1, got %+v", tb)
+			}
+		})
+	}
+}
+
+// Adding on one bubble and removing on the other bubble of a folded
+// photo+caption in the same backfill batch must not emit or store the removed
+// reaction, whether the photo was already stored or arrives in the same batch.
+func TestBackfillTapbackRemovalAcrossFoldedParts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		inBatch    bool
+		addPart    int
+		removePart int
+	}{
+		{"in batch add 0 remove 1", true, 0, 1},
+		{"in batch add 1 remove 0", true, 1, 0},
+		{"stored add 0 remove 1", false, 0, 1},
+		{"stored add 1 remove 0", false, 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t, func(cfg *config.Config) { cfg.Bridge.CaptionInMessage = true })
+			target := "target-1"
+			var batch []imessage.Message
+			if tc.inBatch {
+				target = "photo-1"
+				batch = append(batch, &imessage.Text{
+					MessageHeader: imessage.MessageHeader{GUID: target, ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+					MessageContent: imessage.MessageContent{Body: "caption", Attachments: []imessage.Attachment{
+						&imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)}}},
+				})
+			}
+			batch = append(batch,
+				r.partTapback("love-add", target, tc.addPart, 10*time.Second, imessage.TapbackLove, false),
+				r.partTapback("love-rem", target, tc.removePart, 20*time.Second, imessage.TapbackLove, true))
+			r.backfill(batch...)
+
+			if got := r.reactions(); len(got) != 0 {
+				t.Fatalf("expected no reaction emitted, got %v", got)
+			}
+			if tb := r.stored(target); tb != nil {
+				t.Fatalf("expected no tapback stored on part 0, got %+v", tb)
+			}
+			if tb := r.br.DB.Tapback.GetByGUID(r.portal.GUID, target, 1, friendID.String()); tb != nil {
+				t.Fatalf("expected no tapback stored on part 1, got %+v", tb)
+			}
+		})
+	}
+}
+
+// A replayed tapback on a folded part retries the redactions pending for the
+// part it landed on.
+func TestBackfillDuplicateTapbackRetriesResolvedPart(t *testing.T) {
+	t.Parallel()
+	r := newTapbackRoom(t)
+	tb := r.partTapback("love-1", "target-1", 1, 10*time.Second, imessage.TapbackLove, false)
+	r.backfill(tb)
+	if r.stored("target-1") == nil {
+		t.Fatal("expected the tapback stored on part 0")
+	}
+	r.portal.setPendingTapbackRedactions(r.key("target-1"), []pendingTapbackRedaction{{EventID: "$stale"}})
+	r.backfill(tb)
+	if !slices.Equal(r.redactions(), []string{"$stale"}) || len(r.portal.getPendingTapbackRedactions(r.key("target-1"))) != 0 {
+		t.Fatalf("expected the pending redaction retried, got redactions %v", r.redactions())
+	}
+	if n := len(r.reactions()); n != 1 {
+		t.Fatalf("expected the replay not to bridge again, got %d reactions", n)
+	}
+}
+
+// A backfilled reply to the caption bubble of a photo earlier in the same
+// batch replies to the event the caption went into: the photo's with
+// caption_in_message, the caption's own without. On hungryserv that's a
+// deterministic event ID in batch_send.
+func TestBackfillReplyToPartInBatch(t *testing.T) {
+	t.Parallel()
+	for _, hungry := range []bool{false, true} {
+		for _, caption := range []bool{true, false} {
+			t.Run(fmt.Sprintf("hungry %v caption_in_message %v", hungry, caption), func(t *testing.T) {
+				t.Parallel()
+				r := newTapbackRoom(t, func(cfg *config.Config) {
+					cfg.Bridge.CaptionInMessage = caption
+					if hungry {
+						withHungryBatchSend(cfg)
+					}
+				})
+				if hungry {
+					enableBatchSend(r.br)
+				}
+				reply := &imessage.Text{
+					MessageHeader:  imessage.MessageHeader{GUID: "reply-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(2 * time.Second)},
+					MessageContent: imessage.MessageContent{Body: "nice"},
+					ReplyTo:        &imessage.PartRef{GUID: "photo-1", Part: 1},
+				}
+				r.backfill(&imessage.Text{
+					MessageHeader: imessage.MessageHeader{GUID: "photo-1", ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(time.Second)},
+					MessageContent: imessage.MessageContent{Body: "caption", Attachments: []imessage.Attachment{
+						&imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)}}},
+				}, reply)
+
+				wantPart := 1
+				if caption {
+					wantPart = 0
+				}
+				target := r.br.DB.Message.GetByGUID(r.portal.GUID, "photo-1", wantPart)
+				if target == nil {
+					t.Fatalf("expected photo-1 stored with part %d", wantPart)
+				}
+				if hungry && target.MXID != r.portal.deterministicEventID("photo-1", wantPart) {
+					t.Fatalf("expected a deterministic ID for photo-1.%d, got %s", wantPart, target.MXID)
+				}
+				replyRow := r.br.DB.Message.GetByGUID(r.portal.GUID, "reply-1", 0)
+				if replyRow == nil {
+					t.Fatal("expected the reply stored")
+				}
+				var evt *hsEvent
+				for _, e := range r.hs.events(room, "m.room.message") {
+					if e.ID == replyRow.MXID {
+						evt = e
+					}
+				}
+				if evt == nil {
+					t.Fatalf("expected the reply %s in the room", replyRow.MXID)
+				}
+				rel, _ := evt.JSON()["m.relates_to"].(map[string]any)
+				inReplyTo, _ := rel["m.in_reply_to"].(map[string]any)
+				if inReplyTo["event_id"] != string(target.MXID) {
+					t.Fatalf("expected a reply to %s, got %v", target.MXID, rel)
+				}
+				if reply.ReplyTo.Part != 1 {
+					t.Fatalf("expected the reply's target left alone, got part %d", reply.ReplyTo.Part)
+				}
+			})
+		}
 	}
 }
