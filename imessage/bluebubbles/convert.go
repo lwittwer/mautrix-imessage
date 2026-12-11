@@ -377,6 +377,12 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 	if metadata != nil && (metadata.Width == 0 || metadata.Height == 0) {
 		metadata.Width, metadata.Height = info.Data.Width, info.Data.Height
 	}
+	return bb.downloadAttachmentData(guid, metadata, &info.Data)
+}
+
+// downloadAttachmentData downloads attachment guid to a temp file. info, when
+// known, supplies its file name and MIME type.
+func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
 	// The download skips bbRequestLock: a large file mustn't hold up sends.
 	resp, err := bb.open(apiRequest{
 		method:   http.MethodGet,
@@ -386,7 +392,7 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 		quiet:    true,
 	})
 	if err != nil {
-		return nil, bb.downloadFailed(guid, metadata, &info.Data, err, "BlueBubbles attachment download failed")
+		return nil, bb.downloadFailed(guid, metadata, info, err, "BlueBubbles attachment download failed")
 	}
 	defer resp.Body.Close()
 
@@ -401,17 +407,17 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 		bb.removeTempFile(tempFile.Name())
 	}
 	if copyErr != nil {
-		return nil, bb.downloadFailed(guid, metadata, &info.Data, copyErr, "Error copying response body to temp file")
+		return nil, bb.downloadFailed(guid, metadata, info, copyErr, "Error copying response body to temp file")
 	}
 	if closeErr != nil {
 		bb.log.Error().Err(closeErr).Str("guid", guid).Msg("Error closing temp file")
 		return nil, closeErr
 	}
-	return &imessage.LocalFile{
-		Path:     tempFile.Name(),
-		FileName: info.Data.TransferName,
-		MimeType: info.Data.MimeType,
-	}, nil
+	file := &imessage.LocalFile{Path: tempFile.Name()}
+	if info != nil {
+		file.FileName, file.MimeType = info.TransferName, info.MimeType
+	}
+	return file, nil
 }
 
 // downloadFailed sanitizes err and logs it. A timeout or transfer state 0

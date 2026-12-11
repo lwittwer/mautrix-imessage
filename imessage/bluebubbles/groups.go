@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -25,23 +26,60 @@ func (bb *blueBubbles) getChat(chatID string) (*Chat, error) {
 	return res.Data, nil
 }
 
+// groupPhotoTTL bounds how long GetGroupAvatar trusts the photo GetChatInfo saw.
+const groupPhotoTTL = 10 * time.Second
+
+type groupPhoto struct {
+	guid    string
+	expires time.Time
+}
+
+func chatPhotoGUID(chat *Chat) string {
+	if len(chat.Properties) < 1 || chat.Properties[0].GroupPhotoGUID == nil {
+		return ""
+	}
+	return *chat.Properties[0].GroupPhotoGUID
+}
+
 func (bb *blueBubbles) GetChatInfo(chatID string) (*imessage.ChatInfo, error) {
 	chat, err := bb.getChat(chatID)
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
+	bb.groupPhotoLock.Lock()
+	if bb.groupPhotos == nil {
+		bb.groupPhotos = make(map[string]groupPhoto)
+	}
+	for id, p := range bb.groupPhotos {
+		if now.After(p.expires) {
+			delete(bb.groupPhotos, id)
+		}
+	}
+	bb.groupPhotos[chatID] = groupPhoto{chatPhotoGUID(chat), now.Add(groupPhotoTTL)}
+	bb.groupPhotoLock.Unlock()
 	return bb.convertBBChatToiMessageChat(*chat), nil
 }
 
+// GetGroupAvatar uses the photo from a GetChatInfo call just before it, as in
+// group sync, instead of fetching the chat again (#23).
 func (bb *blueBubbles) GetGroupAvatar(chatID string) (*imessage.LocalFile, error) {
-	chat, err := bb.getChat(chatID)
-	if err != nil {
-		return nil, err
+	bb.groupPhotoLock.Lock()
+	p, ok := bb.groupPhotos[chatID]
+	delete(bb.groupPhotos, chatID)
+	bb.groupPhotoLock.Unlock()
+	if !ok || time.Now().After(p.expires) {
+		chat, err := bb.getChat(chatID)
+		if err != nil {
+			return nil, err
+		}
+		p.guid = chatPhotoGUID(chat)
 	}
-	if len(chat.Properties) < 1 || chat.Properties[0].GroupPhotoGUID == nil {
+	if p.guid == "" {
 		return nil, nil
 	}
-	return bb.downloadAttachment(*chat.Properties[0].GroupPhotoGUID, nil)
+	// The avatar never reads the file name or MIME type, so skip the info request.
+	return bb.downloadAttachmentData(p.guid, nil, nil)
 }
 
 func isCarrierGroupService(service string) bool {
@@ -225,17 +263,28 @@ func (bb *blueBubbles) SetGroupAvatar(chatID, filename string, data []byte) erro
 	if filename == "" {
 		filename = "avatar.jpg"
 	}
-	return bb.groupAdmin("set group avatar", chatID, apiRequest{
+	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("set group avatar", chatID, apiRequest{
 		method: http.MethodPost,
 		path:   "/icon",
 		client: clientMedia,
 		send:   true,
 		body:   form{fileKey: "icon", fileName: filename, file: data},
-	})
+	}))
 }
 
 func (bb *blueBubbles) RemoveGroupAvatar(chatID string) error {
-	return bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"})
+	return bb.forgetGroupPhoto(chatID, bb.groupAdmin("remove group avatar", chatID, apiRequest{method: http.MethodDelete, path: "/icon"}))
+}
+
+// forgetGroupPhoto drops the photo GetChatInfo saw for chatID once a change
+// to it succeeded (err is nil), so GetGroupAvatar fetches the chat again.
+func (bb *blueBubbles) forgetGroupPhoto(chatID string, err error) error {
+	if err == nil {
+		bb.groupPhotoLock.Lock()
+		delete(bb.groupPhotos, chatID)
+		bb.groupPhotoLock.Unlock()
+	}
+	return err
 }
 
 func (bb *blueBubbles) LeaveGroup(chatID string) error {

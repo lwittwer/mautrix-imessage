@@ -90,6 +90,11 @@ type blueBubbles struct {
 
 	services serviceCache
 
+	// groupPhotos holds each chat's groupPhotoGuid ("" when it has none) from
+	// GetChatInfo for the GetGroupAvatar call that follows it.
+	groupPhotoLock sync.Mutex
+	groupPhotos    map[string]groupPhoto
+
 	reconnectBaseDelay time.Duration
 	reconnectMaxDelay  time.Duration
 
