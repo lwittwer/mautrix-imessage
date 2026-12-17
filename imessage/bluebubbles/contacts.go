@@ -2,7 +2,6 @@ package bluebubbles
 
 import (
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -152,20 +151,41 @@ func (bb *blueBubbles) SearchContactList(input string) ([]*imessage.Contact, err
 	return matchedContacts, nil
 }
 
-func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact, err error) {
+func (bb *blueBubbles) GetContactInfo(identifier string) (*imessage.Contact, error) {
 	bb.log.Trace().Str("identifier", identifier).Msg("GetContactInfo")
 
 	contact := bb.matchHandleToContact(identifier)
 
 	bb.log.Trace().Str("identifier", identifier).Bool("matched", contact != nil).Msg("GetContactInfo: lookup result")
 
-	if contact != nil {
-		resp = bb.convertBBContactToiMessageContact(contact)
-		return resp, nil
+	if contact == nil {
+		// No saved contact is an ordinary result (short codes, unsaved
+		// numbers), not an error. Businesses are named after their chat.
+		return bb.businessContact(identifier), nil
 	}
-	err = errors.New("no contacts found for address")
-	bb.log.Debug().Err(err).Str("identifier", identifier).Msg("No contacts matched address, aborting contact retrieval")
-	return nil, err
+	return bb.convertBBContactToiMessageContact(contact), nil
+}
+
+// businessContact names a business after its DM chat. RCS Business Messaging
+// agents (…@rbm.goog) and Apple Messages for Business (urn:biz:…) are never
+// saved contacts, but their chat carries the business's name.
+func (bb *blueBubbles) businessContact(identifier string) *imessage.Contact {
+	var services []string
+	switch lower := strings.ToLower(identifier); {
+	case strings.HasSuffix(lower, "@rbm.goog"):
+		services = []string{"RCS"}
+	case strings.HasPrefix(lower, "urn:biz:"):
+		services = []string{"iMessage", "SMS"}
+	}
+	for _, service := range services {
+		// A missing chat is expected, so this is a quiet probe like
+		// lookupExistingAnyChat.
+		res, err := call[*Chat](bb, apiRequest{method: http.MethodGet, path: "/api/v1/chat/" + service + ";-;" + identifier, client: clientProbe, unlocked: true, quiet: true})
+		if err == nil && res.Data != nil && res.Data.DisplayName != "" {
+			return &imessage.Contact{Nickname: res.Data.DisplayName}
+		}
+	}
+	return nil
 }
 
 func (bb *blueBubbles) GetContactList() (resp []*imessage.Contact, err error) {

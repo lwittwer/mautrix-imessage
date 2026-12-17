@@ -64,6 +64,7 @@ type API interface {
 	// GetGroupAvatar returns nil if the group has no avatar.
 	GetGroupAvatar(chatID string) (*LocalFile, error)
 
+	// GetContactInfo returns nil without an error if no contact matches.
 	GetContactInfo(identifier string) (*Contact, error)
 	GetContactList() ([]*Contact, error)
 	SearchContactList(searchTerms string) ([]*Contact, error)
