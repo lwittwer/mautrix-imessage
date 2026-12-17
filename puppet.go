@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/gabriel-vasile/mimetype"
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
@@ -196,10 +198,10 @@ func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
 	if contact == nil {
 		return false
 	}
-	return puppet.UpdateAvatarFromBytes(contact.Avatar)
+	return puppet.UpdateAvatarFromBytes(context.Background(), contact.Avatar)
 }
 
-func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
+func (puppet *Puppet) UpdateAvatarFromBytes(ctx context.Context, avatar []byte) bool {
 	if len(avatar) == 0 {
 		return false
 	}
@@ -207,19 +209,19 @@ func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
 	if puppet.AvatarHash == nil || *puppet.AvatarHash != avatarHash {
 		puppet.AvatarHash = &avatarHash
 		mimeTypeData := mimetype.Detect(avatar)
-		resp, err := puppet.Intent.UploadBytesWithName(avatar, mimeTypeData.String(), "avatar"+mimeTypeData.Extension())
+		resp, err := uploadAvatar(ctx, puppet.Intent, avatar, mimeTypeData.String(), "avatar"+mimeTypeData.Extension())
 		if err != nil {
 			puppet.AvatarHash = nil
 			puppet.log.Warnln("Failed to upload avatar:", err)
 			return false
 		}
-		return puppet.UpdateAvatarFromMXC(resp.ContentURI)
+		return puppet.UpdateAvatarFromMXC(ctx, resp.ContentURI)
 	}
 	return false
 }
 
-func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
-	err := puppet.Intent.SetAvatarURL(mxc)
+func (puppet *Puppet) UpdateAvatarFromMXC(ctx context.Context, mxc id.ContentURI) bool {
+	err := setAvatarURL(ctx, puppet.Intent, mxc)
 	if err != nil {
 		puppet.AvatarHash = nil
 		puppet.log.Warnln("Failed to set avatar:", err)
@@ -229,6 +231,45 @@ func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
 	avatarHash := copyAvatarHash(puppet.AvatarHash)
 	puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
 	return true
+}
+
+// uploadAvatar is intent.UploadBytesWithName, and setAvatarURL is
+// intent.SetAvatarURL, with a context so Stop can cancel them: this mautrix
+// version's methods take none.
+func uploadAvatar(ctx context.Context, intent *appservice.IntentAPI, data []byte, contentType, fileName string) (*mautrix.RespMediaUpload, error) {
+	var resp mautrix.RespMediaUpload
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{
+		Method:       http.MethodPost,
+		URL:          intent.BuildURLWithQuery(mautrix.MediaURLPath{"v3", "upload"}, map[string]string{"filename": fileName}),
+		Headers:      http.Header{"Content-Type": {contentType}},
+		RequestBytes: data,
+		ResponseJSON: &resp,
+		Context:      ctx,
+	})
+	return &resp, err
+}
+
+func setAvatarURL(ctx context.Context, intent *appservice.IntentAPI, mxc id.ContentURI) error {
+	if err := intent.EnsureRegistered(); err != nil {
+		return err
+	}
+	urlPath := intent.BuildClientURL("v3", "profile", intent.UserID, "avatar_url")
+	var current struct {
+		AvatarURL id.ContentURI `json:"avatar_url"`
+	}
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{Method: http.MethodGet, URL: urlPath, ResponseJSON: &current, Context: ctx})
+	if err != nil {
+		return fmt.Errorf("failed to check current avatar URL: %w", err)
+	} else if current.AvatarURL == mxc {
+		return nil
+	}
+	_, err = intent.MakeFullRequest(mautrix.FullRequest{
+		Method:      http.MethodPut,
+		URL:         urlPath,
+		RequestJSON: map[string]string{"avatar_url": mxc.String()},
+		Context:     ctx,
+	})
+	return err
 }
 
 func copyAvatarHash(hash *[32]byte) *[32]byte {
@@ -342,7 +383,7 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 		puppet.log.Warnfln("Failed to read override avatar from %s: %v", url, err)
 		return
 	}
-	puppet.UpdateAvatarFromBytes(body)
+	puppet.UpdateAvatarFromBytes(ctx, body)
 }
 
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
@@ -351,7 +392,7 @@ func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 		puppet.bridge.goBackground(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
-	puppet.UpdateAvatarFromMXC(mxc)
+	puppet.UpdateAvatarFromMXC(context.Background(), mxc)
 }
 
 func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {

@@ -441,6 +441,33 @@ func TestStopCancelsAvatarDownload(t *testing.T) {
 	waitClosed(t, stopped, "Stop to return")
 }
 
+// Stop cancels the Matrix upload and profile write of a downloaded remote
+// avatar instead of waiting out the client's request timeout (issue #45).
+func TestStopCancelsAvatarUpload(t *testing.T) {
+	t.Parallel()
+	for name, stall := range map[string]func(hsRequest) bool{
+		"upload":  on("upload"),
+		"profile": func(r hsRequest) bool { return on("profile", "avatar_url")(r) && isPut(r) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			br, _, hs := newTestBridge(t)
+			puppet := seedPuppet(br, "+15552227777", "", id.ContentURI{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				w.Write([]byte("\x89PNG\r\n\x1a\navatar"))
+			}))
+			t.Cleanup(srv.Close)
+			entered, _ := hs.gate(stall)
+			puppet.SyncWithProfileOverride(ProfileOverride{PhotoURL: srv.URL + "/avatar.png"})
+			waitClosed(t, entered, "the stalled "+name)
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); br.Stop() }()
+			waitClosed(t, stopped, "Stop to return without releasing the "+name)
+		})
+	}
+}
+
 // A member removed from a group who messages again must be re-joined to send
 // it. Before stage 6 the membership cache was written as "join" whatever was
 // sent, so the bridge thought the removed ghost was still in the room and
