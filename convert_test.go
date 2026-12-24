@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -121,7 +122,7 @@ func TestConvertRichLinkToBeeper(t *testing.T) {
 			if tc.link.Image.Source.Data != nil {
 				original = bytes.Clone(tc.link.Image.Source.Data)
 			}
-			preview := portal.convertRichLinkToBeeper(tc.link)
+			preview := portal.convertRichLinkToBeeper("link-guid", tc.link)
 			if preview == nil {
 				t.Fatal("expected a preview")
 			}
@@ -132,8 +133,69 @@ func TestConvertRichLinkToBeeper(t *testing.T) {
 		})
 	}
 	br, _, _ := newTestBridge(t)
-	if seedPortal(t, br, "iMessage;-;+1", room).convertRichLinkToBeeper(nil) != nil {
+	if seedPortal(t, br, "iMessage;-;+1", room).convertRichLinkToBeeper("link-guid", nil) != nil {
 		t.Error("expected no preview for no link")
+	}
+}
+
+// With async media, a link message is sent while its thumbnail is still
+// uploading, and the upload fills the MXC the message points at.
+func TestLinkSentBeforeThumbnailUpload(t *testing.T) {
+	t.Parallel()
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%v", encrypted), func(t *testing.T) {
+			br, _, hs := newTestBridge(t, func(cfg *config.Config) { cfg.Homeserver.AsyncMedia = true })
+			portal := seedPortal(t, br, "iMessage;-;+15551234567", room)
+			portal.Encrypted = encrypted // without br.Crypto, events stay readable
+			thumbnail := previewPNG(t, 48, 24)
+			entered, release := hs.gate(on("upload"))
+			handled := make(chan struct{})
+			go func() {
+				defer close(handled)
+				portal.HandleiMessage(&imessage.Text{
+					MessageHeader: imessage.MessageHeader{GUID: "link-guid", ChatGUID: portal.GUID, Sender: portal.Identifier, Time: time.Now()},
+					MessageContent: imessage.MessageContent{Body: "https://example.com", RichLink: &imessage.RichLink{
+						OriginalURL: "https://example.com",
+						Image:       &imessage.RichLinkAsset{Source: &imessage.RichLinkAssetSource{Data: thumbnail}},
+					}},
+				})
+			}()
+			waitClosed(t, entered, "the thumbnail upload to start")
+			waitClosed(t, handled, "the message to be handled while the upload is blocked")
+			events := hs.events(room, "m.room.message")
+			if len(events) != 1 {
+				t.Fatalf("expected the message to be sent during the upload, got %d events", len(events))
+			}
+			var content struct {
+				Previews []BeeperLinkPreview `json:"com.beeper.linkpreviews"`
+			}
+			if err := json.Unmarshal(events[0].Content, &content); err != nil || len(content.Previews) != 1 {
+				t.Fatalf("expected one link preview, got %s (%v)", events[0].Content, err)
+			}
+			release()
+			waitUntil(t, func() bool { return hs.count(on("upload"), succeeded) == 1 }, "the upload to finish")
+
+			upload, preview := hs.log(on("upload"))[0], content.Previews[0]
+			if upload.Actor != br.Bot.UserID {
+				t.Errorf("expected the bot to upload, got %s", upload.Actor)
+			}
+			url, data := preview.ImageURL, bytes.Clone(upload.Body)
+			if encrypted {
+				if url != "" || preview.ImageEncryption == nil {
+					t.Fatalf("expected only an encrypted thumbnail, got %+v", preview)
+				}
+				url = preview.ImageEncryption.URL
+				if err := preview.ImageEncryption.DecryptInPlace(data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if url != id.ContentURIString("mxc://example.com/"+upload.Key) {
+				t.Errorf("expected the preview to point at the uploaded MXC %s, got %s", upload.Key, url)
+			}
+			if !bytes.Equal(data, thumbnail) {
+				t.Error("expected the uploaded thumbnail to match the original")
+			}
+		})
 	}
 }
 

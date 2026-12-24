@@ -24,6 +24,7 @@ import (
 	_ "image/png"
 	"net/http"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/crypto/attachment"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -47,7 +48,7 @@ type BeeperLinkPreview struct {
 	ImageType   string `json:"og:image:type,omitempty"`
 }
 
-func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (output *BeeperLinkPreview) {
+func (portal *Portal) convertRichLinkToBeeper(guid string, richLink *imessage.RichLink) (output *BeeperLinkPreview) {
 	if richLink == nil {
 		return
 	}
@@ -72,7 +73,7 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 		output.ImageType = richLink.Image.MimeType
 
 		if richLink.Image.Source != nil && len(richLink.Image.Source.Data) > 0 {
-			portal.attachLinkPreviewThumbnail(output, richLink.Image.Source.Data)
+			portal.attachLinkPreviewThumbnail(guid, output, richLink.Image.Source.Data)
 		}
 	}
 
@@ -80,8 +81,10 @@ func (portal *Portal) convertRichLinkToBeeper(richLink *imessage.RichLink) (outp
 }
 
 // attachLinkPreviewThumbnail fills in the thumbnail's size and type and
-// uploads it (encrypted in encrypted rooms) to the preview.
-func (portal *Portal) attachLinkPreviewThumbnail(output *BeeperLinkPreview, thumbnailData []byte) {
+// uploads it (encrypted in encrypted rooms) to the preview of message guid.
+// With async media the upload may still be reading thumbnailData after this
+// returns, so the data must not be modified.
+func (portal *Portal) attachLinkPreviewThumbnail(guid string, output *BeeperLinkPreview, thumbnailData []byte) {
 	if output.ImageHeight == 0 || output.ImageWidth == 0 {
 		cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnailData))
 		if err == nil {
@@ -103,14 +106,17 @@ func (portal *Portal) attachLinkPreviewThumbnail(output *BeeperLinkPreview, thum
 		uploadMime = "application/octet-stream"
 		encryptedFile = &event.EncryptedFileInfo{EncryptedFile: *crypto}
 	}
-	resp, err := portal.bridge.Bot.UploadBytes(uploadData, uploadMime)
+	mxc, err := portal.uploadMedia(portal.bridge.Bot, mautrix.ReqUploadMedia{
+		ContentBytes: uploadData,
+		ContentType:  uploadMime,
+	}, guid)
 	switch {
 	case err != nil:
-		portal.log.Warnfln("Failed to reupload thumbnail for link preview: %v", err)
+		portal.log.Warnfln("Failed to reupload thumbnail for link preview in %s: %v", guid, err)
 	case encryptedFile != nil:
-		encryptedFile.URL = resp.ContentURI.CUString()
+		encryptedFile.URL = mxc.CUString()
 		output.ImageEncryption = encryptedFile
 	default:
-		output.ImageURL = resp.ContentURI.CUString()
+		output.ImageURL = mxc.CUString()
 	}
 }
