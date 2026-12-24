@@ -121,23 +121,13 @@ func (portal *Portal) reID(newGUID string) bool {
 	defer portal.reIDLock.Unlock()
 	outcome := portal.reIDLocked(newGUID, false)
 	if outcome == reIDNeedsPause {
-		portal.pauseLoop(true)
-		// Something may have claimed newGUID in between, so decide again.
-		outcome = portal.reIDLocked(newGUID, true)
-		portal.resumeLoop()
+		outcome = portal.pausedReID(newGUID)
 	}
 	switch outcome {
 	case reIDRetired:
 		portal.cleanupRetiredRoom()
 		return false
 	case reIDMoved:
-		if len(portal.MXID) > 0 {
-			// Sync may rename the room in the background (applyMeta), which
-			// holds roomCreateLock while it writes the name (#42).
-			portal.roomCreateLock.Lock()
-			portal.UpdateBridgeInfo()
-			portal.roomCreateLock.Unlock()
-		}
 		portal.log.Debugln("Chat ID changed successfully")
 		return true
 	case reIDUnchanged:
@@ -146,6 +136,27 @@ func (portal *Portal) reID(newGUID string) bool {
 		return false
 	}
 	return false
+}
+
+// pausedReID moves the portal with its loop and backfill parked, and with
+// roomCreateLock held so a background rename or avatar update (applyMeta) sees
+// one identity from start to end, and the bridge info sent here has its result
+// (#42, #72).
+//
+// CreateMatrixRoom takes backfillLock while holding roomCreateLock, so
+// roomCreateLock comes first here too. That also means the loop isn't parked
+// while this waits for a rename that is waiting for the homeserver.
+func (portal *Portal) pausedReID(newGUID string) reIDOutcome {
+	portal.roomCreateLock.Lock()
+	defer portal.roomCreateLock.Unlock()
+	portal.pauseLoop(true)
+	// Something may have claimed newGUID in between, so decide again.
+	outcome := portal.reIDLocked(newGUID, true)
+	portal.resumeLoop()
+	if outcome == reIDMoved && len(portal.MXID) > 0 {
+		portal.UpdateBridgeInfo()
+	}
+	return outcome
 }
 
 // reIDLocked is the part of reID that runs under br.portalsLock. It only
@@ -506,7 +517,9 @@ type Portal struct {
 
 	filtered       *filteredDM
 	roomCreateLock sync.Mutex
-	// reIDLock serializes reID calls. Take it before any other portal lock.
+	// reIDLock serializes reID calls. Take it before any other portal lock,
+	// and take the others in this order: roomCreateLock, backfillLock,
+	// br.portalsLock.
 	reIDLock         sync.Mutex
 	messageDedup     map[string]SentMessage
 	messageDedupLock sync.Mutex

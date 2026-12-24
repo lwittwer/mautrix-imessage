@@ -342,19 +342,35 @@ func copyAvatarHash(hash *[32]byte) *[32]byte {
 	return &copied
 }
 
-func applyMeta(portal *Portal, meta func(portal *Portal) bool) {
+func applyMeta(portal *Portal, meta func(portal *Portal) func()) {
 	if portal == nil {
 		return
 	}
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
-	if meta(portal) {
-		portal.Update(nil)
+	if portal.stopped.Load() {
+		return // retired or deleted while this waited for the lock
+	}
+	if commit := meta(portal); commit != nil && portal.storeMeta(commit) {
 		portal.UpdateBridgeInfo()
 	}
 }
 
-func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal) bool) {
+// storeMeta runs set and stores the portal, unless it was retired or deleted,
+// in which case it returns false: its row is gone, and a new portal may have
+// taken over its GUID. Every such path holds br.portalsLock.
+func (portal *Portal) storeMeta(set func()) bool {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if portal.stopped.Load() {
+		return false
+	}
+	set()
+	portal.Update(nil)
+	return true
+}
+
+func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal) func()) {
 	seen := make(map[*Portal]bool)
 	for _, service := range imessage.DMServices {
 		chatID := imessage.Identifier{Service: service, LocalID: puppet.ID}.String()
@@ -377,45 +393,45 @@ func (puppet *Puppet) updatePortalAvatarValue(avatarURL id.ContentURI, avatarHas
 	if avatarURL.IsEmpty() {
 		return
 	}
-	puppet.updatePortalMeta(func(portal *Portal) bool { return applyAvatar(portal, avatarURL, avatarHash) })
+	puppet.updatePortalMeta(func(portal *Portal) func() { return applyAvatar(portal, avatarURL, avatarHash) })
 }
 
-func applyAvatar(portal *Portal, avatarURL id.ContentURI, avatarHash *[32]byte) bool {
+func applyAvatar(portal *Portal, avatarURL id.ContentURI, avatarHash *[32]byte) func() {
 	if portal.AvatarURL == avatarURL {
-		return false
+		return nil
 	}
 	if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
 		_, err := portal.MainIntent().SetRoomAvatar(portal.MXID, avatarURL)
 		if err != nil {
 			portal.log.Warnln("Failed to set avatar:", err)
-			return false
+			return nil
 		}
 	}
-	portal.AvatarURL = avatarURL
-	portal.AvatarHash = copyAvatarHash(avatarHash)
-	return true
+	return func() {
+		portal.AvatarURL = avatarURL
+		portal.AvatarHash = copyAvatarHash(avatarHash)
+	}
 }
 
 func (puppet *Puppet) updatePortalNameValue(displayname string) {
 	if displayname == "" {
 		return
 	}
-	puppet.updatePortalMeta(func(portal *Portal) bool { return applyName(portal, displayname) })
+	puppet.updatePortalMeta(func(portal *Portal) func() { return applyName(portal, displayname) })
 }
 
-func applyName(portal *Portal, displayname string) bool {
+func applyName(portal *Portal, displayname string) func() {
 	if portal.Name == displayname {
-		return false
+		return nil
 	}
 	if len(portal.MXID) > 0 && portal.shouldSetDMRoomMetadata() {
 		_, err := portal.MainIntent().SetRoomName(portal.MXID, displayname)
 		if err != nil {
 			portal.log.Warnln("Failed to set name:", err)
-			return false
+			return nil
 		}
 	}
-	portal.Name = displayname
-	return true
+	return func() { portal.Name = displayname }
 }
 
 func (puppet *Puppet) Sync() {
