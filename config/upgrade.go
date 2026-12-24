@@ -23,6 +23,8 @@ import (
 
 func DoUpgrade(helper *up.Helper) {
 	bridgeconfig.Upgrader.DoUpgrade(helper)
+	// The upgrader above copies this as max_conn_idle_time, which dbutil doesn't read.
+	helper.Copy(up.Str|up.Null, "appservice", "database", "conn_max_idle_time")
 
 	helper.Copy(up.Int, "revision")
 

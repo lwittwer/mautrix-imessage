@@ -13,6 +13,8 @@ import (
 
 	"github.com/rs/zerolog"
 	up "go.mau.fi/util/configupgrade"
+	"go.mau.fi/util/dbutil"
+	_ "go.mau.fi/util/dbutil/litestream"
 	"gopkg.in/yaml.v3"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
 
@@ -73,6 +75,65 @@ func TestExampleConfig(t *testing.T) {
 		}
 		if cfg.IMessage.BlueBubblesCustomEmojiReactions {
 			t.Errorf("%s config enables an option that should default to off", name)
+		}
+	}
+}
+
+// upgradeDatabaseConfig runs a config with the given appservice -> database
+// section through the upgrader and returns the section the bridge would use.
+func upgradeDatabaseConfig(t *testing.T, section string) dbutil.Config {
+	t.Helper()
+	base, err := os.ReadFile(filepath.Join("..", "example-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err = os.WriteFile(path, []byte("appservice:\n    database: "+section+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, _, err := up.Do(path, false, &up.StructUpgrader{
+		SimpleUpgrader: up.SimpleUpgrader(DoUpgrade),
+		Blocks:         SpacedBlocks,
+		Base:           string(base),
+	})
+	if err != nil {
+		t.Fatalf("DoUpgrade failed: %v", err)
+	}
+	return decodeStrict(t, upgraded).AppService.Database
+}
+
+// Without idle connections every query opens the database file, and closing
+// it again checkpoints and deletes the WAL.
+func TestDatabaseConnectionIsReused(t *testing.T) {
+	uri := "file:" + filepath.Join(t.TempDir(), "bridge.db") + "?_txlock=immediate"
+	db, err := dbutil.NewFromConfig("test", upgradeDatabaseConfig(t, `{type: sqlite3-fk-wal, uri: "`+uri+`"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for range 5 {
+		if _, err = db.Exec("CREATE TABLE IF NOT EXISTS test (id INTEGER)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stats := db.RawDB.Stats(); stats.OpenConnections != 1 || stats.MaxIdleClosed != 0 {
+		t.Errorf("5 queries left %d connections open and closed %d, want 1 and 0", stats.OpenConnections, stats.MaxIdleClosed)
+	}
+}
+
+func TestDatabasePoolSettings(t *testing.T) {
+	for _, tc := range []struct {
+		section, wantTime string
+		wantIdle          int
+	}{
+		{"{type: sqlite3-fk-wal}", "10s", 2},
+		{"{max_idle_conns: 5, conn_max_idle_time: 1m}", "1m", 5},
+		{"{max_idle_conns: 0, conn_max_idle_time: null}", "", 0},
+	} {
+		cfg := upgradeDatabaseConfig(t, tc.section)
+		if cfg.MaxIdleConns != tc.wantIdle || cfg.ConnMaxIdleTime != tc.wantTime {
+			t.Errorf("%s: got %d idle connections for %q, want %d for %q",
+				tc.section, cfg.MaxIdleConns, cfg.ConnMaxIdleTime, tc.wantIdle, tc.wantTime)
 		}
 	}
 }

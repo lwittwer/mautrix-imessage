@@ -37,6 +37,12 @@ appservice:
         type: sqlite3-fk-wal
         # SQLite database path. A raw file path is supported, but `file:<path>?_txlock=immediate` is recommended.
         uri: file:mautrix-imessage.db?_txlock=immediate
+        # Maximum number of idle connections to keep open. 0 reopens the database for every query.
+        max_idle_conns: 2
+        # How long a connection can be idle before it's closed. Closing the last one moves
+        # everything from the write-ahead log (the -wal file) to the main database file.
+        # If null, idle connections are kept open until the bridge stops.
+        conn_max_idle_time: 10s
 
     # The unique ID of this appservice.
     id: imessage
