@@ -1,4 +1,4 @@
--- v0 -> v22 (compatible with v18+): Latest schema
+-- v0 -> v23 (compatible with v18+): Latest schema
 
 CREATE TABLE portal (
 	guid              TEXT    PRIMARY KEY,
@@ -43,6 +43,7 @@ CREATE TABLE message (
 	timestamp     BIGINT NOT NULL,
 	PRIMARY KEY (portal_guid, guid, part)
 );
+CREATE INDEX message_portal_guid_timestamp_idx ON message (portal_guid, timestamp);
 
 CREATE TABLE tapback (
 	portal_guid  TEXT,
@@ -56,6 +57,7 @@ CREATE TABLE tapback (
 	PRIMARY KEY (portal_guid, message_guid, message_part, sender_guid),
 	FOREIGN KEY (portal_guid, message_guid, message_part) REFERENCES message(portal_guid, guid, part) ON DELETE CASCADE ON UPDATE CASCADE
 );
+CREATE INDEX tapback_portal_guid_guid_idx ON tapback (portal_guid, guid);
 
 CREATE TABLE kv_store (
 	key   TEXT PRIMARY KEY,
@@ -68,6 +70,7 @@ CREATE TABLE merged_chat (
 
 	CONSTRAINT merged_chat_portal_fkey FOREIGN KEY (target_guid) REFERENCES portal(guid) ON DELETE CASCADE ON UPDATE CASCADE
 );
+CREATE INDEX merged_chat_target_guid_idx ON merged_chat (target_guid);
 
 CREATE TRIGGER on_portal_insert_add_merged_chat AFTER INSERT ON portal WHEN NEW.guid LIKE '%%;-;%%' BEGIN
 	INSERT INTO merged_chat (source_guid, target_guid) VALUES (NEW.guid, NEW.guid)
