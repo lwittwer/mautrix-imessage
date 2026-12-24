@@ -197,6 +197,7 @@ func fnSync(ce *WrappedCommandEvent) {
 	ce.Reply("Syncing contacts and portals…")
 	go func() {
 		defer ce.Bridge.syncInProgress.Store(false)
+		ce.Bridge.joinedMembers.clear()
 		contactStatus := "Contact list refreshed."
 		if err := ce.Bridge.IM.RefreshContactList(); err != nil {
 			contactStatus = fmt.Sprintf("Failed to refresh contact list: %s.", err)

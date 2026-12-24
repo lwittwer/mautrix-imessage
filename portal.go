@@ -744,11 +744,10 @@ func (portal *Portal) syncParticipants(chatInfo *imessage.ChatInfo, snapshot joi
 	if portal.MXID != "" {
 		var ok bool
 		if joined, ok = snapshot[portal.MXID]; !ok {
-			membersResp, err := portal.MainIntent().JoinedMembers(portal.MXID)
+			var err error
+			joined, err = portal.bridge.getJoinedMembers(portal.MainIntent(), portal.MXID)
 			if err != nil {
 				portal.log.Warnfln("Failed to get members in room to remove extra members: %v", err)
-			} else {
-				joined = membersResp.Joined
 			}
 		}
 	}
@@ -789,6 +788,7 @@ func (portal *Portal) syncParticipants(chatInfo *imessage.ChatInfo, snapshot joi
 	}
 	if changed {
 		delete(snapshot, portal.MXID)
+		portal.bridge.joinedMembers.forget(portal.MXID)
 	}
 	return memberIDs
 }
@@ -2421,6 +2421,7 @@ func (portal *Portal) handleIMAvatarChange(msg *imessage.AvatarChange, intent *a
 }
 
 func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppet, membership event.Membership, ts int64) *id.EventID {
+	defer portal.bridge.joinedMembers.forget(portal.MXID)
 	err := inviter.EnsureInvited(portal.MXID, puppet.MXID)
 	if err != nil {
 		if errors.Is(err, mautrix.MForbidden) {
@@ -3135,6 +3136,7 @@ func (portal *Portal) unlockedDelete() {
 }
 
 func (portal *Portal) unlockedRemoveFromCacheAndStop() {
+	portal.bridge.joinedMembers.forget(portal.MXID)
 	delete(portal.bridge.portalsByGUID, portal.GUID)
 	for _, guid := range portal.SecondaryGUIDs {
 		if storedPortal := portal.bridge.portalsByGUID[guid]; storedPortal == portal {
@@ -3155,7 +3157,8 @@ func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) (deleted bool, join
 		return false, nil
 	}
 
-	members, err := portal.MainIntent().JoinedMembers(portal.MXID)
+	// Always ask the homeserver: a cached list must never delete a portal.
+	joined, err := portal.bridge.fetchJoinedMembers(portal.MainIntent(), portal.MXID)
 	if err != nil {
 		err = fmt.Errorf("failed to get member list: %w", err)
 		if deleteIfForbidden && errors.Is(err, mautrix.MForbidden) {
@@ -3167,9 +3170,9 @@ func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) (deleted bool, join
 		return false, nil
 	}
 
-	for userID := range members.Joined {
+	for userID := range joined {
 		if _, isPuppet := portal.bridge.ParsePuppetMXID(userID); !isPuppet && userID != portal.bridge.Bot.UserID {
-			return false, members.Joined
+			return false, joined
 		}
 	}
 	portal.log.Infoln("Room seems to be empty, cleaning up...")

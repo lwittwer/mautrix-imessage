@@ -32,6 +32,7 @@ import (
 	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
 	"maunium.net/go/mautrix/bridge/commands"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
@@ -96,6 +97,7 @@ type IMBridge struct {
 	roomFeaturesRunning    bool
 	roomFeaturesDirty      bool
 	contactProfileSyncLock sync.Mutex
+	joinedMembers          joinedMembersCache
 }
 
 func (br *IMBridge) GetExampleConfig() string {
@@ -230,6 +232,8 @@ func (br *IMBridge) Init() {
 
 	br.CommandProcessor = commands.NewProcessor(&br.Bridge)
 	br.RegisterCommands()
+	// Prepended so that slower membership handling can't delay it.
+	br.EventProcessor.PrependHandler(event.StateMember, br.forgetChangedMembers)
 }
 
 func (br *IMBridge) GetZLog() *zerolog.Logger                     { return br.ZLog }
@@ -267,6 +271,8 @@ func (br *IMBridge) SendBridgeStatus(state imessage.BridgeStatus) {
 }
 
 func (br *IMBridge) OnWebsocketConnect() {
+	// Membership events may have been missed while disconnected.
+	br.joinedMembers.clear()
 	br.wsOnConnectWait.Wait()
 	if state := br.latestState.Load(); state != nil {
 		go br.SendBridgeStatus(*state)

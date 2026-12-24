@@ -68,7 +68,7 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 }
 
 // syncGroupMemberProfiles rewrites stale per-room member profiles of matched
-// puppets in existing group rooms, fetching the joined members of rooms that
+// puppets in existing group rooms, looking up the joined members of rooms that
 // members doesn't have.
 func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, members joinedMembersSnapshot) {
 	if len(puppets) == 0 {
@@ -82,12 +82,12 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, membe
 		seenRooms[portal.MXID] = true
 		joined, ok := members[portal.MXID]
 		if !ok {
-			resp, err := br.Bot.JoinedMembers(portal.MXID)
+			var err error
+			joined, err = br.getJoinedMembers(br.Bot, portal.MXID)
 			if err != nil {
 				br.ZLog.Warn().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to fetch joined members for group profile sync")
 				continue
 			}
-			joined = resp.Joined
 		}
 		for userID, member := range joined {
 			if puppet, ok := puppets[userID]; ok {
@@ -109,6 +109,8 @@ func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, cur
 	if (wantName == "" || wantName == currentName) && (wantAvatar == "" || wantAvatar == currentAvatar) {
 		return
 	}
+	// The listed profile is out of date, or is about to be.
+	defer br.joinedMembers.forget(roomID)
 	log := br.ZLog.With().Stringer("room_id", roomID).Stringer("user_id", puppet.MXID).Logger()
 	var state map[string]any
 	if err := puppet.Intent.Client.StateEvent(roomID, event.StateMember, puppet.MXID.String(), &state); err != nil {
@@ -117,15 +119,21 @@ func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, cur
 	} else if state["membership"] != string(event.MembershipJoin) {
 		return
 	}
-	if wantName != "" {
+	changed := false
+	if wantName != "" && state["displayname"] != wantName {
 		state["displayname"] = wantName
+		changed = true
 	}
-	if wantAvatar != "" {
+	if wantAvatar != "" && state["avatar_url"] != wantAvatar {
 		state["avatar_url"] = wantAvatar
+		changed = true
 	}
-	if _, err := puppet.Intent.SendStateEvent(roomID, event.StateMember, puppet.MXID.String(), state); err != nil {
-		log.Warn().Err(err).Msg("Failed to update member profile in group room")
-		return
+	// The homeserver may have already copied a new global profile to the room.
+	if changed {
+		if _, err := puppet.Intent.SendStateEvent(roomID, event.StateMember, puppet.MXID.String(), state); err != nil {
+			log.Warn().Err(err).Msg("Failed to update member profile in group room")
+			return
+		}
 	}
 	// Cache the merged profile: a field we didn't change keeps its room value.
 	name, _ := state["displayname"].(string)
