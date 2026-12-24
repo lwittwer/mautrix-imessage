@@ -24,7 +24,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Any 1.26 patch release, so that the one preinstalled on the runner
+          # is used instead of downloading the exact version in go.mod. Keep
+          # the minor version in sync with go.mod.
+          go-version: '1.26'
           cache: true
 
       - name: Install libolm
