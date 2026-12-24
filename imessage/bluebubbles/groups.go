@@ -16,6 +16,8 @@ func (bb *blueBubbles) getChat(chatID string) (*Chat, error) {
 		method: http.MethodGet,
 		path:   "/api/v1/chat/" + chatID,
 		query:  map[string]string{"with": "participants,lastMessage"},
+		// Not unlocked: a chat read during a rename, photo or member change
+		// from Matrix could sync the old state back over it.
 	})
 	if err != nil {
 		return nil, err

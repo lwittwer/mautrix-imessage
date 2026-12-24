@@ -376,7 +376,7 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 // download fails, and gets the image size from the attachment info if it has
 // none (history listings don't load it).
 func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.LocalFile, error) {
-	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, quiet: true})
+	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, converts: true, quiet: true})
 	if err != nil {
 		return nil, bb.downloadFailed(guid, metadata, nil, err, "Failed to get attachment from BlueBubbles")
 	}

@@ -642,3 +642,59 @@ func TestBackfillReplyToPartInBatch(t *testing.T) {
 		}
 	}
 }
+
+// historyDuringSend is a connector whose sends stay in flight until the
+// history is fetched or a short wait shows it won't be.
+type historyDuringSend struct {
+	*fakeIM
+	sending, fetched chan struct{}
+	onFetch          func()
+}
+
+func (h *historyDuringSend) SendMessage(chat, _, _ string, _ int) (*imessage.SendResponse, error) {
+	close(h.sending)
+	select {
+	case <-h.fetched:
+	case <-time.After(50 * time.Millisecond):
+	}
+	return &imessage.SendResponse{GUID: "own-1", ChatGUID: chat, Service: "iMessage", Time: time.Now()}, nil
+}
+
+func (h *historyDuringSend) GetMessagesWithLimit(string, int) ([]imessage.Message, error) {
+	return h.GetMessagesSinceDate("", time.Time{})
+}
+
+func (h *historyDuringSend) GetMessagesSinceDate(string, time.Time) ([]imessage.Message, error) {
+	h.onFetch()
+	close(h.fetched)
+	return nil, nil
+}
+
+// The history can list a message from Matrix before its send returns, so a
+// sync's backfill waits until the GUID is stored and it can be recognized.
+func TestSyncBackfillWaitsForSend(t *testing.T) {
+	t.Parallel()
+	br, im, _ := newTestBridge(t, withBridge(func(cfg *config.BridgeConfig) {
+		cfg.Backfill.Enable, cfg.Backfill.InitialLimit = true, 10
+	}))
+	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
+	stored := false
+	h := &historyDuringSend{fakeIM: im, sending: make(chan struct{}), fetched: make(chan struct{})}
+	h.onFetch = func() { stored = br.DB.Message.GetByGUID(portal.GUID, "own-1", 0) != nil }
+	br.IM = h
+	portal.MatrixMessages <- matrixText("$own-1", room, "hello")
+	select {
+	case <-h.sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the send")
+	}
+	portal.Sync(true)
+	select {
+	case <-h.fetched:
+	default:
+		t.Fatal("the sync didn't backfill")
+	}
+	if !stored {
+		t.Error("history was fetched before the message being sent was stored")
+	}
+}

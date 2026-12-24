@@ -191,9 +191,10 @@ func (bb *blueBubbles) RefreshContactList() error {
 	defer bb.contactsRefreshLock.Unlock()
 
 	contactResponse, err := call[[]Contact](bb, apiRequest{
-		method: http.MethodGet,
-		path:   "/api/v1/contact",
-		query:  map[string]string{"extraProperties": "avatar"},
+		method:   http.MethodGet,
+		path:     "/api/v1/contact",
+		query:    map[string]string{"extraProperties": "avatar"},
+		unlocked: true,
 	})
 	if err != nil {
 		return err

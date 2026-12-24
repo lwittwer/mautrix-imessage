@@ -79,7 +79,14 @@ type blueBubbles struct {
 	probeHTTPClient *http.Client
 	sendHTTPClient  *http.Client
 	mediaHTTPClient *http.Client
-	bbRequestLock   sync.Mutex
+	// bbRequestLock serializes every request that isn't marked unlocked or
+	// converts: sends, typing, group changes and getChat.
+	bbRequestLock sync.Mutex
+	// convertLock runs attachment conversions one at a time. BlueBubbles
+	// writes a converted image in place and takes an existing file as
+	// finished, so an overlapping request for the same attachment could get
+	// a truncated image.
+	convertLock sync.Mutex
 
 	readReceiptTimeout     time.Duration
 	readReceiptMaxQueueAge time.Duration

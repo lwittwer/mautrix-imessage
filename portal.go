@@ -904,7 +904,10 @@ func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 	}
 
 	if backfill && portal.bridge.Config.Bridge.Backfill.Enable {
-		portal.lockBackfill()
+		// Wait for a Matrix message the loop is sending: BlueBubbles can
+		// already list it before its GUID is stored, and it would be
+		// backfilled as a duplicate.
+		portal.pauseLoop(true)
 		portal.forwardBackfill()
 		portal.unlockBackfill()
 	}

@@ -64,9 +64,14 @@ type apiRequest struct {
 	// send marks a request that may have reached Messages.app even if it timed
 	// out, so timeouts are reported as imessage.ErrSendTimeout.
 	send bool
-	// unlocked skips bbRequestLock, so probes, read receipts and attachment
-	// downloads never wait behind a slow send (and vice versa).
+	// unlocked skips bbRequestLock, so reads, read receipts and attachment
+	// downloads never wait behind a slow send (and vice versa). Requests are
+	// locked unless they opt out. Only set it on a read that may run while
+	// a send or a group change is in progress.
 	unlocked bool
+	// converts marks a read that makes BlueBubbles convert attachments. It
+	// takes convertLock instead of bbRequestLock.
+	converts bool
 	// quiet leaves logging failures to the caller.
 	quiet bool
 	// ctx defaults to the connector's lifetime context.
@@ -132,12 +137,16 @@ func (bb *blueBubbles) open(r apiRequest) (*http.Response, error) {
 	if err != nil {
 		return nil, bb.requestFailed(r, err)
 	}
+	lock := &bb.bbRequestLock
+	if r.converts {
+		lock = &bb.convertLock
+	}
 	if !r.unlocked {
-		bb.bbRequestLock.Lock()
+		lock.Lock()
 	}
 	resp, err := bb.client(r.client).Do(req)
 	if !r.unlocked {
-		bb.bbRequestLock.Unlock()
+		lock.Unlock()
 	}
 	if err != nil {
 		return nil, bb.requestFailed(r, err)

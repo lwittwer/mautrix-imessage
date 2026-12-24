@@ -67,7 +67,7 @@ func chatNotFound(res apiResponse[[]Message], err error) bool {
 func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute bool) (apiResponse[[]Message], error) {
 	if !chatRoute {
 		// Quiet: a 404 falls back to the chat route, and callers log other errors.
-		return call[[]Message](bb, apiRequest{method: http.MethodPost, path: "/api/v1/message/query", body: query, quiet: true})
+		return call[[]Message](bb, apiRequest{method: http.MethodPost, path: "/api/v1/message/query", body: query, unlocked: true, quiet: true})
 	}
 	params := map[string]string{
 		"limit":  strconv.Itoa(query.Limit),
@@ -95,6 +95,8 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 		method: http.MethodGet,
 		path:   "/api/v1/chat/" + query.ChatGUID + "/message",
 		query:  params,
+		// This route converts every listed attachment.
+		converts: true,
 	})
 }
 
@@ -119,9 +121,10 @@ func historyQueryWith() []MessageQueryWith {
 func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 	// The chat GUID isn't URL-encoded: BlueBubbles sometimes answers 404 when it is.
 	res, err := call[*Chat](bb, apiRequest{
-		method: http.MethodGet,
-		path:   "/api/v1/chat/" + chatID,
-		query:  map[string]string{"with": "lastMessage"},
+		method:   http.MethodGet,
+		path:     "/api/v1/chat/" + chatID,
+		query:    map[string]string{"with": "lastMessage"},
+		unlocked: true,
 		// Quiet: the caller logs failures with the chat.
 		quiet: true,
 	})
@@ -238,6 +241,7 @@ func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 			Sort:  MessageQuerySortDesc,
 			Where: []MessageQueryWhere{{Statement: "message.guid = :guid", Args: map[string]any{"guid": guid}}},
 		},
+		unlocked: true,
 		// Quiet: failures fall back to the GET route, which logs its own.
 		quiet: true,
 	})
@@ -246,9 +250,10 @@ func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 	}
 	bb.log.Debug().Err(err).Str("guid", guid).Msg("Message query didn't find the message, retrying with the message route")
 	one, err := call[Message](bb, apiRequest{
-		method: http.MethodGet,
-		path:   "/api/v1/message/" + guid,
-		query:  map[string]string{"with": getMessageWith},
+		method:   http.MethodGet,
+		path:     "/api/v1/message/" + guid,
+		query:    map[string]string{"with": getMessageWith},
+		converts: true,
 	})
 	if err != nil {
 		return nil, err
@@ -268,7 +273,7 @@ func (bb *blueBubbles) queryChats(stopBeforeCreatedMs int64) ([]Chat, error) {
 	var all []Chat
 	for {
 		bb.log.Debug().Interface("query", query).Msg("Querying chats")
-		res, err := call[[]Chat](bb, apiRequest{method: http.MethodPost, path: "/api/v1/chat/query", body: query})
+		res, err := call[[]Chat](bb, apiRequest{method: http.MethodPost, path: "/api/v1/chat/query", body: query, unlocked: true})
 		if err != nil {
 			return nil, err
 		}
