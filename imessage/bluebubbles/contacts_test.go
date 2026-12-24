@@ -117,8 +117,8 @@ func TestGetContactInfoTraceLogOmitsAvatar(t *testing.T) {
 	if _, err := bb.GetContactInfo("+15551234567"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bb.GetContactInfo("+15550000000"); err == nil {
-		t.Fatal("expected an error for an unknown handle")
+	if info, err := bb.GetContactInfo("+15550000000"); info != nil || err != nil {
+		t.Fatalf("expected no contact and no error for an unknown handle, got %+v, %v", info, err)
 	}
 	logged := logs.String()
 	if strings.Contains(logged, avatar) || !strings.Contains(logged, `"matched":true`) || !strings.Contains(logged, `"matched":false`) {
@@ -280,5 +280,32 @@ func TestServerInfoNotifiesCapabilityChanges(t *testing.T) {
 	// ones were waited for.
 	if changes, _ := fb.counts(); changes != want {
 		t.Fatalf("expected %d capability notifications, got %d", want, changes)
+	}
+}
+
+// A business handle without a saved contact is named after its DM chat;
+// other handles and unnamed chats get no contact.
+func TestGetContactInfoNamesBusinesses(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	const rbm = "example_brand_abc123_agent@rbm.goog"
+	const biz = "urn:biz:00000000-0000-0000-0000-000000000000"
+	const unnamed = "urn:biz:11111111-1111-1111-1111-111111111111"
+	f.on("GET /api/v1/chat/RCS;-;"+rbm, reply(&Chat{GUID: "RCS;-;" + rbm, DisplayName: "Example Brand"}))
+	// The iMessage chat is missing, so the SMS one names it.
+	f.on("GET /api/v1/chat/SMS;-;"+biz, reply(&Chat{GUID: "SMS;-;" + biz, DisplayName: "Example Store"}))
+	f.on("GET /api/v1/chat/iMessage;-;"+unnamed, reply(&Chat{GUID: "iMessage;-;" + unnamed}))
+	bb, _ := f.connector()
+	for handle, want := range map[string]string{rbm: "Example Brand", biz: "Example Store", unnamed: "", "+15550000000": ""} {
+		info, err := bb.GetContactInfo(handle)
+		if err != nil || info.Name() != want {
+			t.Errorf("GetContactInfo(%s) = %+v, %v; want name %q", handle, info, err, want)
+		}
+	}
+
+	// A saved contact wins over the chat name.
+	bb.contacts = []Contact{{ID: "c1", FirstName: "Saved", Emails: []Email{{Address: rbm}}}}
+	if info, err := bb.GetContactInfo(rbm); err != nil || info.Name() != "Saved" {
+		t.Errorf("expected the saved contact, got %+v, %v", info, err)
 	}
 }
