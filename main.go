@@ -305,6 +305,9 @@ func (br *IMBridge) Start() {
 	if err := br.IM.Start(); err != nil {
 		br.ZLog.Fatal().Err(err).Msg("Error in iMessage connection")
 	}
+	// Before live iMessage events (IMHandler) and Matrix events (markReady),
+	// both of which store messages.
+	br.recordStartupResumePoints()
 	go br.IMHandler.Start()
 	// Unblock Matrix event handlers only after user, double puppeting and the
 	// iMessage connector are ready, but before releasing
