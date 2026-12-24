@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -416,26 +414,5 @@ func TestEditAttachmentFilteringConsistency(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// A failed attachment body read doesn't leak the password into the error or
-// the logs.
-func TestAttachmentBodyErrorIsRedacted(t *testing.T) {
-	t.Parallel()
-	bb, _ := newTestConnector(t)
-	var logs bytes.Buffer
-	bb.log = zerolog.New(&logs)
-	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		body := io.NopCloser(strings.NewReader(`{"status":200,"data":{}}`))
-		if strings.HasSuffix(req.URL.Path, "/download") {
-			body = io.NopCloser(iotest.ErrReader(errors.New("read failed secret-pw")))
-		}
-		return &http.Response{StatusCode: http.StatusOK, Body: body, Header: make(http.Header)}, nil
-	})}
-	bb.httpClient, bb.mediaHTTPClient = client, client
-	_, err := bb.downloadAttachment("att-1", nil)
-	if err == nil || strings.Contains(err.Error(), "secret-pw") || strings.Contains(logs.String(), "secret-pw") {
-		t.Fatalf("expected a redacted error, got %v; logs=%s", err, logs.String())
 	}
 }

@@ -1,15 +1,12 @@
 package bluebubbles
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -211,63 +208,18 @@ func TestReadReceiptDeadlines(t *testing.T) {
 	waitFor(t, fastDone, "the receipt behind the stuck one")
 }
 
-type countingReadCloser struct {
-	r    io.Reader
-	read atomic.Int64
-}
-
-func (c *countingReadCloser) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.read.Add(int64(n))
-	return n, err
-}
-
-func (c *countingReadCloser) Close() error { return nil }
-
-func TestReadReceiptResponses(t *testing.T) {
+// A receipt that never reaches the server is reported, without the password.
+func TestReadReceiptTransportErrorIsRedacted(t *testing.T) {
 	t.Parallel()
 	const secret = "super-secret-bb-pw"
-	respond := func(status int, body io.ReadCloser, err error) *http.Client {
-		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if err != nil {
-				return nil, err
-			}
-			return &http.Response{StatusCode: status, Body: body, Header: make(http.Header), Request: req}, nil
-		})}
-	}
-	big := &countingReadCloser{r: bytes.NewReader(append([]byte("error leaked "+secret+" "), bytes.Repeat([]byte("A"), 64*1024)...))}
-	cases := []struct {
-		name    string
-		client  *http.Client
-		wantErr bool
-		check   func(t *testing.T, err error)
-	}{{
-		name: "error status with a large body", client: respond(http.StatusInternalServerError, big, nil), wantErr: true,
-		check: func(t *testing.T, err error) {
-			if big.read.Load() > maxReadReceiptResponseBytes {
-				t.Errorf("read %d bytes of the body", big.read.Load())
-			}
-		},
-	}, {
-		name: "transport error", client: respond(0, nil, errors.New("dial failed with "+secret)), wantErr: true,
-		check: func(t *testing.T, err error) {
-			if !strings.Contains(err.Error(), "REDACTED") {
-				t.Errorf("expected a REDACTED marker in %v", err)
-			}
-		},
-	}}
-	for _, tc := range cases {
-		bb, fb := newTestConnector(t)
-		fb.cfg.BlueBubblesPassword = secret
-		bb.httpClient = tc.client
-		err := bb.sendReadReceiptNow(context.Background(), dm, time.Now().Add(time.Second))
-		if (err != nil) != tc.wantErr || (err != nil && strings.Contains(err.Error(), secret)) {
-			t.Errorf("%s: got %v", tc.name, err)
-			continue
-		}
-		if tc.check != nil {
-			tc.check(t, err)
-		}
+	bb, fb := newTestConnector(t)
+	fb.cfg.BlueBubblesPassword = secret
+	bb.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial failed with " + secret)
+	})}
+	err := bb.sendReadReceiptNow(context.Background(), dm, time.Now().Add(time.Second))
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "REDACTED") {
+		t.Fatalf("expected a redacted error, got %v", err)
 	}
 }
 

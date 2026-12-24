@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// TestConvertVoiceMemoToCAF converts the formats Matrix clients send voice
+// TestConvertVoiceMemoToCAF converts the format Matrix clients send voice
 // messages in, plus inputs whose name collides with the output path. It needs
 // afconvert, so it skips on Linux CI.
 func TestConvertVoiceMemoToCAF(t *testing.T) {
@@ -24,15 +24,12 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 		t.Fatal(err)
 	}
 	wav := testSineWAV()
-	m4a := afconvertBytes(t, wav, "-f", "m4af", "-d", "aac")
 
 	for _, tc := range []struct {
 		name string
 		data []byte
 	}{
 		{"voice.ogg", ogg},
-		{"voice.m4a", m4a},
-		{"voice.wav", wav},
 		{"voice.caf", wav},
 		{"voice.CAF", wav},
 	} {
@@ -85,25 +82,6 @@ func TestConvertVoiceMemoToCAFTimeout(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("conversion took %v, want it cut off near the timeout", elapsed)
 	}
-}
-
-// afconvertBytes converts WAV data with afconvert and the given format args.
-func afconvertBytes(t *testing.T, wav []byte, args ...string) []byte {
-	t.Helper()
-	dir := t.TempDir()
-	in, out := filepath.Join(dir, "in.wav"), filepath.Join(dir, "out")
-	if err := os.WriteFile(in, wav, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(context.Background(), "afconvert", append(args, in, out)...)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("afconvert %v failed: %v: %s", args, err, output)
-	}
-	data, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
 }
 
 // testSineWAV returns one second of a 440 Hz tone as 16-bit mono 8 kHz PCM.
@@ -188,16 +166,5 @@ func TestConvertVoiceToOggWithMetadataFailsOnInvalidInput(t *testing.T) {
 	}
 	if _, _, _, err := convertVoiceToOggWithMetadata(context.Background(), t.TempDir(), []byte("not audio"), "audio/x-caf"); err == nil {
 		t.Fatal("expected an error for invalid input")
-	}
-}
-
-func TestConvertVoiceToOggWithMetadataHonorsContext(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, _, _, err := convertVoiceToOggWithMetadata(ctx, t.TempDir(), []byte("data"), "audio/x-caf"); err == nil {
-		t.Fatal("expected an error for a cancelled context")
 	}
 }

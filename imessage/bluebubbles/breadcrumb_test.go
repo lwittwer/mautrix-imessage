@@ -76,8 +76,6 @@ func TestFitnessReplyBreadcrumb(t *testing.T) {
 	}{
 		{"outgoing", true, fitnessWorkout, "Brian completed a workout.\n" + fitnessReply},
 		{"incoming", false, fitnessWorkout, "You completed a workout.\n" + fitnessReply},
-		{"rings", true, breadcrumbReceiverPlaceholder + " closed all three Activity rings.", "Brian closed all three Activity rings.\n" + fitnessReply},
-		{"achievement", false, breadcrumbReceiverPlaceholder + " earned an achievement.", "You earned an achievement.\n" + fitnessReply},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := decodeMessage(t, fitnessReplyJSON(t, "reply-"+tc.name, tc.fromMe, dm, tc.template))

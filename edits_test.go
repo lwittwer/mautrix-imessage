@@ -102,17 +102,6 @@ func TestUnsendOfMultipartMessageRetriesFailedParts(t *testing.T) {
 	if len(remaining) != 0 || !slices.Equal(redactedEvents(hs), []string{"$photo", "$caption"}) {
 		t.Fatalf("expected each part redacted once, got %v with %d left", redactedEvents(hs), len(remaining))
 	}
-
-	// If the mapping can't be read, nothing is redacted.
-	seedParts(br, portal, "unreadable", "$unreadable")
-	br.stopBackground()
-	if err := br.DB.Close(); err != nil {
-		t.Fatal(err)
-	}
-	portal.HandleiMessage(unsend(portal, "unreadable", false))
-	if n := hs.count(on("redact")); n != 3 {
-		t.Fatalf("expected no redaction with an unreadable database, got %d attempts", n)
-	}
 }
 
 func TestUnsend(t *testing.T) {

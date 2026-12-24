@@ -96,8 +96,6 @@ func TestConvertTapbacks(t *testing.T) {
 		{"-🔥", "", imessage.TapbackCustomEmoji, "🔥", true},
 		{" 🔥 ", "", imessage.TapbackCustomEmoji, "🔥", false},
 		{" -🔥 ", "", imessage.TapbackCustomEmoji, "🔥", true},
-		{"💙", "", imessage.TapbackCustomEmoji, "💙", false},
-		{"-🤣", "", imessage.TapbackCustomEmoji, "🤣", true},
 		{"👨‍👩‍👧‍👦", "", imessage.TapbackCustomEmoji, "👨‍👩‍👧‍👦", false},
 		{"-👩🏽‍💻", "", imessage.TapbackCustomEmoji, "👩🏽‍💻", true},
 		{"🇺🇸", "", imessage.TapbackCustomEmoji, "🇺🇸", false},

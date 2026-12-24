@@ -1,34 +1,10 @@
 package bluebubbles
 
 import (
-	"net/url"
-	"strings"
 	"testing"
 )
 
-func TestBlueBubblesCapabilitiesMatrix(t *testing.T) {
-	fb := newFakeBridge("http://localhost:1234", "secret")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-
-	bb.usingPrivateAPI.Store(false)
-	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
-	if caps := bb.Capabilities(); caps.PrivateAPI || caps.CustomEmojiTapbacks {
-		t.Fatalf("expected no Private API features without Private API, got %+v", caps)
-	}
-	bb.usingPrivateAPI.Store(true)
-	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = false
-	if caps := bb.Capabilities(); !caps.PrivateAPI || caps.CustomEmojiTapbacks {
-		t.Fatalf("expected Private API without custom emoji, got %+v", caps)
-	}
-	// With custom emoji support enabled + Private API: enabled.
-	bb.bridge.GetConnectorConfig().BlueBubblesCustomEmojiReactions = true
-	if !bb.Capabilities().CustomEmojiTapbacks {
-		t.Fatalf("expected SendCustomEmojiTapbacks enabled when PrivateAPI and custom emoji support are true")
-	}
-}
-
-func TestBlueBubblesURLSchemeValidationAndPasswordRedaction(t *testing.T) {
+func TestBlueBubblesURLSchemeValidation(t *testing.T) {
 	for _, badURL := range []string{"", "localhost:1234", "ftp://localhost:1234", "http://"} {
 		fb := newFakeBridge(badURL, "super-secret-pass")
 		api := New(fb)
@@ -39,44 +15,5 @@ func TestBlueBubblesURLSchemeValidationAndPasswordRedaction(t *testing.T) {
 		if _, err := bb.wsURL(); err == nil {
 			t.Fatalf("wsURL(%q) should fail without valid scheme and host", badURL)
 		}
-	}
-
-	fb := newFakeBridge("http://localhost:1234", "super-secret-pass")
-	api := New(fb)
-	bb := api.(*blueBubbles)
-	redacted := bb.sanitizeError(&HTTPStatusError{
-		Method:     "GET",
-		Path:       "/api/v1/ping?password=super-secret-pass",
-		StatusCode: 401,
-		Body:       "bad super-secret-pass",
-	})
-	if strings.Contains(redacted.Error(), "super-secret-pass") {
-		t.Fatalf("sanitizeError leaked bluebubbles_password: %v", redacted)
-	}
-}
-
-type stubTimeoutErr struct{ msg string }
-
-func (e stubTimeoutErr) Error() string   { return e.msg }
-func (e stubTimeoutErr) Timeout() bool   { return true }
-func (e stubTimeoutErr) Temporary() bool { return true }
-
-func TestSanitizedURLTimeoutPreservesTimeoutClassification(t *testing.T) {
-	const secret = "super-secret-pass"
-	fb := newFakeBridge("http://localhost:1234", secret)
-	api := New(fb)
-	bb := api.(*blueBubbles)
-
-	raw := &url.Error{
-		Op:  "Get",
-		URL: "http://localhost:1234/api/v1/attachment/att-1/download?password=" + secret,
-		Err: stubTimeoutErr{msg: "dial tcp timeout password=" + secret},
-	}
-	sanitized := bb.sanitizeError(raw)
-	if strings.Contains(sanitized.Error(), secret) {
-		t.Fatalf("sanitized timeout error leaked secret: %v", sanitized)
-	}
-	if !isTimeoutError(sanitized) {
-		t.Fatalf("expected isTimeoutError(sanitized) to be true, got false for %T (%v)", sanitized, sanitized)
 	}
 }

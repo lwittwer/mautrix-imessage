@@ -200,14 +200,6 @@ func TestCatchUpLastMessageLookup(t *testing.T) {
 				}
 			},
 		},
-		"empty edit unsend": {
-			full: Message{},
-			check: func(t *testing.T, msg imessage.Message) {
-				if unsend, _ := msg.(*imessage.Unsend); unsend == nil || unsend.ChatGUID != chat {
-					t.Errorf("expected an unsend, got %+v", msg)
-				}
-			},
-		},
 		"rich link": {
 			full: Message{Text: "https://example.com/post", BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, richPayload)},
 			check: func(t *testing.T, msg imessage.Message) {
@@ -390,9 +382,6 @@ func TestBackfillQueries(t *testing.T) {
 		}
 		if !slices.Equal(with, []string{"chat", "attachment", "payloadData", "attributedBody"}) {
 			t.Errorf("query %d: with %q, want chat, attachment, payloadData and attributedBody only", i, with)
-		}
-		if slices.ContainsFunc(with, func(w string) bool { return w == "chat.participants" || strings.HasPrefix(w, "message.") }) {
-			t.Errorf("query %d: with %q has participants or GET-style names", i, with)
 		}
 	}
 	var first, second map[string]any

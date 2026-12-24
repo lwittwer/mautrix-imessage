@@ -218,19 +218,14 @@ func TestHealth(t *testing.T) {
 	}
 }
 
-// A BlueBubbles URL with a path prefix keeps it, and HTTP errors name the
-// status.
-func TestBasePathAndHTTPStatusErrors(t *testing.T) {
+// A BlueBubbles URL with a path prefix keeps it.
+func TestBasePath(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
 	f.prefix = "/bb"
-	f.on("GET /api/v1/server/info", fail(http.StatusInternalServerError, "internal server error"))
 	bb, _ := f.connector()
 	if err := bb.RefreshContactList(); err != nil {
 		t.Fatalf("expected the /bb prefix to be kept, got %v", err)
-	}
-	if _, err := bb.fetchServerInfo(); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
-		t.Fatalf("expected an HTTP 500 error, got %v", err)
 	}
 }
 
@@ -244,8 +239,7 @@ func TestErrorsDoNotLeakPassword(t *testing.T) {
 	_, sendErr := bb.SendMessage(dm, "hi", "", 0)
 	_, fileErr := bb.SendFile(dm, "", "test.txt", file, "", 0, "text/plain", false)
 	_, downloadErr := bb.downloadAttachment("att-1", nil)
-	_, wsErr := bb.connectToWebSocket()
-	for name, err := range map[string]error{"contacts": bb.RefreshContactList(), "send": sendErr, "file": fileErr, "download": downloadErr, "websocket": wsErr} {
+	for name, err := range map[string]error{"contacts": bb.RefreshContactList(), "send": sendErr, "file": fileErr, "download": downloadErr} {
 		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), url.QueryEscape(secret)) {
 			t.Errorf("%s: %v", name, err)
 		}

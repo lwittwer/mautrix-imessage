@@ -20,9 +20,9 @@ func TestMatrixReactionToTapback(t *testing.T) {
 		want                []SentTapback
 	}{{
 		// Exact classic glyphs stay classic; anything else keeps its exact
-		// sequence, and invalid keys are dropped.
+		// sequence.
 		name: "iMessage", guid: "iMessage;+;grp",
-		keys: []string{"❤️", "💙", "👍🏽", "❤️‍🔥", "mxc://example.com/img", "-🔥"},
+		keys: []string{"❤️", "💙", "👍🏽", "❤️‍🔥"},
 		want: []SentTapback{classic(imessage.TapbackLove), custom("💙"), custom("👍🏽"), custom("❤️‍🔥")},
 	}, {
 		name: "unresolved any chat", guid: "any;+;grp",

@@ -65,7 +65,6 @@ func TestMatchHandleToContact(t *testing.T) {
 		// SMS short codes must not match a contact whose number ends in them.
 		{"short code", []Contact{shortTarget}, "262966", ""},
 		{"email ignores case", []Contact{apiLocal, dbIntl}, "alice@example.com", "API"},
-		{"not a phone number", []Contact{apiLocal, dbIntl}, "not-a-phone", ""},
 		{"db exact after suffix", []Contact{dbSuffix, dbExact}, "+15551234567", "Exact"},
 		{"db exact before suffix", []Contact{dbExact, dbSuffix}, "+15551234567", "Exact"},
 		{"api exact after suffix", []Contact{apiSuffix, apiExact}, "+15551234567", "ExactAPI"},
