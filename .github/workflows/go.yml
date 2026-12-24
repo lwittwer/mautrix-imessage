@@ -27,10 +27,20 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Go deletes build cache entries that weren't used for 5 days, and setup-go
+      # only saves the cache again when go.sum changes. Once the saved cache is
+      # that old, the first go command would drop every -race object and the
+      # tests would recompile them all, on every run. Marking the cache as just
+      # trimmed prevents that.
+      - name: Keep restored build cache
+        run: |
+          mkdir -p "$(go env GOCACHE)"
+          date +%s > "$(go env GOCACHE)/trim.txt"
+
       - name: Install libolm
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libolm-dev
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libolm-dev
 
       - name: Check no untracked local agent notes committed
         run: |
