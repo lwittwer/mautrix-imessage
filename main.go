@@ -20,6 +20,8 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"sync"
@@ -77,8 +79,9 @@ type IMBridge struct {
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
-	// background tracks puppet profile updates spreading to portals, so Stop
-	// can wait for them before the database closes. backgroundStopped, under
+	// background tracks puppet profile updates spreading to portals and temp
+	// files being sent to iMessage, so Stop can wait for them before the
+	// database closes and the process exits. backgroundStopped, under
 	// backgroundMu, refuses new ones once Stop starts draining.
 	background        sync.WaitGroup
 	backgroundMu      sync.Mutex
@@ -462,6 +465,29 @@ func (br *IMBridge) goBackground(fn func()) {
 	if !br.backgroundStopped {
 		br.background.Go(fn)
 	}
+}
+
+// uploadTempDir creates a private temp dir for a file being sent to iMessage.
+// Stop waits for remove, which deletes it, so the process can't exit and leave
+// the file behind. It fails once Stop has drained.
+func (br *IMBridge) uploadTempDir() (dir string, remove func(), err error) {
+	br.backgroundMu.Lock()
+	defer br.backgroundMu.Unlock()
+	if br.backgroundStopped {
+		return "", nil, errors.New("bridge is stopping")
+	}
+	// MkdirTemp makes the dir accessible only to this user.
+	dir, err = os.MkdirTemp("", "mautrix-imessage-upload")
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to create temp dir: %w", err)
+	}
+	br.background.Add(1)
+	return dir, sync.OnceFunc(func() {
+		defer br.background.Done()
+		if err := os.RemoveAll(dir); err != nil {
+			br.ZLog.Warn().Err(err).Str("path", dir).Msg("Failed to remove temp dir")
+		}
+	}), nil
 }
 
 // stopBackground refuses new background jobs and waits for running ones.

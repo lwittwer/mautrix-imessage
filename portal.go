@@ -17,11 +17,9 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -2020,55 +2018,43 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 }
 
 func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.EncryptedFileInfo, filename, caption string, evt *event.Event, messageReplyID string, messageReplyPart int) (resp *imessage.SendResponse, err error) {
-	var data []byte
-	data, err = portal.MainIntent().DownloadBytes(url)
+	// Stop cancels the transfer, then waits for the temp files to be removed.
+	ctx, cancel := portal.bridge.stopContext()
+	defer cancel()
+	body, err := portal.MainIntent().DownloadContext(ctx, url)
 	if err != nil {
 		portal.sendErrorMessage(evt, fmt.Errorf("failed to download attachment: %w", err), "failed to download attachment", true, status.MsgStatusPermFailure)
 		portal.log.Errorfln("Failed to download media in %s: %v", evt.ID, err)
 		return
 	}
-	if file != nil {
-		err = file.DecryptInPlace(data)
-		if err != nil {
-			portal.sendErrorMessage(evt, fmt.Errorf("failed to decrypt attachment: %w", err), "failed to decrypt attachment", true, status.MsgStatusPermFailure)
-			portal.log.Errorfln("Failed to decrypt media in %s: %v", evt.ID, err)
-			return
-		}
-	}
+	defer body.Close()
 
-	if filename == "" {
-		filename = "file"
-	}
-	detectedMime := mimetype.Detect(data)
-	mimeType := detectedMime.String()
-	if filepath.Ext(filename) == "" {
-		ext := detectedMime.Extension()
-		if ext == ".oga" {
-			ext = ".ogg"
-		}
-		if ext != "" &&
-			(strings.HasPrefix(mimeType, "video/") || strings.HasPrefix(mimeType, "image/") || strings.HasPrefix(mimeType, "audio/")) {
-			filename += ext
-		}
-	}
-
-	var dir, filePath string
-	dir, filePath, err = imessage.SendFilePrepare(filename, data)
+	dir, removeDir, err := portal.bridge.uploadTempDir()
 	if err != nil {
 		portal.log.Errorfln("failed to prepare to send file: %v", err)
 		return
 	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			portal.log.Warnfln("Failed to remove temp dir %s: %v", dir, err)
-		}
-	}()
+	defer removeDir()
+	filePath := filepath.Join(dir, "download")
+	if action, saveErr := saveMatrixMedia(filePath, body, file); saveErr != nil {
+		// Don't make Stop wait for the error to be reported.
+		removeDir()
+		err = saveErr
+		portal.sendErrorMessage(evt, fmt.Errorf("failed to %s attachment: %w", action, err), "failed to "+action+" attachment", true, status.MsgStatusPermFailure)
+		portal.log.Errorfln("Failed to %s media in %s: %v", action, evt.ID, err)
+		return
+	}
+	filePath, filename, mimeType, err := nameMatrixMedia(filePath, filename)
+	if err != nil {
+		portal.log.Errorfln("failed to prepare to send file: %v", err)
+		return
+	}
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
 	// Only convert when sending to iMessage. SMS/RCS users probably don't want CAF.
 	if portal.effectiveService() == "iMessage" && isMSC3245Voice && strings.HasPrefix(mimeType, "audio/") {
-		filePath, err = convertVoiceMemoToCAF(context.TODO(), filePath)
+		filePath, err = convertVoiceMemoToCAF(ctx, filePath)
 		mimeType = "audio/x-caf"
 		isVoiceMemo = true
 		filename = filepath.Base(filePath)

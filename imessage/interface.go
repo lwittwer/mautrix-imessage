@@ -20,8 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -148,29 +146,4 @@ func (pc *PlatformConfig) Validate() error {
 		return errors.New("imessage.bluebubbles_url must include a host")
 	}
 	return nil
-}
-
-const (
-	tempFilePermissions os.FileMode = 0640
-	tempDirPermissions  os.FileMode = 0700
-)
-
-func SendFilePrepare(filename string, data []byte) (dir, filePath string, err error) {
-	dir, err = TempDir("mautrix-imessage-upload")
-	if err != nil {
-		return "", "", fmt.Errorf("failed to create temp dir: %w", err)
-	}
-	filePath = filepath.Join(dir, filename)
-	if err = os.WriteFile(filePath, data, tempFilePermissions); err != nil {
-		return "", "", fmt.Errorf("failed to write data to temp file: %w", err)
-	}
-	return dir, filePath, nil
-}
-
-func TempDir(name string) (string, error) {
-	path, err := os.MkdirTemp("", name)
-	if err != nil {
-		return "", err
-	}
-	return path, os.Chmod(path, tempDirPermissions)
 }

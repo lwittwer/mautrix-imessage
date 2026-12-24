@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -276,7 +277,7 @@ func (bb *blueBubbles) SetGroupAvatar(chatID, filename string, data []byte) erro
 		path:   "/icon",
 		client: clientMedia,
 		send:   true,
-		body:   form{fileKey: "icon", fileName: filename, file: data},
+		body:   form{fileKey: "icon", fileName: filename, file: bytes.NewReader(data), fileSize: int64(len(data))},
 	})
 	bb.forgetGroupPhoto(chatID)
 	return err

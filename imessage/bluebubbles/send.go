@@ -175,7 +175,16 @@ func (bb *blueBubbles) EditMessage(chatID string, targetGUID string, newText str
 func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, _ string, voiceMemo bool) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("filename", filename).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Bool("voiceMemo", voiceMemo).Msg("SendFile")
 
-	data, err := os.ReadFile(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file from SendFilePrepare
+	file, err := os.Open(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := file.Close(); err != nil {
+			bb.log.Warn().Err(err).Msg("Failed to close attachment after sending")
+		}
+	}()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +214,7 @@ func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string
 	msg, err := bb.postSend("send attachment", apiRequest{
 		path:   "/api/v1/message/attachment",
 		client: clientMedia,
-		body:   form{fields: fields, fileKey: "attachment", fileName: filename, file: data},
+		body:   form{fields: fields, fileKey: "attachment", fileName: filename, file: file, fileSize: info.Size()},
 	})
 	if err != nil {
 		return nil, err

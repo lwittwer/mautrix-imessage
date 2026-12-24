@@ -87,7 +87,27 @@ type form struct {
 	fields   map[string]string
 	fileKey  string
 	fileName string
-	file     []byte
+	file     io.ReaderAt
+	fileSize int64
+}
+
+// formBody is an encoded form. The file is read as it's sent, so one on disk
+// is never held in memory.
+type formBody struct {
+	head, tail  []byte
+	file        io.ReaderAt
+	fileSize    int64
+	contentType string
+}
+
+func (b *formBody) size() int64 {
+	return int64(len(b.head)) + b.fileSize + int64(len(b.tail))
+}
+
+// reader returns a new reader of the whole body, independent of earlier ones.
+func (b *formBody) reader() io.ReadCloser {
+	return io.NopCloser(io.MultiReader(
+		bytes.NewReader(b.head), io.NewSectionReader(b.file, 0, b.fileSize), bytes.NewReader(b.tail)))
 }
 
 // call sends r and decodes the response envelope.
@@ -159,6 +179,7 @@ func (bb *blueBubbles) newRequest(r apiRequest) (*http.Request, error) {
 		return nil, err
 	}
 	var body io.Reader
+	var upload *formBody
 	contentType := ""
 	switch b := r.body.(type) {
 	case nil:
@@ -166,11 +187,11 @@ func (bb *blueBubbles) newRequest(r apiRequest) (*http.Request, error) {
 			contentType = "application/json"
 		}
 	case form:
-		buf, ct, err := b.encode()
+		upload, err = b.encode()
 		if err != nil {
 			return nil, err
 		}
-		body, contentType = buf, ct
+		body, contentType = upload.reader(), upload.contentType
 	default:
 		payload, err := json.Marshal(b)
 		if err != nil {
@@ -186,35 +207,44 @@ func (bb *blueBubbles) newRequest(r apiRequest) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
+	if upload != nil {
+		// net/http only works these out for in-memory bodies.
+		req.ContentLength = upload.size()
+		req.GetBody = func() (io.ReadCloser, error) { return upload.reader(), nil }
+	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 	return req, nil
 }
 
-func (f form) encode() (*bytes.Buffer, string, error) {
+func (f form) encode() (*formBody, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	for key, value := range f.fields {
 		if err := w.WriteField(key, value); err != nil {
-			return nil, "", err
+			return nil, err
 		}
 	}
 	fileName := f.fileName
 	if fileName == "" {
 		fileName = "attachment"
 	}
-	part, err := w.CreateFormFile(f.fileKey, fileName)
-	if err != nil {
-		return nil, "", err
+	if _, err := w.CreateFormFile(f.fileKey, fileName); err != nil {
+		return nil, err
 	}
-	if _, err := part.Write(f.file); err != nil {
-		return nil, "", err
-	}
+	// The file goes here, between its part header and the closing boundary.
+	headLen := buf.Len()
 	if err := w.Close(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return &buf, w.FormDataContentType(), nil
+	return &formBody{
+		head:        buf.Bytes()[:headLen],
+		tail:        buf.Bytes()[headLen:],
+		file:        f.file,
+		fileSize:    f.fileSize,
+		contentType: w.FormDataContentType(),
+	}, nil
 }
 
 // requestFailed sanitizes err, marks send timeouts, and logs the failure
