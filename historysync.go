@@ -844,7 +844,6 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 	}()
 	portal.log.Debugfln("Inserting %d event IDs to database to finish backfill", len(eventIDs))
 	saveErr := portal.finishBackfill(txn, eventIDs, metas)
-	portal.Update(txn)
 	if err = txn.Commit(); err != nil {
 		return errors.Join(saveErr, fmt.Errorf("failed to commit transaction: %w", err))
 	}

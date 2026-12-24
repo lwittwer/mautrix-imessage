@@ -2,12 +2,15 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -769,4 +772,53 @@ func TestReIDDuringAsyncUpload(t *testing.T) {
 	// would order the re-ID before the upload's log line for the detector.
 	time.Sleep(50 * time.Millisecond)
 	waitUntil(t, func() bool { return failedUploads() == 1 }, "the failed upload")
+}
+
+// Saving a batch only stores its messages. It must not write back the portal's
+// other columns, which a rename may be changing.
+func TestBackfillLeavesPortalRowAlone(t *testing.T) {
+	t.Parallel()
+	r := newTapbackRoom(t)
+	seedPuppet(r.br, friend, "Old Name", id.ContentURI{}) // named, so backfill doesn't sync it
+	if _, err := r.br.DB.Exec("UPDATE portal SET name='New Name' WHERE guid=$1", r.portal.GUID); err != nil {
+		t.Fatal(err)
+	}
+	r.backfill(incomingText(r.portal.GUID, "text-1", friend, "missed"), r.tapback("tapback-1", "target-1", time.Second, imessage.TapbackLove, false))
+	if r.br.DB.Message.GetByGUID(r.portal.GUID, "text-1", 0) == nil || r.stored("target-1") == nil {
+		t.Fatal("expected the batch stored")
+	}
+	if name := r.br.DB.Portal.GetByGUID(r.portal.GUID).Name; name != "New Name" {
+		t.Fatalf("expected the stored name untouched, got %q", name)
+	}
+}
+
+// Backfill can start a rename of the room in the background, by syncing the
+// sender's ghost, and then save its batch while the rename writes the portal.
+// The rename starts inside the save's transaction and the batch is empty,
+// because any SQLite call in between would order the two and hide a race from
+// the detector. Run under -race.
+func TestBackfillSaveDuringRename(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	puppet := seedPuppet(br, friend, "Old Name", id.ContentURI{})
+	var renames sync.WaitGroup
+	started := false
+	zlog := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(_ *zerolog.Event, _ zerolog.Level, msg string) {
+		if strings.HasPrefix(msg, "Inserting ") {
+			started = true
+			renames.Go(func() { puppet.updatePortalNameValue("New Name") })
+		}
+	}))
+	br.ZLog = &zlog
+	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
+	if err := portal.addBackfillToDB(nil, nil); err != nil {
+		t.Error(err)
+	}
+	renames.Wait()
+	if !started {
+		t.Fatal("expected the rename to start while the batch was saved")
+	}
+	if name := br.DB.Portal.GetByGUID(portal.GUID).Name; name != "New Name" {
+		t.Fatalf("expected the new name stored, got %q", name)
+	}
 }
