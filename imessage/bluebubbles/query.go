@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"slices"
@@ -256,9 +257,10 @@ func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 	return &one.Data, nil
 }
 
-// queryChats lists chats newest-activity first. With stopBeforeCreatedMs set,
-// it stops paginating after a page ending in a chat whose last message is
-// older than that.
+// queryChats lists chats newest-activity first within each page: BlueBubbles
+// pages by chat row and only sorts what is on the page. With
+// stopBeforeCreatedMs set, it stops paginating after a page ending in a chat
+// whose last message is older than that.
 func (bb *blueBubbles) queryChats(stopBeforeCreatedMs int64) ([]Chat, error) {
 	query := ChatQueryRequest{
 		Limit: maxQueryPage,
@@ -288,11 +290,13 @@ func (bb *blueBubbles) queryChats(stopBeforeCreatedMs int64) ([]Chat, error) {
 	}
 }
 
+// GetChatsWithMessagesAfter lists the chats active since minDate, newest first.
 func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.ChatIdentifier, error) {
 	chats, err := bb.queryChats(minDate.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
+	slices.SortStableFunc(chats, func(a, b Chat) int { return cmp.Compare(lastActivity(b), lastActivity(a)) })
 	var resp []imessage.ChatIdentifier
 	for _, chat := range chats {
 		if chat.LastMessage == nil || chat.LastMessage.DateCreated/1000 < minDate.Unix() {
@@ -308,6 +312,14 @@ func (bb *blueBubbles) GetChatsWithMessagesAfter(minDate time.Time) ([]imessage.
 		resp = append(resp, imessage.ChatIdentifier{ChatGUID: chat.GUID, ThreadID: chat.GroupID})
 	}
 	return resp, nil
+}
+
+// lastActivity is when chat's last message was created, or 0 without one.
+func lastActivity(chat Chat) int64 {
+	if chat.LastMessage == nil {
+		return 0
+	}
+	return chat.LastMessage.DateCreated
 }
 
 // breadcrumbScanLimit is the size of the first page

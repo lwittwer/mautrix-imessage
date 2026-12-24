@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +174,38 @@ func TestURLCredentialKeysAreRedacted(t *testing.T) {
 		if got := u.Query().Get(key); got != "REDACTED" {
 			t.Errorf("%s = %q, want REDACTED", key, got)
 		}
+	}
+}
+
+// BlueBubbles pages chats by row and sorts each page on its own, so an old
+// chat with a new message can come after a newer chat's older one.
+func TestChatsWithMessagesAfterNewestFirst(t *testing.T) {
+	t.Parallel()
+	const first, second, third = "iMessage;-;+15550000001", "iMessage;-;+15550000002", "iMessage;-;+15550000003"
+	now := time.Now()
+	active := func(guid string, ago time.Duration) Chat {
+		return Chat{GUID: guid, LastMessage: &Message{GUID: "last-" + guid, DateCreated: now.Add(-ago).UnixMilli()}}
+	}
+	pages := [][]Chat{
+		{active(second, 2*time.Minute), active(third, 3*time.Minute)},
+		{active(first, time.Minute), {GUID: "iMessage;-;+15550000004"}},
+	}
+	f := newFakeBB(t)
+	f.on("POST /api/v1/chat/query", func(req *bbRequest) (int, any) {
+		var q ChatQueryRequest
+		req.decode(t, &q)
+		return http.StatusOK, page(pages[q.Offset/2], 2, 4, 2, int64(q.Offset))
+	})
+	bb, _ := f.connector()
+	chats, err := bb.GetChatsWithMessagesAfter(now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, chat := range chats {
+		got = append(got, chat.ChatGUID)
+	}
+	if want := []string{first, second, third}; !slices.Equal(got, want) {
+		t.Fatalf("chats %v, want %v", got, want)
 	}
 }
