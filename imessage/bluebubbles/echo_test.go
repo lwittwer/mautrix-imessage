@@ -135,7 +135,9 @@ func TestOwnUnsendEchoes(t *testing.T) {
 	// Catch-up mustn't replay them either, before or after a restart: the
 	// portal may be gone, and routing could recreate its room.
 	for _, conn := range []*blueBubbles{bb, New(fb).(*blueBubbles)} {
-		conn.runReconnectCatchUp(now.Add(-time.Minute))
+		if err := conn.runReconnectCatchUp(now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
 		noMessage(t, conn, "expected catch-up not to replay own unsends")
 	}
 
@@ -271,7 +273,9 @@ func TestEmptyEditsAreUnsends(t *testing.T) {
 	if evt, ok := recvEvent[imessage.Event](bb, nil); ok {
 		t.Fatalf("expected no receipts for empty-edit unsends, got %#v", evt)
 	}
-	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	if err := bb.runReconnectCatchUp(now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	replayed := map[string]bool{}
 	for range msgs {
 		replayed[mustRecvMessage[*imessage.Unsend](t, bb).GUID] = true

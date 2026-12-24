@@ -239,8 +239,7 @@ func (bb *blueBubbles) reconnect() bool {
 		bb.sendBridgeState("CONNECTED", "", "")
 		bb.log.Info().Int("attempt", attempt).Msg("Successfully reconnected to BlueBubbles WebSocket")
 
-		catchUpSince := bb.computeCatchUpSince(prevDisconnect, now)
-		go bb.runReconnectCatchUp(catchUpSince)
+		bb.requestCatchUp(bb.computeCatchUpSince(prevDisconnect, now))
 		return true
 	}
 }

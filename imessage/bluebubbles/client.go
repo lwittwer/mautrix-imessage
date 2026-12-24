@@ -35,6 +35,7 @@ const (
 	defaultCatchUpExtraMargin     = 30 * time.Second
 	defaultEditRetractLookback    = 20 * time.Minute
 	defaultCatchUpChatScanWindow  = 24 * time.Hour
+	defaultCatchUpRetryDelay      = 1 * time.Minute
 )
 
 // BlueBubbles Server (Node) closes idle keep-alive sockets after ~5s. Drop
@@ -120,9 +121,16 @@ type blueBubbles struct {
 	lastCatchUpMsgs   int
 	lastCatchUpErr    string
 
+	// catchUpMu is held while a catch-up runs.
 	catchUpMu             sync.Mutex
 	catchUpOverlap        time.Duration
 	catchUpChatScanWindow time.Duration
+	catchUpRetryDelay     time.Duration
+	catchUpWake           chan struct{}
+	// catchUpSince is where the next catch-up starts: the earliest time from
+	// which messages may have been missed, or zero if there is nothing to do.
+	catchUpSinceMu sync.Mutex
+	catchUpSince   time.Time
 
 	usingPrivateAPI atomic.Bool
 }
@@ -157,6 +165,8 @@ func New(bridge imessage.Bridge) imessage.API {
 		reconnectBaseDelay:    defaultReconnectBaseDelay,
 		reconnectMaxDelay:     defaultReconnectMaxDelay,
 		catchUpChatScanWindow: defaultCatchUpChatScanWindow,
+		catchUpRetryDelay:     defaultCatchUpRetryDelay,
+		catchUpWake:           make(chan struct{}, 1),
 
 		ctx:    ctx,
 		cancel: cancel,
@@ -306,6 +316,7 @@ func (bb *blueBubbles) Start() error {
 	bb.sendBridgeState("CONNECTED", "", "")
 
 	go bb.wsLoop()
+	go bb.catchUpLoop()
 	// Skip the connector's own hourly contact refresh ticker when bridge-level
 	// PeriodicSync is enabled, since PeriodicSync already calls
 	// RefreshContactList() and reconciles contact profiles on the same cadence.

@@ -137,7 +137,9 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 		Text: "full edited text", Handle: handle("+15554445555"), Chats: []Chat{{GUID: "iMessage;-;+15554445555"}},
 	}}, 1, 1, 1, 0)))
 	bb, _ := f.connector()
-	bb.runReconnectCatchUp(since)
+	if err := bb.runReconnectCatchUp(since); err != nil {
+		t.Fatal(err)
+	}
 
 	got := map[string]imessage.Message{}
 	for msg, ok := recvMessage(bb, nil); ok; msg, ok = recvMessage(bb, nil) {
