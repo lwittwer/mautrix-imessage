@@ -17,9 +17,11 @@
 package main
 
 import (
+	"sync"
 	"time"
 
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -28,6 +30,10 @@ type iMessageHandler struct {
 	bridge *IMBridge
 	log    log.Logger
 	stop   chan struct{}
+
+	// typing holds the rooms with a running sendTyping goroutine.
+	typing     map[id.RoomID]*typingUpdate
+	typingLock sync.Mutex
 }
 
 func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
@@ -35,6 +41,7 @@ func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
 		bridge: bridge,
 		log:    bridge.Log.Sub("iMessage"),
 		stop:   make(chan struct{}),
+		typing: make(map[id.RoomID]*typingUpdate),
 	}
 }
 
@@ -141,6 +148,7 @@ func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 			return
 		}
 	}
+	imh.endTypingBefore(portal, msg)
 	ok, stopped := portal.enqueue(imessage.MessageEvent{Message: msg}, PortalBufferTimeout)
 	switch {
 	case ok:
@@ -222,21 +230,6 @@ func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
 			_, _ = target.enqueue(evt, PortalBufferTimeout)
 			return
 		}
-	}
-}
-
-func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
-	portal := imh.bridge.GetPortalByGUIDIfExists(notif.ChatGUID)
-	if portal == nil || len(portal.MXID) == 0 {
-		return
-	}
-	_, err := portal.MainIntent().UserTyping(portal.MXID, notif.Typing, 60*time.Second)
-	if err != nil {
-		action := "typing"
-		if !notif.Typing {
-			action = "not typing"
-		}
-		portal.log.Warnfln("Failed to mark %s as %s in %s: %v", portal.MainIntent().UserID, action, portal.MXID, err)
 	}
 }
 
