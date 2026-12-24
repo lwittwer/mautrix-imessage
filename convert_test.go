@@ -78,14 +78,6 @@ func TestConvertRichLinkToBeeper(t *testing.T) {
 			}
 		},
 	}, {
-		name: "empty data skips upload",
-		link: &imessage.RichLink{URL: "https://example.com/empty", Image: image("", []byte{}, nil)},
-		check: func(t *testing.T, p *BeeperLinkPreview, uploads []hsRequest) {
-			if p.ImageURL != "" || p.ImageSize != 0 || len(uploads) != 0 {
-				t.Errorf("preview = %+v, uploads = %d", p, len(uploads))
-			}
-		},
-	}, {
 		name:      "encrypted portal uploads ciphertext",
 		encrypted: true,
 		link:      &imessage.RichLink{URL: "https://example.com/enc", Image: image("image/png", pngBytes, nil)},

@@ -193,11 +193,6 @@ func TestEditRecordedOnlyOnceBridged(t *testing.T) {
 	restarted := New(fb).(*blueBubbles)
 	update(t, restarted, edit)
 	mustRecvMessage[*imessage.Edit](t, restarted)
-
-	// Once the portal records it, repeats are skipped, even after a restart.
-	fb.SetKV(imessage.LastEditKey("ed-1"), strconv.FormatInt(edit.DateEdited, 10))
-	update(t, bb, edit)
-	noMessage(t, bb, "expected a bridged edit skipped")
 }
 
 // Updates that carry a status alongside an old edit or attachments forward

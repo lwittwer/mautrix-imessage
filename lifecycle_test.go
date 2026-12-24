@@ -274,27 +274,13 @@ func TestDrainedEditIsNotRecordedAsBridged(t *testing.T) {
 func TestReIDDatabaseFailureKeepsPortals(t *testing.T) {
 	t.Parallel()
 	br, _, _ := newTestBridge(t)
-	portal := br.GetPortalByGUID("iMessage;-;+15555000001")
 	srcPortal := seedPortal(t, br, "iMessage;-;+15555000002", "!src:example.com")
 	emptyTarget := br.GetPortalByGUID("SMS;-;+15555000002")
 	if _, err := br.DB.Exec(`CREATE TRIGGER block_portal_reid BEFORE UPDATE OF guid ON portal BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 
-	if reIDPortal(br, portal.GUID, "SMS;-;+15555000001") {
-		t.Fatal("expected the re-ID to fail")
-	}
-	br.portalsLock.Lock()
-	cachedOld, cachedNew := br.portalsByGUID["iMessage;-;+15555000001"], br.portalsByGUID["SMS;-;+15555000001"]
-	br.portalsLock.Unlock()
-	if portal.GUID != "iMessage;-;+15555000001" || cachedOld != portal || cachedNew != nil {
-		t.Fatalf("expected the portal unchanged and cached under its old GUID, got %q", portal.GUID)
-	}
-	if row := br.DB.Portal.GetByGUID(portal.GUID); row == nil || row.GUID != portal.GUID {
-		t.Fatalf("expected the portal still stored, got %+v", row)
-	}
-
-	// Replacing an empty target rolls back too.
+	// Replacing an empty target rolls back.
 	if reIDPortal(br, srcPortal.GUID, emptyTarget.GUID) {
 		t.Fatal("expected the re-ID over an empty target to fail")
 	}

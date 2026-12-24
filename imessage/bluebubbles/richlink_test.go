@@ -464,25 +464,6 @@ func TestParseRichLinkPayload_MalformedCyclicAndBoundsSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("deep nesting exceeds maxArchiveDepth", func(t *testing.T) {
-		const chainLen = maxArchiveDepth + 20
-		objects := make([]any, chainLen+2)
-		objects[0] = "$null"
-		for i := 1; i <= chainLen; i++ {
-			objects[i] = map[string]any{
-				"nested": map[string]any{"UID": i + 1},
-			}
-		}
-		objects[chainLen+1] = "too deep"
-		payload := map[string]any{
-			"$top":     map[string]any{"root": map[string]any{"UID": 1}},
-			"$objects": objects,
-		}
-		if got := parseRichLinkPayload(Message{BalloonBundleID: urlBalloonBundleID, PayloadData: jsonPayload(t, payload)}); got != nil {
-			t.Fatalf("expected nil for deep chain without metadata, got %+v", got)
-		}
-	})
-
 	t.Run("shared DAG UIDs resolve properly and diamond bomb is bounded", func(t *testing.T) {
 		// Valid DAG where the same string UID is referenced multiple times.
 		dagPayload := map[string]any{

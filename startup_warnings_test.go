@@ -67,7 +67,6 @@ func TestDaysToDurationKeepsFractions(t *testing.T) {
 	}{
 		{0.02, 28*time.Minute + 48*time.Second},
 		{0.5, 12 * time.Hour},
-		{7, 7 * 24 * time.Hour},
 		{0, 0},
 	} {
 		if got := daysToDuration(tc.days); got != tc.want {

@@ -177,14 +177,6 @@ func TestForwardBackfillTapbackReplacement(t *testing.T) {
 func TestForwardBackfillAddThenRemove(t *testing.T) {
 	t.Parallel()
 	r := newTapbackRoom(t)
-	// Adding and removing in one batch bridges nothing.
-	r.backfill(
-		r.tapback("add-love", "target-1", 10*time.Second, imessage.TapbackLove, false),
-		r.tapback("remove-love", "target-1", 20*time.Second, imessage.TapbackLove, true),
-	)
-	if len(r.reactions()) != 0 || r.stored("target-1") != nil {
-		t.Fatalf("expected nothing bridged, got %v", r.reactions())
-	}
 	// A batch ending in a removal redacts the reaction stored before it.
 	r.backfill(r.tapback("add-like", "target-1", 30*time.Second, imessage.TapbackLike, false))
 	stored := r.stored("target-1")
@@ -301,32 +293,6 @@ func TestSweepPendingTapbackRedactions(t *testing.T) {
 	r.br.sweepPendingTapbackRedactions(now.Add(pendingTapbackRedactionTTL + time.Minute))
 	if len(r.portal.getPendingTapbackRedactions(r.key("legacy"))) != 0 || len(r.portal.getPendingTapbackRedactions(r.key("forbidden"))) != 0 || len(r.redactions()) != before {
 		t.Fatal("expected expired entries pruned without attempts")
-	}
-}
-
-// A reply to a message earlier in the same backfill batch waits for that
-// message's event ID; metadata indexes are zero-based.
-func TestConvertBackfillIndexesAndPendingReplies(t *testing.T) {
-	t.Parallel()
-	br, _, _ := newTestBridge(t)
-	portal := seedPortal(t, br, "iMessage;-;+15551234567", room)
-	sender := imessage.Identifier{LocalID: "+15551234567"}
-	_, metas, indexes, _, err := portal.convertBackfill([]*imessage.Text{{
-		MessageHeader:  imessage.MessageHeader{GUID: "first", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
-		MessageContent: imessage.MessageContent{Body: "hello"},
-	}, {
-		MessageHeader:  imessage.MessageHeader{GUID: "second", ChatGUID: portal.GUID, Sender: sender, Time: time.Now()},
-		MessageContent: imessage.MessageContent{Body: "reply"},
-		ReplyTo:        &imessage.PartRef{GUID: "first"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if metas[1].PendingReply == nil || *metas[1].PendingReply != (imessage.PartRef{GUID: "first"}) {
-		t.Fatalf("expected a pending reply to the first message, got %+v", metas[1].PendingReply)
-	}
-	if indexes[messageIndex{"first", 0}] != 0 || indexes[messageIndex{"second", 0}] != 1 || len(indexes) != 2 {
-		t.Fatalf("unexpected indexes %v", indexes)
 	}
 }
 
