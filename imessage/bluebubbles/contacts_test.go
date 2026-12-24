@@ -182,6 +182,7 @@ func TestRefreshContactListSerialized(t *testing.T) {
 	})
 	bb, _ := f.connector()
 	bb.contacts = alice("V1")
+	held := bb.matchHandleToContact("+15551234567")
 
 	errs := make(chan error, 2)
 	var releaseOnce sync.Once
@@ -207,6 +208,9 @@ func TestRefreshContactListSerialized(t *testing.T) {
 	info, err := bb.GetContactInfo("+15551234567")
 	if peak.Load() != 1 || calls.Load() != 2 || err != nil || info.LastName != "V3" {
 		t.Fatalf("peak %d, calls %d, final %+v, %v", peak.Load(), calls.Load(), info, err)
+	}
+	if held.LastName != "V1" {
+		t.Fatalf("a refresh changed a contact already looked up: %+v", held)
 	}
 }
 

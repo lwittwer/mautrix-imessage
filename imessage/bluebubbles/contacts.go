@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sahilm/fuzzy"
 
@@ -36,21 +37,37 @@ func (bb *blueBubbles) contactRefreshLoop() {
 	}
 }
 
-// contactMatch reports whether contact c has address exactly, or else which of
-// its phone numbers matches address by suffix (as with and without a country
-// code).
-func contactMatch(c Contact, address string) (exact bool, suffixNumber string) {
-	if strings.Contains(address, "@") {
-		trimmed := strings.TrimSpace(address)
+// mayMatchDigits reports whether number could equal digits, or be a suffix of
+// it or the reverse, by comparing them from the end. Lookups scan every contact
+// and most numbers differ within a digit or two, so this skips normalising them.
+func mayMatchDigits(number, digits string) bool {
+	for i, j := len(number)-1, len(digits)-1; i >= 0 && j >= 0; i-- {
+		switch c := number[i]; {
+		case c >= utf8.RuneSelf:
+			return true // possibly a non-ASCII digit: leave it to numericOnly
+		case c < '0' || c > '9':
+		case c != digits[j]:
+			return false
+		default:
+			j--
+		}
+	}
+	return true
+}
+
+// contactMatch reports whether contact c has the address exactly, or else which
+// of its phone numbers matches by suffix (as with and without a country code).
+// The address is either email, trimmed, or numericAddress, from numericOnly.
+func contactMatch(c *Contact, email, numericAddress string) (exact bool, suffixNumber string) {
+	if email != "" {
 		return slices.ContainsFunc(c.Emails, func(e Email) bool {
-			return strings.EqualFold(strings.TrimSpace(e.Address), trimmed)
+			return strings.EqualFold(strings.TrimSpace(e.Address), email)
 		}), ""
 	}
-	numericAddress := numericOnly(address)
-	if numericAddress == "" {
-		return false, ""
-	}
 	for _, p := range c.PhoneNumbers {
+		if !mayMatchDigits(p.Address, numericAddress) {
+			continue
+		}
 		numericPhone := numericOnly(p.Address)
 		switch {
 		case numericPhone == "":
@@ -70,24 +87,33 @@ func contactMatch(c Contact, address string) (exact bool, suffixNumber string) {
 // matchHandleToContact finds the contact for address. Exact matches beat
 // suffix matches, and contacts from the Mac's database ("db") beat others.
 // Ambiguous suffix matches stay unresolved, so contact order can't pick the
-// wrong person's name or avatar.
+// wrong person's name or avatar. The result stays valid after a refresh, which
+// replaces bb.contacts and never changes its elements; callers must not either.
 func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
+	var email, numericAddress string
+	if strings.Contains(address, "@") {
+		email = strings.TrimSpace(address)
+	} else if numericAddress = numericOnly(address); numericAddress == "" {
+		return nil
+	}
+
 	bb.contactsLock.RLock()
 	defer bb.contactsLock.RUnlock()
 
 	type suffixCandidate struct {
-		contact       Contact
+		contact       *Contact
 		matchedNumber string
 	}
 	var exactOther *Contact
 	var suffixDB, suffixAPI []suffixCandidate
-	for _, c := range bb.contacts {
-		exact, suffixNumber := contactMatch(c, address)
+	for i := range bb.contacts {
+		c := &bb.contacts[i]
+		exact, suffixNumber := contactMatch(c, email, numericAddress)
 		switch {
 		case exact && c.SourceType == "db":
-			return &c
+			return c
 		case exact && exactOther == nil:
-			exactOther = &c
+			exactOther = c
 		case exact:
 		case suffixNumber != "" && c.SourceType == "db":
 			suffixDB = append(suffixDB, suffixCandidate{c, suffixNumber})
@@ -105,9 +131,9 @@ func (bb *blueBubbles) matchHandleToContact(address string) *Contact {
 				return nil
 			}
 		}
-		return &suffixDB[0].contact
+		return suffixDB[0].contact
 	case len(suffixDB) == 0 && len(suffixAPI) == 1:
-		return &suffixAPI[0].contact
+		return suffixAPI[0].contact
 	}
 	return nil
 }
