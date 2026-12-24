@@ -27,6 +27,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The cache is only saved when go.sum or the Go version changes, but Go
+      # deletes build cache entries that haven't been used for 5 days. Without
+      # this, a restored cache older than that is trimmed by the first go
+      # command and the race-enabled dependencies (such as SQLite) are rebuilt
+      # on every run.
+      - name: Keep restored Go build cache from expiring
+        run: |
+          cache="$(go env GOCACHE)"
+          if [ -d "$cache" ]; then
+            find "$cache" -type f -exec touch {} +
+          fi
+
       - name: Install libolm
         run: |
           sudo apt-get update
