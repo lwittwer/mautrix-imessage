@@ -844,7 +844,7 @@ func (portal *Portal) UpdateName(name string, intent *appservice.IntentAPI) *id.
 			portal.log.Warnln("Failed to set room name:", err)
 			return nil
 		}
-		portal.Name = name
+		portal.storeMeta(func() { portal.Name = name })
 		portal.UpdateBridgeInfo()
 		return &resp.EventID
 	}

@@ -1106,3 +1106,20 @@ func TestLastSeenHandleKeepsConcurrentRename(t *testing.T) {
 		t.Fatalf("expected the new name and last seen handle stored, got %+v", row)
 	}
 }
+
+// A group rename from iMessage is stored right away, not only by a later sync.
+func TestGroupRenameIsStored(t *testing.T) {
+	t.Parallel()
+	const guid, member = "iMessage;+;chat-renamed", "+15559400007"
+	br, _, hs := newTestBridge(t)
+	seedPuppet(br, member, "Alice", id.ContentURI{})
+	portal := seedPortal(t, br, guid, room)
+	header := incomingText(guid, "rename-1", member, "").MessageHeader
+	portal.HandleiMessage(&imessage.Rename{MessageHeader: header, NewName: "New Name"})
+	if got := hs.state(room, "m.room.name", "")["name"]; got != "New Name" {
+		t.Fatalf("expected the room renamed, got %v", got)
+	}
+	if row := br.DB.Portal.GetByGUID(guid); row == nil || row.Name != "New Name" {
+		t.Fatalf("expected the new name stored, got %+v", row)
+	}
+}
