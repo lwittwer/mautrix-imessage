@@ -358,7 +358,8 @@ func applyMeta(portal *Portal, meta func(portal *Portal) func()) {
 
 // storeMeta runs set and stores the portal, unless it was retired or deleted,
 // in which case it returns false: its row is gone, and a new portal may have
-// taken over its GUID. Every such path holds br.portalsLock.
+// taken over its GUID. Every such path holds br.portalsLock, which also keeps
+// two calls from storing the row with each other's old values.
 func (portal *Portal) storeMeta(set func()) bool {
 	portal.bridge.portalsLock.Lock()
 	defer portal.bridge.portalsLock.Unlock()

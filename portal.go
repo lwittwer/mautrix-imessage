@@ -2896,8 +2896,7 @@ func (portal *Portal) HandleiMessage(msg imessage.Message) {
 	portal.noteMessageService(header.Service)
 	if portal.IsPrivateChat() && header.ChatGUID != portal.LastSeenHandle {
 		portal.log.Debugfln("Updating last seen handle from %s to %s", portal.LastSeenHandle, header.ChatGUID)
-		portal.LastSeenHandle = header.ChatGUID
-		portal.Update(nil)
+		portal.storeMeta(func() { portal.LastSeenHandle = header.ChatGUID })
 	}
 
 	switch msg := msg.(type) {

@@ -1053,3 +1053,56 @@ func TestRetiredPortalDropsBackgroundMetaUpdate(t *testing.T) {
 		})
 	}
 }
+
+// A message that changes the portal's last seen handle stores the whole row,
+// so it must not write back the name from before a rename that overlaps it.
+func TestLastSeenHandleKeepsConcurrentRename(t *testing.T) {
+	t.Parallel()
+	const handle, guid = "+15559400006", "iMessage;-;+15559400006"
+	br, _, _ := newTestBridge(t)
+	puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
+	portal := seedPortal(t, br, guid, room)
+
+	// Hold the only database connection, so the loop has read the row's values
+	// but can't store them yet.
+	db := br.DB.RawDB
+	db.SetMaxOpenConns(1)
+	held, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			if err := held.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	defer release()
+	waits := db.Stats().WaitCount
+	if ok, _ := portal.enqueue(imessage.MessageEvent{Message: incomingText(guid, "in-1", handle, "hi")}, time.Second); !ok {
+		t.Fatal("failed to queue the message")
+	}
+	waitUntil(t, func() bool { return db.Stats().WaitCount > waits }, "the loop to wait for the database")
+
+	// The loop keeps waiting until a connection is returned, but the rename can
+	// open its own. Storing the name is the first thing it does with it: the
+	// room's own name isn't set, as that would use the database before.
+	db.SetMaxOpenConns(2)
+	renamed := make(chan struct{})
+	go func() {
+		puppet.updatePortalNameValue("New Name")
+		close(renamed)
+	}()
+	select {
+	case <-renamed:
+	case <-time.After(200 * time.Millisecond): // it waits for the loop
+	}
+	release()
+	waitClosed(t, renamed, "the rename")
+	flushPortalLoop(t, portal)
+	if row := br.DB.Portal.GetByGUID(guid); row == nil || row.Name != "New Name" || row.LastSeenHandle != guid {
+		t.Fatalf("expected the new name and last seen handle stored, got %+v", row)
+	}
+}
