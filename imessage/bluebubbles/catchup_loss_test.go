@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,7 +59,8 @@ func startAfterOutage(t *testing.T, f *fakeBB, bb *blueBubbles, lost time.Time) 
 	return f.nextConn(t)
 }
 
-// recvGUIDs waits for every message in want, ignoring repeats and others.
+// recvGUIDs waits for every new message in want, ignoring repeats, edits and
+// other messages.
 func recvGUIDs(t *testing.T, bb *blueBubbles, want ...string) {
 	t.Helper()
 	missing := map[string]bool{}
@@ -70,7 +73,9 @@ func recvGUIDs(t *testing.T, bb *blueBubbles, want ...string) {
 		if !ok {
 			t.Fatalf("%d of %d messages never delivered: %v", len(missing), len(want), missing)
 		}
-		delete(missing, msg.Header().GUID)
+		if _, isText := msg.(*imessage.Text); isText {
+			delete(missing, msg.Header().GUID)
+		}
 	}
 }
 
@@ -218,5 +223,174 @@ func TestCatchUpSkipsReplacedTapbacks(t *testing.T) {
 	}
 	if want := []string{"tb-2", "tb-3", "tb-4", "tb-5", "tb-6"}; !slices.Equal(got, want) {
 		t.Fatalf("replayed %v, want %v", got, want)
+	}
+}
+
+// liveServer answers dm's message query with every message sent through live
+// so far, as BlueBubbles does.
+type liveServer struct {
+	bb   *blueBubbles
+	mu   sync.Mutex
+	msgs []Message
+}
+
+func newLiveServer(t *testing.T, f *fakeBB) *liveServer {
+	t.Helper()
+	s := &liveServer{}
+	f.onChatMessages(dm, func(req *bbRequest) (int, any) {
+		var q MessageQueryRequest
+		req.decode(t, &q)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		newest := slices.Clone(s.msgs)
+		slices.Reverse(newest)
+		end := min(q.Offset+q.Limit, len(newest))
+		return http.StatusOK, page(newest[q.Offset:end], int64(end-q.Offset), int64(len(newest)), int64(q.Limit), int64(q.Offset))
+	})
+	f.on("POST /api/v1/chat/query", func(*bbRequest) (int, any) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.msgs) == 0 {
+			return http.StatusOK, page([]Chat{}, 0, 0, 1000, 0)
+		}
+		return http.StatusOK, page([]Chat{{GUID: dm, LastMessage: &s.msgs[len(s.msgs)-1]}}, 1, 1, 1000, 0)
+	})
+	s.bb, _, _ = f.started(t)
+	return s
+}
+
+func (s *liveServer) add(raw Message) Message {
+	raw.Chats = []Chat{{GUID: dm}}
+	raw.Handle = Handle{Address: "+15551234567", Service: "iMessage"}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.msgs = append(s.msgs, raw)
+	return raw
+}
+
+// live adds raw and delivers its websocket event.
+func (s *liveServer) live(t *testing.T, raw Message) {
+	t.Helper()
+	if err := s.bb.handleNewMessage(s.add(raw)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Live messages that arrive while the event buffer is full are caught up once
+// it has room, without a disconnect. Those with attachments don't leave temp
+// files behind.
+func TestDroppedLiveMessagesAreCaughtUp(t *testing.T) {
+	// Not parallel: it sets TMPDIR to count temp files.
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "att"}, []byte("bytes"))
+	s := newLiveServer(t, f)
+	start := time.Now().UnixMilli()
+	var want []string
+	for i := range cap(s.bb.events) + 44 {
+		raw := Message{GUID: fmt.Sprintf("live-%d", i), DateCreated: start + int64(i), Text: "live"}
+		if i == cap(s.bb.events) {
+			raw.Attachments = []Attachment{{GUID: "att"}}
+			// Catch-up must start when it was sent, not when it was edited.
+			raw.DateEdited = start + 1000
+		}
+		s.live(t, raw)
+		want = append(want, raw.GUID)
+	}
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Fatalf("expected the dropped message's temp file removed, got %v, %v", files, err)
+	}
+	if n := f.count("POST", "/api/v1/chat/query"); n != 0 {
+		t.Fatalf("expected no catch-up while the buffer is full, got %d", n)
+	}
+	recvGUIDs(t, s.bb, want...)
+}
+
+// Catch-up fills at most half of the event buffer, so live events, including
+// receipts that no catch-up could replay, still fit.
+func TestCatchUpLeavesRoomForLiveEvents(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	s := newLiveServer(t, f)
+	now := time.Now()
+	half := cap(s.bb.events) / 2
+	for i := range cap(s.bb.events) + 44 {
+		s.add(Message{GUID: fmt.Sprintf("missed-%d", i), DateCreated: now.UnixMilli() + int64(i), Text: "missed"})
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.bb.runReconnectCatchUp(now.Add(-time.Minute)) }()
+	for deadline := time.Now().Add(5 * time.Second); len(s.bb.events) < half; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("catch-up didn't fill its half of the buffer")
+		}
+	}
+	// A catch-up that ignored the limit would fill the buffer in this time.
+	time.Sleep(100 * time.Millisecond)
+	for i := range half {
+		if !s.bb.emit(&imessage.ReadReceipt{ReadUpTo: strconv.Itoa(i)}) {
+			t.Fatalf("live receipt %d of %d was dropped", i+1, half)
+		}
+	}
+	// Stopping ends a catch-up that waits for room.
+	s.bb.Stop()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("expected the interrupted catch-up to report an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop didn't end the catch-up")
+	}
+}
+
+// An edit that arrives after catch-up fetched its message but before that is
+// queued reaches the portal first, which drops it. It is replayed afterwards.
+func TestLiveEditDuringCatchUp(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	from := Handle{Address: "+15551234567", Service: "iMessage"}
+	original := Message{GUID: "msg", DateCreated: now.Add(-time.Second).UnixMilli(), Text: "before", Handle: from, Chats: []Chat{{GUID: dm}}}
+	edited := original
+	edited.DateEdited, edited.Text = now.UnixMilli(), "after"
+	bb, fb, _ := f.started(t)
+	var queries atomic.Int32
+	f.on("POST /api/v1/chat/query", reply(page([]Chat{{GUID: dm, LastMessage: &original}}, 1, 1, 1000, 0)))
+	f.onChatMessages(dm, func(*bbRequest) (int, any) {
+		if queries.Add(1) > 1 {
+			fb.mu.Lock()
+			fb.messagesSince = map[string][]string{dm: {"msg"}}
+			fb.mu.Unlock()
+			return http.StatusOK, page([]Message{edited}, 1, 1, 100, 0)
+		}
+		if err := bb.handleMessageUpdated(edited); err != nil {
+			t.Error(err)
+		}
+		return http.StatusOK, page([]Message{original}, 1, 1, 100, 0)
+	})
+	bb.requestCatchUp(now.Add(-time.Minute))
+	mustRecvMessage[*imessage.Edit](t, bb)
+	if text := mustRecvMessage[*imessage.Text](t, bb); text.Body != "before" {
+		t.Fatalf("unexpected replay %+v", text)
+	}
+	if edit := mustRecvMessage[*imessage.Edit](t, bb); edit.Body != "after" {
+		t.Fatalf("unexpected edit %+v", edit)
+	}
+}
+
+// A dropped rename isn't replayed over a later one that got through.
+func TestCatchUpSkipsReplacedRename(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	f.onChatMessages(dm, reply(page([]Message{
+		{GUID: "second", DateCreated: now.UnixMilli(), ItemType: itemTypeName, GroupTitle: "B"},
+		{GUID: "first", DateCreated: now.UnixMilli() - 1, ItemType: itemTypeName, GroupTitle: "A"},
+	}, 2, 2, 100, 0)))
+	bb, fb := f.connector()
+	fb.messagesSince = map[string][]string{dm: {"second"}}
+	if n, err := bb.catchUpChat(Chat{GUID: dm}, now.Add(-time.Minute), now.Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("expected nothing replayed, got %d, %v", n, err)
 	}
 }

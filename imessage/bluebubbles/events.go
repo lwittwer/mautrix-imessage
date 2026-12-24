@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -121,7 +122,9 @@ func (bb *blueBubbles) handleEvent(name string, payload json.RawMessage) error {
 	return nil
 }
 
-// emit hands evt to the bridge without blocking the websocket reader.
+// emit hands evt to the bridge without blocking the websocket reader, which
+// must keep answering pings. Callers request a catch-up for dropped events
+// that it can replay.
 func (bb *blueBubbles) emit(evt imessage.Event) bool {
 	select {
 	case bb.events <- evt:
@@ -141,10 +144,39 @@ func (bb *blueBubbles) emitMessage(raw Message, mode convertMode) error {
 	} else if err != nil {
 		return err
 	}
+	if bb.mayOvertakeTarget(raw) {
+		bb.requestCatchUp(catchUpStart(raw, mode))
+	}
 	if !bb.emit(imessage.MessageEvent{Message: msg}) {
 		imessage.RemoveTempFiles(msg)
+		bb.requestCatchUp(catchUpStart(raw, mode))
 	}
 	return nil
+}
+
+// catchUpStart returns where a catch-up has to start to replay raw: when it
+// was sent, or for a change to an earlier message when that was made.
+func catchUpStart(raw Message, mode convertMode) time.Time {
+	ts := raw.DateCreated
+	if mode == asEdit {
+		ts = max(raw.DateEdited, raw.DateRetracted)
+	}
+	if ts <= 0 {
+		return time.Now()
+	}
+	return time.UnixMilli(ts)
+}
+
+// mayOvertakeTarget reports whether raw is an edit, unsend or tapback in the
+// chat catch-up is replaying. Its message may still be waiting to be replayed
+// as it was before, and the portal drops changes to messages it doesn't have.
+// Check before queueing raw: afterwards the replay may have just finished.
+func (bb *blueBubbles) mayOvertakeTarget(raw Message) bool {
+	if raw.DateEdited == 0 && raw.DateRetracted == 0 && raw.AssociatedMessageGUID == "" {
+		return false
+	}
+	replaying := bb.replayingChat.Load()
+	return replaying != nil && slices.ContainsFunc(raw.Chats, func(c Chat) bool { return c.GUID == *replaying })
 }
 
 // emitReceiptOrDelivery reports that raw was read or, failing that, delivered.

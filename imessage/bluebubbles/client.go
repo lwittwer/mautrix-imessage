@@ -131,6 +131,8 @@ type blueBubbles struct {
 	// which messages may have been missed, or zero if there is nothing to do.
 	catchUpSinceMu sync.Mutex
 	catchUpSince   time.Time
+	// replayingChat is the chat whose messages catch-up is replaying, if any.
+	replayingChat atomic.Pointer[string]
 
 	usingPrivateAPI atomic.Bool
 }

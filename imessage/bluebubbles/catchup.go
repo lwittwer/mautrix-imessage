@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -55,6 +56,9 @@ func (bb *blueBubbles) getChatsWithActivityAfter(since, editLookback time.Time) 
 // the first failure.
 const catchUpMaxTries = 5
 
+// catchUpRoomPoll is how often catch-up checks whether the buffer has room.
+const catchUpRoomPoll = 50 * time.Millisecond
+
 // noteMissedSince makes the next catch-up start no later than since.
 func (bb *blueBubbles) noteMissedSince(since time.Time) {
 	bb.catchUpSinceMu.Lock()
@@ -72,6 +76,19 @@ func (bb *blueBubbles) takeMissedSince() time.Time {
 	since := bb.catchUpSince
 	bb.catchUpSince = time.Time{}
 	return since
+}
+
+// waitForRoom waits until at most half of the event buffer is used. Catch-up
+// leaves the other half to live events, which are dropped if they don't fit.
+func (bb *blueBubbles) waitForRoom(ctx context.Context) error {
+	for len(bb.events) >= cap(bb.events)/2 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(catchUpRoomPoll):
+		}
+	}
+	return ctx.Err()
 }
 
 // requestCatchUp asks catchUpLoop to replay what was missed since since.
@@ -96,6 +113,10 @@ func (bb *blueBubbles) catchUpLoop() {
 			return
 		case <-bb.catchUpWake:
 		case <-retry:
+		}
+		// After dropped events, first let the bridge handle the queued ones.
+		if bb.waitForRoom(ctx) != nil {
+			return
 		}
 		since := bb.takeMissedSince()
 		if since.IsZero() {
@@ -188,6 +209,8 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 	chatID := chat.GUID
 	sinceMs := since.UnixMilli()
 	after := editLookback.UnixMilli()
+	bb.replayingChat.Store(&chatID)
+	defer bb.replayingChat.Store(nil)
 	rawMessages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
@@ -210,21 +233,22 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		seenGUIDs[guid] = struct{}{}
 	}
 
-	// Only a sender's last tapback on a message counts. Replaying the ones it
-	// replaced would briefly put them back on Matrix.
-	lastTapback := make(map[tapbackSlot]string)
+	// Only the last of the changes that replace each other counts. Replaying an
+	// earlier one would put back a tapback, or a group name or photo, that its
+	// already bridged successor replaced.
+	last := make(map[changeSlot]string)
 	for _, raw := range candidates {
-		if slot, ok := bb.tapbackSlot(raw); ok {
-			lastTapback[slot] = raw.GUID
+		if slot, ok := bb.changeSlot(raw); ok {
+			last[slot] = raw.GUID
 		}
 	}
 
 	enqueued := 0
 	for _, raw := range candidates {
-		if slot, ok := bb.tapbackSlot(raw); ok && lastTapback[slot] != raw.GUID {
+		if slot, ok := bb.changeSlot(raw); ok && last[slot] != raw.GUID {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
+		if err := bb.waitForRoom(ctx); err != nil {
 			return enqueued, err
 		}
 		_, seen := seenGUIDs[raw.GUID]
@@ -251,21 +275,25 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 	return enqueued, nil
 }
 
-// tapbackSlot is the message part and sender of a tapback. A sender has one
-// tapback per part: a later one, or its removal, replaces it.
-type tapbackSlot struct {
+// changeSlot is what a change replaces: the chat's name or photo (itemType),
+// or its sender's tapback on a message part.
+type changeSlot struct {
+	itemType int
 	target   imessage.PartRef
 	isFromMe bool
 	sender   string
 }
 
-// tapbackSlot returns raw's slot, or false if raw isn't a tapback.
-func (bb *blueBubbles) tapbackSlot(raw Message) (tapbackSlot, bool) {
+// changeSlot returns raw's slot, or false if raw doesn't replace anything.
+func (bb *blueBubbles) changeSlot(raw Message) (changeSlot, bool) {
+	if raw.ItemType == itemTypeName || raw.ItemType == itemTypeAvatar {
+		return changeSlot{itemType: raw.ItemType}, true
+	}
 	tapback := bb.convertTapback(raw, imessage.MessageHeader{})
 	if tapback == nil {
-		return tapbackSlot{}, false
+		return changeSlot{}, false
 	}
-	return tapbackSlot{tapback.Target, raw.IsFromMe, raw.Handle.Address}, true
+	return changeSlot{target: tapback.Target, isFromMe: raw.IsFromMe, sender: raw.Handle.Address}, true
 }
 
 // catchUpCandidates orders rawMessages (newest first) oldest first, so replies
