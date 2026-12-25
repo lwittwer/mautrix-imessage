@@ -2683,7 +2683,7 @@ func (portal *Portal) convertIMText(guid string, msg *imessage.MessageContent) *
 	extraAttrs := map[string]any{}
 	if msg.RichLink != nil {
 		portal.log.Debugfln("Handling rich link in iMessage %s", guid)
-		linkPreview := portal.convertRichLinkToBeeper(msg.RichLink)
+		linkPreview := portal.convertRichLinkToBeeper(guid, msg.RichLink)
 		if linkPreview != nil {
 			extraAttrs["com.beeper.linkpreviews"] = []*BeeperLinkPreview{linkPreview}
 			portal.log.Debugfln("Link preview metadata converted for %s", guid)
