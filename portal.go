@@ -1275,6 +1275,10 @@ func (portal *Portal) getBridgeInfoStateKey() string {
 
 func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 	effectiveSvc := portal.effectiveService()
+	// storeMeta may be changing these for a rename or a new thread ID.
+	portal.bridge.portalsLock.Lock()
+	name, avatarURL, threadID := portal.Name, portal.AvatarURL, portal.ThreadID
+	portal.bridge.portalsLock.Unlock()
 	bridgeInfo := CustomBridgeInfoContent{
 		BridgeEventContent: event.BridgeEventContent{
 			BridgeBot: portal.bridge.Bot.UserID,
@@ -1289,12 +1293,12 @@ func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 		Channel: CustomBridgeInfoSection{
 			BridgeInfoSection: event.BridgeInfoSection{
 				ID:          portal.Identifier.LocalID,
-				DisplayName: portal.Name,
-				AvatarURL:   portal.AvatarURL.CUString(),
+				DisplayName: name,
+				AvatarURL:   avatarURL.CUString(),
 			},
 
 			GUID:     portal.GUID,
-			ThreadID: portal.ThreadID,
+			ThreadID: threadID,
 			IsGroup:  portal.Identifier.IsGroup,
 			Service:  effectiveSvc,
 

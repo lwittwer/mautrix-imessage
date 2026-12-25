@@ -120,9 +120,10 @@ func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 	}
 	if header.ThreadID != "" && header.ThreadID != portal.ThreadID {
 		portal.log.Infofln("Found portal thread ID in message: %s (prev: %s)", header.ThreadID, portal.ThreadID)
-		portal.ThreadID = header.ThreadID
-		if len(portal.MXID) > 0 {
-			portal.Update(nil)
+		if len(portal.MXID) == 0 {
+			// CreateMatrixRoom saves the row.
+			portal.ThreadID = header.ThreadID
+		} else if portal.storeMeta(func() { portal.ThreadID = header.ThreadID }) {
 			portal.UpdateBridgeInfo()
 		}
 	}

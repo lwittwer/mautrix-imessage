@@ -914,6 +914,84 @@ func TestLastSeenHandleKeepsConcurrentRename(t *testing.T) {
 	}
 }
 
+// A message with a new thread ID stores the whole row from outside the portal's
+// loop, so it must not write back the name from before a rename that overlaps it.
+func TestThreadIDKeepsConcurrentRename(t *testing.T) {
+	t.Parallel()
+	const handle, newThread = "+15559400011", "new-thread"
+	for _, tc := range []struct {
+		name, guid string
+		rename     func(*Portal)
+	}{
+		{"DM", "iMessage;-;" + handle, func(portal *Portal) {
+			applyMeta(portal, func(p *Portal) bool { return applyName(p, "New Name") })
+		}},
+		{"group", "iMessage;+;chat-thread", func(portal *Portal) { portal.UpdateName("New Name", nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			br, _, hs := newTestBridge(t, withPortalMetaAlways)
+			seedPuppet(br, handle, "Old Name", id.ContentURI{})
+			portal := seedPortal(t, br, tc.guid, room)
+			portal.Name, portal.ThreadID = "Old Name", "old-thread"
+			// Otherwise the loop stores the row again and hides a lost name.
+			portal.LastSeenHandle = tc.guid
+			portal.Update(nil)
+
+			entered, releaseRename := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
+			renamed := make(chan struct{})
+			go func() {
+				defer close(renamed)
+				tc.rename(portal)
+			}()
+			waitClosed(t, entered, "the rename")
+
+			// Hold the only database connection, so the message has read the
+			// row's values but can't store them yet.
+			db := br.DB.RawDB
+			db.SetMaxOpenConns(1)
+			held, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var once sync.Once
+			releaseDB := func() {
+				once.Do(func() {
+					if err := held.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			defer releaseDB()
+			waits := db.Stats().WaitCount
+			msg := incomingText(tc.guid, "in-1", handle, "hi")
+			msg.ThreadID = newThread
+			handled := make(chan struct{})
+			go func() {
+				defer close(handled)
+				br.IMHandler.HandleMessage(msg)
+			}()
+			waitUntil(t, func() bool { return db.Stats().WaitCount > waits }, "the message to wait for the database")
+
+			// The message keeps waiting until a connection is returned, but the
+			// rename can open its own.
+			db.SetMaxOpenConns(2)
+			releaseRename()
+			select {
+			case <-renamed:
+			case <-time.After(200 * time.Millisecond): // it waits for the message
+			}
+			releaseDB()
+			waitClosed(t, renamed, "the rename to finish")
+			waitClosed(t, handled, "the message to be handled")
+			flushPortalLoop(t, portal)
+			if row := br.DB.Portal.GetByGUID(tc.guid); row == nil || row.Name != "New Name" || row.ThreadID != newThread {
+				t.Fatalf("expected the new name and thread ID stored, got %+v", row)
+			}
+		})
+	}
+}
+
 // A group rename from iMessage is stored right away, not only by a later sync.
 func TestGroupRenameIsStored(t *testing.T) {
 	t.Parallel()
