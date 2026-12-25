@@ -121,23 +121,13 @@ func (portal *Portal) reID(newGUID string) bool {
 	defer portal.reIDLock.Unlock()
 	outcome := portal.reIDLocked(newGUID, false)
 	if outcome == reIDNeedsPause {
-		portal.pauseLoop(true)
-		// Something may have claimed newGUID in between, so decide again.
-		outcome = portal.reIDLocked(newGUID, true)
-		portal.resumeLoop()
+		outcome = portal.pausedReID(newGUID)
 	}
 	switch outcome {
 	case reIDRetired:
 		portal.cleanupRetiredRoom()
 		return false
 	case reIDMoved:
-		if len(portal.MXID) > 0 {
-			// Sync may rename the room in the background (applyMeta), which
-			// holds roomCreateLock while it writes the name (#42).
-			portal.roomCreateLock.Lock()
-			portal.UpdateBridgeInfo()
-			portal.roomCreateLock.Unlock()
-		}
 		portal.log.Debugln("Chat ID changed successfully")
 		return true
 	case reIDUnchanged:
@@ -146,6 +136,39 @@ func (portal *Portal) reID(newGUID string) bool {
 		return false
 	}
 	return false
+}
+
+// pausedReID moves the portal with its loop and backfill parked, and with
+// roomCreateLock held so a background rename or avatar update (applyMeta) sees
+// one identity from start to end, and the bridge info sent here has its result
+// (#42, #72).
+func (portal *Portal) pausedReID(newGUID string) reIDOutcome {
+	portal.pauseForRoomUpdate()
+	defer portal.roomCreateLock.Unlock()
+	// Something may have claimed newGUID in between, so decide again.
+	outcome := portal.reIDLocked(newGUID, true)
+	portal.resumeLoop()
+	if outcome == reIDMoved && len(portal.MXID) > 0 {
+		portal.UpdateBridgeInfo()
+	}
+	return outcome
+}
+
+// pauseForRoomUpdate takes roomCreateLock and pauses the loop, without holding one
+// while it waits for the other. The loop and backfill keep running while a
+// rename waits for the homeserver, and a rename, which Stop waits for, never
+// waits for a backfill. It also can't deadlock with CreateMatrixRoom, which
+// takes backfillLock while holding roomCreateLock.
+func (portal *Portal) pauseForRoomUpdate() {
+	for {
+		portal.pauseLoop(true)
+		if portal.roomCreateLock.TryLock() {
+			return
+		}
+		portal.resumeLoop()
+		portal.roomCreateLock.Lock()
+		portal.roomCreateLock.Unlock() //nolint:staticcheck // only waits for the holder to finish
+	}
 }
 
 // reIDLocked is the part of reID that runs under br.portalsLock. It only
@@ -509,7 +532,10 @@ type Portal struct {
 
 	filtered       *filteredDM
 	roomCreateLock sync.Mutex
-	// reIDLock serializes reID calls. Take it before any other portal lock.
+	// Take reIDLock before other portal locks. Room creation takes
+	// roomCreateLock before backfillLock. Re-ID and filtered handover only
+	// try roomCreateLock while paused and resume before waiting for it.
+	// Take br.portalsLock last and release it before Matrix requests.
 	reIDLock         sync.Mutex
 	messageDedup     map[string]SentMessage
 	messageDedupLock sync.Mutex
@@ -834,8 +860,9 @@ func (portal *Portal) UpdateName(name string, intent *appservice.IntentAPI) *id.
 			portal.log.Warnln("Failed to set room name:", err)
 			return nil
 		}
-		portal.Name = name
-		portal.UpdateBridgeInfo()
+		if portal.storeMeta(func() { portal.Name = name }) {
+			portal.UpdateBridgeInfo()
+		}
 		return &resp.EventID
 	}
 	return nil
@@ -850,20 +877,18 @@ func (portal *Portal) syncWithInfo(chatInfo *imessage.ChatInfo, members joinedMe
 	if chatInfo.Service != "" {
 		portal.noteMessageService(chatInfo.Service)
 	}
-	update := false
+	threadChanged := false
 	if chatInfo.ThreadID != "" && chatInfo.ThreadID != portal.ThreadID {
 		portal.log.Infofln("Found portal thread ID in sync: %s (prev: %s)", chatInfo.ThreadID, portal.ThreadID)
-		portal.ThreadID = chatInfo.ThreadID
-		update = true
+		threadChanged = portal.storeMeta(func() { portal.ThreadID = chatInfo.ThreadID })
 	}
-	if len(chatInfo.DisplayName) > 0 {
-		update = portal.UpdateName(chatInfo.DisplayName, nil) != nil || update
+	if len(chatInfo.DisplayName) > 0 && portal.UpdateName(chatInfo.DisplayName, nil) != nil {
+		threadChanged = false // UpdateName already published the new thread ID.
 	}
 	if !portal.IsPrivateChat() && chatInfo.Members != nil {
 		portal.syncParticipants(chatInfo, members)
 	}
-	if update {
-		portal.Update(nil)
+	if threadChanged {
 		portal.UpdateBridgeInfo()
 	}
 }
@@ -1253,6 +1278,10 @@ func (portal *Portal) getBridgeInfoStateKey() string {
 
 func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 	effectiveSvc := portal.effectiveService()
+	// storeMeta may be changing these for a rename or a new thread ID.
+	portal.bridge.portalsLock.Lock()
+	name, avatarURL, threadID := portal.Name, portal.AvatarURL, portal.ThreadID
+	portal.bridge.portalsLock.Unlock()
 	bridgeInfo := CustomBridgeInfoContent{
 		BridgeEventContent: event.BridgeEventContent{
 			BridgeBot: portal.bridge.Bot.UserID,
@@ -1267,12 +1296,12 @@ func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 		Channel: CustomBridgeInfoSection{
 			BridgeInfoSection: event.BridgeInfoSection{
 				ID:          portal.Identifier.LocalID,
-				DisplayName: portal.Name,
-				AvatarURL:   portal.AvatarURL.CUString(),
+				DisplayName: name,
+				AvatarURL:   avatarURL.CUString(),
 			},
 
 			GUID:     portal.GUID,
-			ThreadID: portal.ThreadID,
+			ThreadID: threadID,
 			IsGroup:  portal.Identifier.IsGroup,
 			Service:  effectiveSvc,
 
@@ -2886,8 +2915,7 @@ func (portal *Portal) HandleiMessage(msg imessage.Message) {
 	portal.noteMessageService(header.Service)
 	if portal.IsPrivateChat() && header.ChatGUID != portal.LastSeenHandle {
 		portal.log.Debugfln("Updating last seen handle from %s to %s", portal.LastSeenHandle, header.ChatGUID)
-		portal.LastSeenHandle = header.ChatGUID
-		portal.Update(nil)
+		portal.storeMeta(func() { portal.LastSeenHandle = header.ChatGUID })
 	}
 
 	switch msg := msg.(type) {
@@ -3265,7 +3293,8 @@ func (portal *Portal) startupMembers() (bool, map[id.UserID]mautrix.JoinedMember
 }
 
 func (portal *Portal) syncFilteredRoom(startup bool) (map[id.UserID]mautrix.JoinedMember, bool) {
-	portal.pauseLoop(true)
+	portal.pauseForRoomUpdate()
+	defer portal.roomCreateLock.Unlock()
 	defer portal.resumeLoop()
 	if portal.stopped.Load() {
 		return nil, false
@@ -3384,8 +3413,10 @@ func (portal *Portal) syncHandoverProfile(puppet *Puppet) error {
 	if name == "" || (contact != nil && len(contact.Avatar) > 0 && (hash == nil || avatar.IsEmpty())) {
 		return errors.New("plain ghost profile sync incomplete")
 	}
-	portal.roomCreateLock.Lock()
-	defer portal.roomCreateLock.Unlock()
+	// syncFilteredRoom holds roomCreateLock and has paused the loop.
+	if portal.stopped.Load() {
+		return errors.New("portal stopped during handover")
+	}
 	if portal.shouldSetDMRoomMetadata() {
 		if portal.Name != name {
 			if _, err = puppet.Intent.SetRoomName(portal.MXID, name); err != nil {
@@ -3398,8 +3429,11 @@ func (portal *Portal) syncHandoverProfile(puppet *Puppet) error {
 			}
 		}
 	}
-	portal.Name, portal.AvatarURL, portal.AvatarHash = name, avatar, hash
-	portal.Update(nil)
+	if !portal.storeMeta(func() {
+		portal.Name, portal.AvatarURL, portal.AvatarHash = name, avatar, hash
+	}) {
+		return errors.New("portal stopped during handover")
+	}
 	if !portal.updateBridgeInfo() {
 		return errors.New("failed to publish handover bridge info")
 	}

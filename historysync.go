@@ -744,9 +744,11 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 		return
 	}
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(texts), len(events))
+	var readUpTo time.Time // the last text, if it was marked read
 	if len(events) > 0 {
-		if last := portal.bridge.DB.Message.GetLastInChat(portal.GUID); last != nil && last.Time().After(texts[len(texts)-1].Time) {
-			isRead = false // it would mark that newer, live message read too
+		lastTime := texts[len(texts)-1].Time
+		if isRead = isRead && !portal.hasMessageAfter(lastTime); isRead {
+			readUpTo = lastTime
 		}
 		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead, events, metas, metaIndexes)
 		if sendErr != nil {
@@ -761,10 +763,18 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 
 	// Resolve reactions only after their target texts have been saved.
 	if len(tapbacks) > 0 {
-		portal.sendTapbackBatches(tapbacks, retry, remaining, start)
+		portal.sendTapbackBatches(tapbacks, retry, remaining, start, readUpTo)
 		portal.saveTapbackRetry(remaining)
 	}
 	portal.log.Infofln("Finished backfill of %d messages and %d tapbacks", len(texts), len(tapbacks))
+}
+
+// hasMessageAfter returns whether a message newer than a backfill is already in
+// the room. The backfill lands below it, so marking that read would mark the
+// newer message read too.
+func (portal *Portal) hasMessageAfter(end time.Time) bool {
+	last := portal.bridge.DB.Message.GetLastInChat(portal.GUID)
+	return last != nil && last.Time().After(end)
 }
 
 func (retry tapbackRetry) entryFor(tb *imessage.Tapback) *tapbackRetryEntry {
@@ -775,7 +785,8 @@ func (retry tapbackRetry) entryFor(tb *imessage.Tapback) *tapbackRetryEntry {
 }
 
 // Keep the prior retry set separate so only new reactions are batched together.
-func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, remaining tapbackRetry, start time.Time) {
+// Texts up to readUpTo were just marked read, so they don't keep the room unread.
+func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, remaining tapbackRetry, start, readUpTo time.Time) {
 	events, metas, isRead := portal.convertTapbacks(tapbacks, retry, remaining)
 	canBatch := portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)
 	for len(metas) > 0 {
@@ -788,6 +799,13 @@ func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, re
 		}
 		// Only the final batch of new reactions can mark the room read.
 		markRead := isRead && n == len(metas) && retry[metas[n-1].GUID] == nil
+		if markRead {
+			end := metas[n-1].Time
+			if readUpTo.After(end) {
+				end = readUpTo
+			}
+			markRead = !portal.hasMessageAfter(end)
+		}
 		batch := metas[:n]
 		eventIDs, err := portal.sendTapbackBatch(events[:n], batch, markRead, remaining)
 		events, metas = events[n:], metas[n:]
@@ -856,7 +874,6 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 	}()
 	portal.log.Debugfln("Inserting %d event IDs to database to finish backfill", len(eventIDs))
 	saveErr := portal.finishBackfill(txn, eventIDs, metas)
-	portal.Update(txn)
 	if err = txn.Commit(); err != nil {
 		return errors.Join(saveErr, fmt.Errorf("failed to commit transaction: %w", err))
 	}

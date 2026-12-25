@@ -348,10 +348,24 @@ func applyMeta(portal *Portal, meta func(portal *Portal) bool) {
 	}
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
-	if meta(portal) {
-		portal.Update(nil)
+	if !portal.stopped.Load() && meta(portal) {
 		portal.UpdateBridgeInfo()
 	}
+}
+
+// storeMeta runs set and saves the portal's whole row under portalsLock, which
+// reID also holds, so the row can't be saved under a GUID it has left or with
+// another call's old values. It returns false if the portal is gone: a new one
+// may have taken over its GUID.
+func (portal *Portal) storeMeta(set func()) bool {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if portal.stopped.Load() {
+		return false
+	}
+	set()
+	portal.Update(nil)
+	return true
 }
 
 func (puppet *Puppet) updatePortalMeta(meta func(portal *Portal) bool) {
@@ -391,9 +405,10 @@ func applyAvatar(portal *Portal, avatarURL id.ContentURI, avatarHash *[32]byte) 
 			return false
 		}
 	}
-	portal.AvatarURL = avatarURL
-	portal.AvatarHash = copyAvatarHash(avatarHash)
-	return true
+	return portal.storeMeta(func() {
+		portal.AvatarURL = avatarURL
+		portal.AvatarHash = copyAvatarHash(avatarHash)
+	})
 }
 
 func (puppet *Puppet) updatePortalNameValue(displayname string) {
@@ -414,8 +429,7 @@ func applyName(portal *Portal, displayname string) bool {
 			return false
 		}
 	}
-	portal.Name = displayname
-	return true
+	return portal.storeMeta(func() { portal.Name = displayname })
 }
 
 func (puppet *Puppet) Sync() {

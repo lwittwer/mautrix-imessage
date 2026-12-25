@@ -99,9 +99,9 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle
-// is always included. attributedBody carries Fitness reply breadcrumbs.
-// messageSummaryInfo is left out: BlueBubbles fills in text from it either
-// way, and the bridge doesn't read it.
+// is always included. attributedBody carries Fitness reply breadcrumbs, and
+// which attachments a message shows. messageSummaryInfo is left out:
+// BlueBubbles fills in text from it either way, and the bridge doesn't read it.
 func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
@@ -175,6 +175,13 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
 		msg = bb.preferQueriedChat(msg, Chat{GUID: chatID})
+		if time.Since(time.UnixMilli(msg.DateCreated)) > 24*time.Hour {
+			// Each wait would hold up the whole backfill, and unlike a new
+			// message's files, these are no longer about to arrive.
+			for i := range msg.Attachments {
+				msg.Attachments[i].onlyIfOnMac = true
+			}
+		}
 		converted, err := bb.convertMessage(msg, asNew)
 		if errors.Is(err, errNotBridged) {
 			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")

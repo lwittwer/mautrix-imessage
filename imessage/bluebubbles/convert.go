@@ -33,10 +33,16 @@ func isEmptyHiddenPluginPayload(attachment Attachment) bool {
 		strings.Contains(uti, "pluginpayloadattachment")
 }
 
+// isSkippedAttachment reports whether attachment isn't bridged. It still takes
+// a slot, which convertAttachments leaves nil.
+func isSkippedAttachment(attachment Attachment) bool {
+	return attachment.duplicate || isEmptyHiddenPluginPayload(attachment)
+}
+
 func countEffectiveAttachments(attachments []Attachment) int {
 	n := 0
 	for _, att := range attachments {
-		if !isEmptyHiddenPluginPayload(att) {
+		if !isSkippedAttachment(att) {
 			n++
 		}
 	}
@@ -117,6 +123,7 @@ func (bb *blueBubbles) convertMessage(raw Message, mode convertMode) (imessage.M
 	default:
 		return nil, fmt.Errorf("%w: unknown item type %d", errNotBridged, raw.ItemType)
 	}
+	raw.Attachments = collapseRCSDuplicate(raw)
 	switch {
 	case isUnsend(raw):
 		return &imessage.Unsend{MessageHeader: header}, nil
@@ -218,8 +225,8 @@ func (bb *blueBubbles) convertContent(raw Message, download bool) imessage.Messa
 		attachments = bb.applyRichLinkAttachments(raw, parsed, attachments)
 	}
 	// Rich-link processing above needs the original attachment indices. Only now
-	// remove the nil slots belonging to skipped empty plugin payloads (also when
-	// not downloading, so edit attachment counts match delivery).
+	// remove the nil slots of skipped attachments (also when not downloading, so
+	// edit attachment counts match delivery).
 	attachments = slices.DeleteFunc(attachments, func(a imessage.Attachment) bool { return a == nil })
 	if len(attachments) > 0 {
 		content.Attachments = attachments
@@ -261,8 +268,8 @@ func (bb *blueBubbles) convertTapback(raw Message, header imessage.MessageHeader
 
 // convertAttachments keeps each attachment at its source part index, even when
 // its download fails, so surviving parts don't shift and attachment-only
-// messages aren't mistaken for retractions. Empty hidden plugin payloads leave
-// a nil slot until rich-link substitute indices have been resolved.
+// messages aren't mistaken for retractions. Skipped attachments leave a nil slot
+// until rich-link substitute indices have been resolved.
 func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download bool) []imessage.Attachment {
 	if len(bbAttachments) == 0 {
 		return nil
@@ -270,7 +277,7 @@ func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download b
 	out := make([]imessage.Attachment, len(bbAttachments))
 	for i := range bbAttachments {
 		bbAttachment := &bbAttachments[i]
-		if isEmptyHiddenPluginPayload(*bbAttachment) {
+		if isSkippedAttachment(*bbAttachment) {
 			continue
 		}
 		if !download {
@@ -278,6 +285,14 @@ func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download b
 			continue
 		}
 		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, bbAttachment)
+		if alternate := bbAttachment.alternate; err != nil && alternate != nil {
+			bb.log.Warn().Err(err).Str("attachmentGUID", bbAttachment.GUID).Str("alternateGUID", alternate.GUID).
+				Msg("Failed to download attachment, trying its other copy")
+			// If this fails too, the first error is the one to report.
+			if other, altErr := bb.downloadAttachment(alternate.GUID, alternate); altErr == nil {
+				downloaded, err = other, nil
+			}
+		}
 		if err != nil {
 			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
@@ -389,10 +404,18 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 // downloadAttachmentData downloads attachment guid to a temp file. info, when
 // known, supplies its file name and MIME type.
 func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
+	// By default BlueBubbles (1.9.10+, with the Private API) asks iCloud for a
+	// file that isn't on disk and waits up to 10 minutes for it. force=false
+	// makes it answer at once; versions before 1.9.2 ignore the parameter.
+	var query map[string]string
+	if metadata != nil && metadata.onlyIfOnMac {
+		query = map[string]string{"force": "false"}
+	}
 	// The download skips bbRequestLock: a large file mustn't hold up sends.
 	resp, err := bb.open(apiRequest{
 		method:   http.MethodGet,
 		path:     "/api/v1/attachment/" + guid + "/download",
+		query:    query,
 		client:   clientMedia,
 		unlocked: true,
 		quiet:    true,

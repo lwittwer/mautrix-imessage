@@ -307,8 +307,10 @@ func (br *IMBridge) Start() {
 	}
 	// Before anything can store a new message: that would look like the point
 	// to backfill from, and what was missed before it would be lost.
-	for _, portal := range br.GetAllPortals() {
-		portal.startupResume = br.DB.Message.GetLastInChat(portal.GUID)
+	if br.Config.Bridge.Backfill.Enable {
+		for _, portal := range br.GetAllPortals() {
+			portal.startupResume = br.DB.Message.GetLastInChat(portal.GUID)
+		}
 	}
 	go br.IMHandler.Start()
 	// Unblock Matrix event handlers only after user, double puppeting and the
