@@ -86,7 +86,8 @@ const (
 	MessageQueryWithChat        MessageQueryWith = "chat"
 	MessageQueryWithAttachment  MessageQueryWith = "attachment"
 	MessageQueryWithPayloadData MessageQueryWith = "payloadData"
-	// MessageQueryWithAttributedBody carries Fitness reply breadcrumbs.
+	// MessageQueryWithAttributedBody carries Fitness reply breadcrumbs, and
+	// which attachments a message shows.
 	MessageQueryWithAttributedBody MessageQueryWith = "attributedBody"
 )
 
@@ -206,7 +207,13 @@ type Attachment struct {
 	// onlyIfOnMac fails the download at once if the file isn't on the Mac's
 	// disk, instead of waiting for BlueBubbles to get it from iCloud.
 	onlyIfOnMac bool
+	// duplicate marks the redundant row of an RCS attachment, which isn't
+	// bridged. See collapseRCSDuplicate.
+	duplicate bool
 }
+
+// transferStateFinished is the TransferState of a file that is on the Mac.
+const transferStateFinished = 5
 
 func (a *Attachment) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
