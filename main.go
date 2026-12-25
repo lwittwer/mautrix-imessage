@@ -377,11 +377,8 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		return members
 	}
 	for _, chat := range chats {
-		if alreadySynced[chat.ChatGUID] {
+		if alreadySynced[chat.ChatGUID] || br.stopping() {
 			continue
-		}
-		if br.stopping() {
-			return members
 		}
 		alreadySynced[chat.ChatGUID] = true
 		portal := br.GetPortalByGUID(chat.ChatGUID)
