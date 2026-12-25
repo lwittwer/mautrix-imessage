@@ -1251,3 +1251,42 @@ func TestPortalLocksUnderLoad(t *testing.T) {
 		})
 	}
 }
+
+// A contact sync saves the ghost's whole row, so it must not write back the
+// name from before a profile edit that overlaps it.
+func TestGhostSaveKeepsConcurrentEdit(t *testing.T) {
+	t.Parallel()
+	br, _, _ := newTestBridge(t)
+	puppet := seedPuppet(br, "+15559400010", "Old Name", id.ContentURI{})
+	// Hold the only database connection, so the first save has read the row's
+	// values but can't store them yet.
+	db := br.DB.RawDB
+	db.SetMaxOpenConns(1)
+	held, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := db.Stats().WaitCount
+	var saves sync.WaitGroup
+	saves.Go(puppet.Update)
+	waitUntil(t, func() bool { return db.Stats().WaitCount > waits }, "the first save to wait for the database")
+
+	db.SetMaxOpenConns(2) // the second save can open its own connection
+	puppet.Displayname, puppet.NameOverridden = "New Name", true
+	edited := make(chan struct{})
+	saves.Go(func() {
+		defer close(edited)
+		puppet.Update()
+	})
+	select {
+	case <-edited:
+	case <-time.After(200 * time.Millisecond): // it waits for the first save
+	}
+	if err := held.Close(); err != nil {
+		t.Error(err)
+	}
+	saves.Wait()
+	if row := br.DB.Puppet.Get(puppet.ID); row == nil || row.Displayname != "New Name" || !row.NameOverridden {
+		t.Fatalf("expected the edit stored, got %+v", row)
+	}
+}
