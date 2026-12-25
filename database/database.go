@@ -17,7 +17,7 @@
 package database
 
 import (
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"maunium.net/go/maulogger/v2"
 
 	"go.mau.fi/util/dbutil"
@@ -72,4 +72,25 @@ func New(parent *dbutil.Database, log maulogger.Logger) *Database {
 		log: log.Sub("MergedChat"),
 	}
 	return db
+}
+
+// SyncEveryCommit makes SQLite sync the write-ahead log on every commit, so a
+// power loss can't undo one. It must be called before the first query: the
+// setting is per connection, and dbutil's connect hook sets it to NORMAL after
+// any URI parameters are applied. Other databases are left alone.
+func SyncEveryCommit(db *dbutil.Database) {
+	driver, ok := db.RawDB.Driver().(*sqlite3.SQLiteDriver)
+	if !ok {
+		return
+	}
+	connect := driver.ConnectHook
+	driver.ConnectHook = func(conn *sqlite3.SQLiteConn) error {
+		if connect != nil {
+			if err := connect(conn); err != nil {
+				return err
+			}
+		}
+		_, err := conn.Exec("PRAGMA synchronous = FULL", nil)
+		return err
+	}
 }

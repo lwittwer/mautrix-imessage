@@ -126,7 +126,7 @@ func TestDatabasePoolSettings(t *testing.T) {
 		section, wantTime string
 		wantIdle          int
 	}{
-		{"{type: sqlite3-fk-wal}", "10s", 2},
+		{"{type: sqlite3-fk-wal}", "2s", 2},
 		{"{max_idle_conns: 5, conn_max_idle_time: 1m}", "1m", 5},
 		{"{max_idle_conns: 0, conn_max_idle_time: null}", "", 0},
 	} {

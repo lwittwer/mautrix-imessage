@@ -213,6 +213,7 @@ func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config) {
 }
 
 func (br *IMBridge) Init() {
+	database.SyncEveryCommit(br.Bridge.DB)
 	br.DB = database.New(br.Bridge.DB, br.Log.Sub("Database"))
 	if err := br.Config.IMessage.Validate(); err != nil {
 		br.ZLog.Fatal().Err(err).Msg("Invalid iMessage connector configuration")
