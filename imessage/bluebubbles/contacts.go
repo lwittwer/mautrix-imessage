@@ -2,7 +2,6 @@ package bluebubbles
 
 import (
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -163,7 +162,7 @@ func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact
 		resp = bb.convertBBContactToiMessageContact(contact)
 		return resp, nil
 	}
-	err = errors.New("no contacts found for address")
+	err = imessage.ErrContactNotFound
 	bb.log.Debug().Err(err).Str("identifier", identifier).Msg("No contacts matched address, aborting contact retrieval")
 	return nil, err
 }

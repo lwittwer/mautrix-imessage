@@ -99,6 +99,38 @@ func TestPuppetDMMetaSkipsEmptyAndKeepsDBOnFailure(t *testing.T) {
 	}
 }
 
+func TestContactSyncPersistsSuccessfulFieldsTogether(t *testing.T) {
+	for _, fail := range []string{"none", "m.room.name", "m.room.avatar"} {
+		t.Run(fail, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := newTestBridge(t, withPortalMetaAlways)
+			const handle = "+15553334444"
+			avatar := id.MustParseContentURI("mxc://example.com/avatar")
+			seedPuppet(br, handle, "Alice", avatar)
+			im.setContact(handle, &imessage.Contact{FirstName: "Alice"})
+			portal := seedPortal(t, br, "SMS;-;"+handle, room)
+			wantName, wantAvatar := "Alice", avatar
+			if fail != "none" {
+				hs.fail(on("state", fail), http.StatusForbidden, "M_FORBIDDEN")
+				if fail == "m.room.name" {
+					wantName = ""
+				} else {
+					wantAvatar = id.ContentURI{}
+				}
+			}
+			br.syncBlueBubblesContactProfiles()
+			br.background.Wait()
+			stored := br.DB.Portal.GetByGUID(portal.GUID)
+			if stored.Name != wantName || stored.AvatarURL != wantAvatar {
+				t.Fatalf("stored profile = %q %v, want %q %v", stored.Name, stored.AvatarURL, wantName, wantAvatar)
+			}
+			if got := hs.count(on("state", "m.bridge"), isPut); got != 1 {
+				t.Fatalf("got %d bridge info writes, want one", got)
+			}
+		})
+	}
+}
+
 // A new DM room carries its name and avatar from the start, without separate
 // state writes afterwards.
 func TestCreateDMRoomTakesPuppetMetadata(t *testing.T) {
