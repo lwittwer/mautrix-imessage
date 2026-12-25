@@ -25,6 +25,9 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 	return nil
 }
 
+// enqueueReadReceipt queues a receipt, or refreshes the deadline of the one
+// chatID already has queued. One per chat is all that bounds the queue: reading
+// many chats at once must mark every one of them.
 func (bb *blueBubbles) enqueueReadReceipt(chatID string, queueDeadline time.Time) {
 	bb.readReceiptMu.Lock()
 	if bb.readReceiptPending == nil {
@@ -33,11 +36,6 @@ func (bb *blueBubbles) enqueueReadReceipt(chatID string, queueDeadline time.Time
 	if _, exists := bb.readReceiptPending[chatID]; exists {
 		bb.readReceiptPending[chatID] = queueDeadline
 		bb.readReceiptMu.Unlock()
-		return
-	}
-	if len(bb.readReceiptOrder) >= readReceiptQueueSize {
-		bb.readReceiptMu.Unlock()
-		bb.log.Warn().Str("chatID", chatID).Int("queueSize", readReceiptQueueSize).Msg("Read receipt queue is full, dropping read receipt")
 		return
 	}
 	bb.readReceiptOrder = append(bb.readReceiptOrder, chatID)
