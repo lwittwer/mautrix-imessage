@@ -386,26 +386,14 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 	return bb.downloadAttachmentData(guid, metadata, &info.Data)
 }
 
-// errNotOnMac is shown in the room in place of the attachment.
-var errNotOnMac = errors.New("the file isn't on the Mac and may only be in iCloud")
-
-// isNotOnDisk reports whether BlueBubbles failed a download because the file
-// is missing from the Mac's disk.
-func isNotOnDisk(err error) bool {
-	var statusErr *HTTPStatusError
-	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusInternalServerError &&
-		strings.Contains(statusErr.Body, "does not exist in disk")
-}
-
 // downloadAttachmentData downloads attachment guid to a temp file. info, when
 // known, supplies its file name and MIME type.
 func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
 	// By default BlueBubbles (1.9.10+, with the Private API) asks iCloud for a
 	// file that isn't on disk and waits up to 10 minutes for it. force=false
 	// makes it answer at once; versions before 1.9.2 ignore the parameter.
-	onlyIfOnMac := metadata != nil && metadata.onlyIfOnMac
 	var query map[string]string
-	if onlyIfOnMac {
+	if metadata != nil && metadata.onlyIfOnMac {
 		query = map[string]string{"force": "false"}
 	}
 	// The download skips bbRequestLock: a large file mustn't hold up sends.
@@ -418,11 +406,7 @@ func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attac
 		quiet:    true,
 	})
 	if err != nil {
-		err = bb.downloadFailed(guid, metadata, info, err, "BlueBubbles attachment download failed")
-		if onlyIfOnMac && isNotOnDisk(err) {
-			err = errNotOnMac
-		}
-		return nil, err
+		return nil, bb.downloadFailed(guid, metadata, info, err, "BlueBubbles attachment download failed")
 	}
 	defer resp.Body.Close()
 
