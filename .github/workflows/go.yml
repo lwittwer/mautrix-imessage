@@ -41,8 +41,10 @@ jobs:
 
       - name: Install libolm
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libolm-dev
+          # The runner image ships package lists that include libolm-dev, so
+          # only refresh them if installing from those fails.
+          sudo apt-get install -y libolm-dev ||
+            { sudo apt-get update && sudo apt-get install -y libolm-dev; }
 
       - name: Check no untracked local agent notes committed
         run: |
