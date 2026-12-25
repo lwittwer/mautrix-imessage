@@ -331,7 +331,6 @@ func fnGroupRename(ce *WrappedCommandEvent) {
 		return
 	}
 	ce.Portal.UpdateName(newName, ce.Portal.MainIntent())
-	ce.Portal.Update(nil)
 	ce.Reply("Renamed group to **%s**.", newName)
 }
 
