@@ -11,7 +11,27 @@ if [[ $(arch) == "arm64" && -d /opt/homebrew ]]; then
 fi
 
 if [[ $# -eq 0 ]]; then
-	exec go test ./...
+	set -- ./...
 fi
 
-exec go test "$@"
+# Go only stops a deadlocked test after 10 minutes. A normal run takes a few
+# seconds per package, so fail after 1 minute, with goroutine stacks. Repeated
+# runs, benchmarks and fuzzing keep Go's default, and an explicit -timeout wins.
+timeout=1m
+expect_count=0
+for arg in "$@"; do
+	if [[ $expect_count -eq 1 ]]; then
+		expect_count=0
+		if [[ $arg != 1 ]]; then
+			timeout=10m
+		fi
+		continue
+	fi
+	case $arg in
+		-count | --count) expect_count=1 ;;
+		-count=1 | --count=1) ;;
+		-count=* | --count=* | -cpu | -cpu=* | --cpu | --cpu=* | -bench* | --bench* | -fuzz* | --fuzz*) timeout=10m ;;
+	esac
+done
+
+exec go test -timeout "$timeout" "$@"

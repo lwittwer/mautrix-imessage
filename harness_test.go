@@ -260,7 +260,7 @@ func (f *fakeIM) GetContactInfo(identifier string) (*imessage.Contact, error) {
 	if contact, ok := f.contacts[identifier]; ok {
 		return contact, nil
 	}
-	return nil, fmt.Errorf("no contact %s", identifier)
+	return nil, imessage.ErrContactNotFound
 }
 
 func (f *fakeIM) GetContactList() ([]*imessage.Contact, error) {

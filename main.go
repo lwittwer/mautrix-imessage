@@ -70,7 +70,6 @@ type IMBridge struct {
 	readyOnce     sync.Once
 	stop          chan struct{}
 	stopOnce      sync.Once
-	startupSync   sync.WaitGroup // Stop waits for it
 	portalsByMXID map[id.RoomID]*Portal
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
@@ -78,7 +77,7 @@ type IMBridge struct {
 	puppets       map[string]*Puppet
 	puppetsLock   sync.Mutex
 	latestState   atomic.Pointer[imessage.BridgeStatus]
-	// background tracks puppet profile updates spreading to portals, so Stop
+	// background tracks syncs and puppet profile updates, so Stop
 	// can wait for them before the database closes. backgroundStopped, under
 	// backgroundMu, refuses new ones once Stop starts draining.
 	background        sync.WaitGroup
@@ -306,9 +305,11 @@ func (br *IMBridge) Start() {
 	if err := br.IM.Start(); err != nil {
 		br.ZLog.Fatal().Err(err).Msg("Error in iMessage connection")
 	}
-	// Before live iMessage events (IMHandler) and Matrix events (markReady),
-	// both of which store messages.
-	br.recordStartupResumePoints()
+	// Before anything can store a new message: that would look like the point
+	// to backfill from, and what was missed before it would be lost.
+	for _, portal := range br.GetAllPortals() {
+		portal.startupResume = br.DB.Message.GetLastInChat(portal.GUID)
+	}
 	go br.IMHandler.Start()
 	// Unblock Matrix event handlers only after user, double puppeting and the
 	// iMessage connector are ready, but before releasing
@@ -318,7 +319,7 @@ func (br *IMBridge) Start() {
 	br.wsOnConnectWait.Done()
 	br.WaitWebsocketConnected()
 
-	br.startupSync.Go(func() {
+	br.goBackground(func() {
 		members := br.StartupSync()
 		br.syncContactProfiles(members)
 	})
@@ -336,15 +337,17 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
-		deleted, joined := portal.CleanupIfEmpty(true)
-		if deleted || portal.MXID == "" {
+		if br.stopping() {
+			return members // the next start syncs the rest
+		}
+		skip, joined := portal.startupMembers()
+		if skip || portal.MXID == "" {
+			// Don't retry an unverified or abandoned filtered room as a new chat.
+			alreadySynced[portal.GUID] = portal.filtered != nil
 			continue
 		}
 		if joined != nil {
 			members[portal.MXID] = joined
-		}
-		if br.stopping() { // the next start syncs the rest
-			return members
 		}
 		portal.sync(true, members)
 		alreadySynced[portal.GUID] = true
@@ -354,7 +357,9 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			portal.roomCreateLock.Lock()
 			ok := portal.updateBridgeInfo()
 			portal.roomCreateLock.Unlock()
-			bridgeInfoUpdated = bridgeInfoUpdated && ok
+			if !ok {
+				bridgeInfoUpdated = false
+			}
 		}
 	}
 	if forceUpdateBridgeInfo {
@@ -372,8 +377,11 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		return members
 	}
 	for _, chat := range chats {
-		if alreadySynced[chat.ChatGUID] || br.stopping() {
+		if alreadySynced[chat.ChatGUID] {
 			continue
+		}
+		if br.stopping() {
+			return members
 		}
 		alreadySynced[chat.ChatGUID] = true
 		portal := br.GetPortalByGUID(chat.ChatGUID)
@@ -403,13 +411,18 @@ func (br *IMBridge) PeriodicSync() {
 }
 
 func (br *IMBridge) periodicSyncOnce() {
+	if !br.beginBackground() {
+		return
+	}
+	defer br.background.Done()
+
 	br.ZLog.Info().Msg("Executing periodic chat/contact info sync")
 	if err := br.IM.RefreshContactList(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 		br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
 	}
 	br.syncBlueBubblesContactProfiles()
 	for _, portal := range br.GetAllPortals() {
-		if portal.MXID != "" {
+		if portal.MXID != "" && !br.stopping() {
 			portal.Sync(false)
 		}
 	}
@@ -441,13 +454,11 @@ func (br *IMBridge) Stop() {
 		close(br.stop)
 		br.IM.Stop()
 		br.IMHandler.Stop()
-		// The database closes once Stop returns.
-		br.startupSync.Wait()
 		br.stopBackground()
 	})
 }
 
-// stopping reports whether Stop has started, for loops that it waits for.
+// stopping reports whether Stop has started, for syncs that it waits for.
 func (br *IMBridge) stopping() bool {
 	select {
 	case <-br.stop:
@@ -474,11 +485,23 @@ func (br *IMBridge) stopContext() (context.Context, context.CancelFunc) {
 // goBackground runs fn so that Stop waits for it, unless Stop has already
 // started, in which case fn is skipped: the database may be closing.
 func (br *IMBridge) goBackground(fn func()) {
+	if br.beginBackground() {
+		go func() {
+			defer br.background.Done()
+			fn()
+		}()
+	}
+}
+
+// beginBackground registers work before Stop can start waiting for it.
+func (br *IMBridge) beginBackground() bool {
 	br.backgroundMu.Lock()
 	defer br.backgroundMu.Unlock()
-	if !br.backgroundStopped {
-		br.background.Go(fn)
+	if br.backgroundStopped {
+		return false
 	}
+	br.background.Add(1)
+	return true
 }
 
 // stopBackground refuses new background jobs and waits for running ones.

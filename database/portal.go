@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -56,6 +57,26 @@ const selectMergedPortalByGUID = "SELECT " + portalColumns + " FROM merged_chat 
 
 func (pq *PortalQuery) GetAllWithMXID() []*Portal {
 	return pq.getAll(selectPortal + " WHERE mxid<>''")
+}
+
+var selectFilteredPortals = func() string {
+	ranges := make([]string, len(imessage.DMServices))
+	for i := range ranges {
+		ranges[i] = fmt.Sprintf("(guid >= $%d AND guid < $%d)", 2*i+1, 2*i+2)
+	}
+	return selectPortal + " WHERE mxid<>'' AND (" + strings.Join(ranges, " OR ") + ")"
+}()
+
+// FilteredFor uses the GUID index to find candidates. The half-open range
+// matches a literal "(sms" prefix even for handles containing SQL wildcards.
+// The caller validates the full suffix and resolves cached portals.
+func (pq *PortalQuery) FilteredFor(handle string) []*Portal {
+	args := make([]any, 0, 2*len(imessage.DMServices))
+	for _, service := range imessage.DMServices {
+		prefix := service + ";-;" + handle
+		args = append(args, prefix+"(sms", prefix+"(smt")
+	}
+	return pq.getAll(selectFilteredPortals, args...)
 }
 
 func (pq *PortalQuery) GetByGUID(guid string) *Portal {

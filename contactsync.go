@@ -19,6 +19,8 @@ package main
 import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 // OnContactsRefreshed reconciles profiles after the connector refreshes its
@@ -44,8 +46,9 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 
 	matched := make(map[id.UserID]*Puppet)
 	for _, puppet := range br.GetAllPuppets() {
-		if br.stopping() {
-			return
+		if imessage.StripSMSFilterSuffix(puppet.ID) != puppet.ID {
+			// Replaced by the plain ghost, which may match the same contact.
+			continue
 		}
 		contact, err := br.IM.GetContactInfo(puppet.ID)
 		if err != nil || contact == nil {
@@ -55,14 +58,17 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 			puppet.log.Warnln("Failed to ensure registered during contact profile sync:", err)
 		}
 		nameUpdated, avatarUpdated := puppet.syncWithContact(contact)
+		name, avatar, hash := puppet.profileSnapshot()
 		// Reconcile DM room metadata even when the puppet itself didn't change.
-		if !nameUpdated && puppet.Displayname != "" {
-			puppet.updatePortalNameValue(puppet.Displayname)
+		doName, doAvatar := !nameUpdated && name != "", !avatarUpdated && !avatar.IsEmpty()
+		if doName || doAvatar {
+			puppet.updatePortalMeta(func(p *Portal) bool {
+				nameChanged := doName && applyName(p, name)
+				avatarChanged := doAvatar && applyAvatar(p, avatar, hash)
+				return nameChanged || avatarChanged
+			})
 		}
-		if !avatarUpdated && !puppet.AvatarURL.IsEmpty() {
-			puppet.updatePortalAvatarValue(puppet.AvatarURL, copyAvatarHash(puppet.AvatarHash))
-		}
-		if puppet.Displayname != "" || !puppet.AvatarURL.IsEmpty() {
+		if name != "" || !avatar.IsEmpty() {
 			matched[puppet.MXID] = puppet
 		}
 	}
@@ -108,8 +114,9 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, membe
 // would EnsureJoined first) so a member who left since the joined-members
 // snapshot is never re-joined, and keeps unknown fields intact.
 func (br *IMBridge) syncGroupMemberProfile(roomID id.RoomID, puppet *Puppet, currentName, currentAvatar string) {
-	wantName, wantAvatar := puppet.Displayname, puppet.AvatarURL.String()
-	if puppet.AvatarURL.IsEmpty() {
+	wantName, profileAvatar, _ := puppet.profileSnapshot()
+	wantAvatar := profileAvatar.String()
+	if profileAvatar.IsEmpty() {
 		wantAvatar = ""
 	}
 	if (wantName == "" || wantName == currentName) && (wantAvatar == "" || wantAvatar == currentAvatar) {

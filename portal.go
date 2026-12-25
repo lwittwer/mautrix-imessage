@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -367,6 +368,19 @@ func (br *IMBridge) GetAllPortals() []*Portal {
 	return br.dbPortalsToPortals(br.DB.Portal.GetAllWithMXID())
 }
 
+// filteredPortals returns the portals with a room for the SMS filter categories
+// of a DM with localID. Plain aliases are handled by updatePortalMeta.
+func (br *IMBridge) filteredPortals(localID string) []*Portal {
+	// reID changes a portal's row and identity under this lock, so a row read
+	// before taking it could load the portal again under its old GUID.
+	br.portalsLock.Lock()
+	defer br.portalsLock.Unlock()
+	portals := br.unlockedDBPortalsToPortals(br.DB.Portal.FilteredFor(localID))
+	return slices.DeleteFunc(portals, func(portal *Portal) bool {
+		return portal == nil || !portal.IsPrivateChat() || imessage.StripSMSFilterSuffix(portal.Identifier.LocalID) != localID
+	})
+}
+
 func (br *IMBridge) FindPortalsByThreadID(threadID string) []*Portal {
 	return br.dbPortalsToPortals(br.DB.Portal.FindByThreadID(threadID))
 }
@@ -374,6 +388,10 @@ func (br *IMBridge) FindPortalsByThreadID(threadID string) []*Portal {
 func (br *IMBridge) dbPortalsToPortals(dbPortals []*database.Portal) []*Portal {
 	br.portalsLock.Lock()
 	defer br.portalsLock.Unlock()
+	return br.unlockedDBPortalsToPortals(dbPortals)
+}
+
+func (br *IMBridge) unlockedDBPortalsToPortals(dbPortals []*database.Portal) []*Portal {
 	output := make([]*Portal, len(dbPortals))
 	for index, dbPortal := range dbPortals {
 		if dbPortal == nil {
@@ -445,6 +463,9 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		}
 		portal.serviceLoaded = true
 	}
+	if portal.MXID != "" && portal.IsPrivateChat() && imessage.StripSMSFilterSuffix(portal.Identifier.LocalID) != portal.Identifier.LocalID {
+		portal.filtered = &filteredDM{}
+	}
 	go portal.handleMessageLoop()
 	return portal
 }
@@ -475,11 +496,9 @@ type Portal struct {
 	loopPause    chan chan struct{}
 	loopResume   chan struct{}
 	backfillLock sync.Mutex
-	// startupResume is where the first backfill after startup resumes: the
-	// time of the newest message stored before live events started (zero if
-	// there was none). It is nil once used, and for portals without a room at
-	// startup. Guarded by backfillLock.
-	startupResume *time.Time
+	// startupResume is the newest message stored before startup, until the
+	// first backfill has used it. Guarded by backfillLock.
+	startupResume *database.Message
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -488,6 +507,7 @@ type Portal struct {
 	stopOnce       sync.Once
 	loopDone       chan struct{}
 
+	filtered       *filteredDM
 	roomCreateLock sync.Mutex
 	// reIDLock serializes reID calls. Take it before any other portal lock.
 	reIDLock         sync.Mutex
@@ -881,6 +901,12 @@ func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 		return
 	}
 
+	if !backfill && portal.filtered != nil && !portal.filtered.complete.Load() {
+		if _, ok := portal.syncFilteredRoom(false); !ok {
+			return
+		}
+	}
+
 	// hungryserv rejects inviting a joined user with a 403 that costs a round
 	// trip per room, so skip the invite when the user is known to be joined.
 	if !portal.userJoined(members) {
@@ -906,9 +932,8 @@ func (portal *Portal) sync(backfill bool, members joinedMembersSnapshot) {
 		} else if avatar != nil {
 			portal.UpdateAvatar(avatar, portal.MainIntent())
 		}
-	} else {
-		puppet := portal.bridge.GetPuppetByLocalID(portal.Identifier.LocalID)
-		puppet.Sync()
+	} else if portal.filtered == nil || portal.MainIntent() == portal.GetDMPuppet().Intent {
+		portal.GetDMPuppet().Sync()
 	}
 
 	if backfill && portal.bridge.Config.Bridge.Backfill.Enable {
@@ -1105,8 +1130,8 @@ func (portal *Portal) HandleiMessageSendMessageStatus(msgStatus *imessage.SendMe
 			Status:     status.MsgStatusDelivered,
 			ReportedBy: status.MsgReportedByBridge,
 		})
-		if p := portal.GetDMPuppet(); p != nil {
-			send := portal.successMessageStatus(eventID, []id.UserID{p.MXID})
+		if portal.IsPrivateChat() {
+			send := portal.successMessageStatus(eventID, []id.UserID{portal.MainIntent().UserID})
 			go send()
 		}
 	case "sent":
@@ -1425,9 +1450,7 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 	if profileOverride != nil {
 		puppet.SyncWithProfileOverride(*profileOverride)
 	}
-	portal.Name = puppet.Displayname
-	portal.AvatarURL = puppet.AvatarURL
-	portal.AvatarHash = puppet.AvatarHash
+	portal.Name, portal.AvatarURL, portal.AvatarHash = puppet.profileSnapshot()
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
@@ -1573,6 +1596,12 @@ func (portal *Portal) GetDMPuppet() *Puppet {
 }
 
 func (portal *Portal) MainIntent() *appservice.IntentAPI {
+	if portal.filtered != nil {
+		if sender := portal.filtered.sender.Load(); sender != nil {
+			return sender
+		}
+		return portal.initialFilteredSender()
+	}
 	if portal.IsPrivateChat() {
 		return portal.GetDMPuppet().Intent
 	}
@@ -2443,10 +2472,11 @@ func (portal *Portal) setMembership(inviter *appservice.IntentAPI, puppet *Puppe
 			portal.log.Warnfln("Failed to ensure %s is invited to %s: %v", puppet.MXID, portal.MXID, err)
 		}
 	}
+	name, avatar, _ := puppet.profileSnapshot()
 	resp, err := puppet.Intent.SendMassagedStateEvent(portal.MXID, event.StateMember, puppet.MXID.String(), &event.MemberEventContent{
 		Membership:  membership,
-		AvatarURL:   puppet.AvatarURL.CUString(),
-		Displayname: puppet.Displayname,
+		AvatarURL:   avatar.CUString(),
+		Displayname: name,
 	}, ts)
 	if err != nil {
 		puppet.log.Warnfln("Failed to set membership to %s in %s: %v", membership, portal.MXID, err)
@@ -2813,6 +2843,8 @@ func (portal *Portal) getIntentForMessage(msg *imessage.MessageHeader) *appservi
 			portal.log.Debugfln("Dropping own message in %s as double puppeting is not initialized", msg.ChatGUID)
 		}
 		return intent
+	} else if portal.filtered != nil {
+		return portal.MainIntent()
 	} else if len(msg.Sender.LocalID) > 0 {
 		localID := msg.Sender.LocalID
 		if portal.bridge.Config.Bridge.ForceUniformDMSenders && portal.IsPrivateChat() && msg.Sender.LocalID != portal.Identifier.LocalID {
@@ -2820,7 +2852,7 @@ func (portal *Portal) getIntentForMessage(msg *imessage.MessageHeader) *appservi
 			localID = portal.Identifier.LocalID
 		}
 		puppet := portal.bridge.GetPuppetByLocalID(localID)
-		if len(puppet.Displayname) == 0 {
+		if len(puppet.GetDisplayname()) == 0 {
 			portal.log.Debugfln("Displayname of %s is empty, syncing before handling %s", puppet.ID, msg.GUID)
 			puppet.Sync()
 		}
@@ -3171,6 +3203,254 @@ func (portal *Portal) unlockedRemoveFromCacheAndStop() {
 	portal.stopLoop()
 }
 
+// filteredGhost returns the intent of the suffixed ghost that a DM portal with
+// an SMS filter category used before ghosts ignored the suffix, or nil if the
+// portal has no suffix. GetPuppetByLocalID would return the plain ghost.
+func (portal *Portal) filteredGhost() *appservice.IntentAPI {
+	rawID := portal.Identifier.LocalID
+	if !portal.IsPrivateChat() || imessage.StripSMSFilterSuffix(rawID) == rawID {
+		return nil
+	}
+	return portal.bridge.AS.Intent(portal.bridge.FormatPuppetMXID(rawID))
+}
+
+// Only existing filtered rooms may still be using the suffixed account.
+// Sender changes happen between events, while the loop and backfill are
+// parked. Typing and metadata updates also read the sender outside the loop.
+type filteredDM struct {
+	sender   atomic.Pointer[appservice.IntentAPI]
+	complete atomic.Bool
+}
+
+// Events can arrive before StartupSync. A raw read never invites the old
+// account back. Both ghosts may be joined after a partial migration.
+func (portal *Portal) initialFilteredSender() *appservice.IntentAPI {
+	plain := portal.GetDMPuppet().Intent
+	sender := plain
+	if old := portal.filteredGhost(); old != nil {
+		members, err := old.JoinedMembers(portal.MXID)
+		if err != nil && !errors.Is(err, mautrix.MForbidden) {
+			// Leave the choice uncached so the next event retries membership.
+			return plain
+		}
+		if err == nil && portal.useLegacySender(members, old, plain) {
+			sender = old
+		}
+	}
+	portal.filtered.sender.CompareAndSwap(nil, sender)
+	return portal.filtered.sender.Load()
+}
+
+func (portal *Portal) useLegacySender(members *mautrix.RespJoinedMembers, old, plain *appservice.IntentAPI) bool {
+	if !hasJoined(members, old.UserID) {
+		return false
+	}
+	var levels event.PowerLevelsEventContent
+	if err := old.Client.StateEvent(portal.MXID, event.StatePowerLevels, "", &levels); err != nil {
+		// An unavailable power-level read doesn't invalidate confirmed membership.
+		return true
+	}
+	if hasJoined(members, plain.UserID) && levels.GetUserLevel(plain.UserID) >= 100 {
+		return false
+	}
+	return levels.GetUserLevel(old.UserID) >= levels.GetEventLevel(event.EventMessage)
+}
+
+func (portal *Portal) startupMembers() (bool, map[id.UserID]mautrix.JoinedMember) {
+	if portal.filtered == nil {
+		return portal.CleanupIfEmpty(true)
+	}
+	joined, ok := portal.syncFilteredRoom(true)
+	return !ok, joined
+}
+
+func (portal *Portal) syncFilteredRoom(startup bool) (map[id.UserID]mautrix.JoinedMember, bool) {
+	portal.pauseLoop(true)
+	defer portal.resumeLoop()
+	if portal.stopped.Load() {
+		return nil, false
+	}
+	old := portal.filteredGhost()
+	if old == nil {
+		portal.filtered.sender.Store(portal.GetDMPuppet().Intent)
+		portal.filtered.complete.Store(true)
+	}
+	if portal.filtered.complete.Load() {
+		if !startup {
+			return nil, true
+		}
+		deleted, joined := portal.CleanupIfEmpty(false)
+		return joined, !deleted
+	}
+	joined := portal.migrateFilteredRoom(old, startup)
+	return joined, joined != nil
+}
+
+func (portal *Portal) migrateFilteredRoom(old *appservice.IntentAPI, startup bool) map[id.UserID]mautrix.JoinedMember {
+	f := portal.filtered
+	ghost := portal.GetDMPuppet().Intent
+	members, err := portal.joinFilteredRoom(ghost, old)
+	if err == nil {
+		err = portal.empowerPlainGhost(ghost, old, hasJoined(members, portal.bridge.Bot.UserID))
+	}
+	if err != nil {
+		portal.log.Warnln("Failed to migrate filtered room, will retry on sync:", err)
+		if members == nil {
+			var readErr error
+			members, readErr = old.JoinedMembers(portal.MXID)
+			if readErr != nil {
+				portal.log.Warnln("Could not verify old ghost membership:", readErr)
+				if errors.Is(readErr, mautrix.MForbidden) {
+					f.sender.Store(ghost)
+				}
+				return nil
+			}
+		}
+	}
+	if startup && portal.cleanupIfNoUsers(members.Joined) {
+		return nil
+	}
+	if err != nil && portal.useLegacySender(members, old, ghost) {
+		f.sender.Store(old)
+		return members.Joined
+	}
+	f.sender.Store(ghost)
+	if !hasJoined(members, ghost.UserID) {
+		return nil
+	}
+	if err != nil {
+		return members.Joined
+	}
+	if hasJoined(members, old.UserID) {
+		if err := portal.finishFilteredRoom(old); err != nil {
+			portal.log.Warnln("Failed to finish filtered room metadata, will retry on sync:", err)
+			return members.Joined
+		}
+		delete(members.Joined, old.UserID)
+	}
+	f.complete.Store(true)
+	return members.Joined
+}
+
+func (portal *Portal) joinFilteredRoom(ghost, old *appservice.IntentAPI) (*mautrix.RespJoinedMembers, error) {
+	if err := ghost.EnsureRegistered(); err != nil {
+		return nil, err
+	}
+	members, err := ghost.JoinedMembers(portal.MXID)
+	if err != nil && !errors.Is(err, mautrix.MForbidden) {
+		return nil, err
+	}
+	if err != nil || !hasJoined(members, ghost.UserID) {
+		if err = portal.joinPlainGhost(ghost, old); err != nil {
+			return nil, err
+		}
+		members, err = ghost.JoinedMembers(portal.MXID)
+		if err != nil {
+			return nil, err
+		}
+		if !hasJoined(members, ghost.UserID) {
+			return nil, fmt.Errorf("%s isn't in the room after joining", ghost.UserID)
+		}
+	}
+	return members, nil
+}
+
+func hasJoined(members *mautrix.RespJoinedMembers, user id.UserID) bool {
+	_, ok := members.Joined[user]
+	return ok
+}
+
+func (portal *Portal) finishFilteredRoom(old *appservice.IntentAPI) error {
+	puppet := portal.GetDMPuppet()
+	if err := portal.syncHandoverProfile(puppet); err != nil {
+		return err
+	}
+	if _, err := old.LeaveRoom(portal.MXID); err != nil {
+		return fmt.Errorf("failed to leave as %s: %w", old.UserID, err)
+	}
+	portal.log.Infofln("Moved room from %s to %s", old.UserID, puppet.MXID)
+	return nil
+}
+
+// Keep the old ghost joined as a retry marker until room metadata and the
+// creator in both bridge events have been published successfully.
+func (portal *Portal) syncHandoverProfile(puppet *Puppet) error {
+	contact, err := portal.bridge.IM.GetContactInfo(puppet.ID)
+	if err != nil && !errors.Is(err, imessage.ErrContactNotFound) {
+		return fmt.Errorf("failed to get contact: %w", err)
+	}
+	puppet.syncForHandover(contact)
+	name, avatar, hash := puppet.profileSnapshot()
+	if name == "" || (contact != nil && len(contact.Avatar) > 0 && (hash == nil || avatar.IsEmpty())) {
+		return errors.New("plain ghost profile sync incomplete")
+	}
+	portal.roomCreateLock.Lock()
+	defer portal.roomCreateLock.Unlock()
+	if portal.shouldSetDMRoomMetadata() {
+		if portal.Name != name {
+			if _, err = puppet.Intent.SetRoomName(portal.MXID, name); err != nil {
+				return fmt.Errorf("failed to set room name: %w", err)
+			}
+		}
+		if portal.AvatarURL != avatar {
+			if _, err = puppet.Intent.SetRoomAvatar(portal.MXID, avatar); err != nil {
+				return fmt.Errorf("failed to set room avatar: %w", err)
+			}
+		}
+	}
+	portal.Name, portal.AvatarURL, portal.AvatarHash = name, avatar, hash
+	portal.Update(nil)
+	if !portal.updateBridgeInfo() {
+		return errors.New("failed to publish handover bridge info")
+	}
+	return nil
+}
+
+// joinPlainGhost joins ghost, invited by the bot or else by old.
+func (portal *Portal) joinPlainGhost(ghost, old *appservice.IntentAPI) error {
+	// The bot may only be invited so far, and can't invite until it joins.
+	botErr := portal.bridge.Bot.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
+	err := ghost.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true})
+	if err == nil {
+		return nil
+	}
+	oldErr := ghost.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true, BotOverride: old.Client})
+	if oldErr == nil {
+		return nil
+	}
+	return fmt.Errorf("failed to join as %s: %w", ghost.UserID, errors.Join(botErr, err, oldErr))
+}
+
+// empowerPlainGhost gives ghost power level 100, as the bot or else as old. It
+// uses the raw clients: the intents would trust cached power levels, and join
+// old again if it already left.
+func (portal *Portal) empowerPlainGhost(ghost, old *appservice.IntentAPI, botJoined bool) error {
+	var levels event.PowerLevelsEventContent
+	if err := ghost.Client.StateEvent(portal.MXID, event.StatePowerLevels, "", &levels); err != nil {
+		return fmt.Errorf("failed to get power levels: %w", err)
+	}
+	empowered := levels.GetUserLevel(ghost.UserID) >= 100
+	if !botJoined && (portal.Encrypted || !empowered) {
+		if err := portal.bridge.Bot.EnsureJoined(portal.MXID, appservice.EnsureJoinedParams{IgnoreCache: true}); err != nil {
+			portal.log.Warnln("Failed to join as bot:", err)
+		}
+	}
+	if empowered {
+		return nil
+	}
+	levels.SetUserLevel(ghost.UserID, 100)
+	levels.EnsureUserLevel(portal.bridge.Bot.UserID, 100)
+	_, err := portal.bridge.Bot.Client.SendStateEvent(portal.MXID, event.StatePowerLevels, "", &levels)
+	if err != nil {
+		var oldErr error
+		if _, oldErr = old.Client.SendStateEvent(portal.MXID, event.StatePowerLevels, "", &levels); oldErr != nil {
+			return fmt.Errorf("failed to set power levels: %w", errors.Join(err, oldErr))
+		}
+	}
+	portal.bridge.AS.StateStore.SetPowerLevels(portal.MXID, &levels)
+	return nil
+}
+
 // CleanupIfEmpty deletes the portal if no real user is left in its room. If
 // it keeps the portal, it also returns the room's joined members when it
 // could fetch them.
@@ -3191,15 +3471,22 @@ func (portal *Portal) CleanupIfEmpty(deleteIfForbidden bool) (deleted bool, join
 		return false, nil
 	}
 
-	for userID := range members.Joined {
+	if portal.cleanupIfNoUsers(members.Joined) {
+		return true, nil
+	}
+	return false, members.Joined
+}
+
+func (portal *Portal) cleanupIfNoUsers(joined map[id.UserID]mautrix.JoinedMember) bool {
+	for userID := range joined {
 		if _, isPuppet := portal.bridge.ParsePuppetMXID(userID); !isPuppet && userID != portal.bridge.Bot.UserID {
-			return false, members.Joined
+			return false
 		}
 	}
 	portal.log.Infoln("Room seems to be empty, cleaning up...")
 	portal.Delete()
 	portal.Cleanup(false)
-	return true, nil
+	return true
 }
 
 func (portal *Portal) Cleanup(puppetsOnly bool) {
@@ -3215,9 +3502,15 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 		return
 	}
 	if portal.IsPrivateChat() {
-		_, err := intent.LeaveRoom(portal.MXID)
+		_, err := portal.GetDMPuppet().Intent.LeaveRoom(portal.MXID)
 		if err != nil {
 			portal.log.Warnln("Failed to leave private chat portal with main intent:", err)
+		}
+		// Leave both accounts even if MainIntent still selects the old one.
+		if old := portal.filteredGhost(); old != nil {
+			if _, err := old.LeaveRoom(portal.MXID); err != nil {
+				portal.log.Debugln("Failed to leave private chat portal with suffixed ghost:", err)
+			}
 		}
 		return
 	}
@@ -3236,9 +3529,9 @@ func (portal *Portal) Cleanup(puppetsOnly bool) {
 		if member == intent.UserID {
 			continue
 		}
-		puppet := portal.bridge.GetPuppetByMXID(member)
-		if puppet != nil {
-			_, err = puppet.Intent.LeaveRoom(portal.MXID)
+		// Not GetPuppetByMXID: that returns the plain ghost for a suffixed one.
+		if _, isPuppet := portal.bridge.ParsePuppetMXID(member); isPuppet {
+			_, err = portal.bridge.AS.Intent(member).LeaveRoom(portal.MXID)
 			if err != nil {
 				portal.log.Errorln("Error leaving as puppet while cleaning up portal:", err)
 			}
