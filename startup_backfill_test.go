@@ -91,10 +91,11 @@ func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 // them up.
 func TestStartupWithoutBackfill(t *testing.T) {
 	t.Parallel()
-	br, im, _ := newUnstartedTestBridge(t, withBridge(func(cfg *config.BridgeConfig) {
+	br, im, hs := newUnstartedTestBridge(t, withBridge(func(cfg *config.BridgeConfig) {
 		cfg.Backfill.Enable = false
 	}))
 	br.wsOnConnectWait.Add(1) // as Init does
+	setJoined(hs, room, testUser, map[string]any{"membership": "join"})
 	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
 	seedMessage(br, portal, "old", 0, "$old")
 	br.Start()
