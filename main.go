@@ -309,7 +309,9 @@ func (br *IMBridge) Start() {
 	// to backfill from, and what was missed before it would be lost.
 	if br.Config.Bridge.Backfill.Enable {
 		for _, portal := range br.GetAllPortals() {
-			portal.startupResume = br.DB.Message.GetLastInChat(portal.GUID)
+			if portal.MXID != "" {
+				portal.loadStartupResume()
+			}
 		}
 	}
 	go br.IMHandler.Start()

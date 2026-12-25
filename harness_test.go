@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -228,11 +229,17 @@ func (f *fakeIM) GetMessagesSinceDate(_ string, since time.Time) ([]imessage.Mes
 	return messages, nil
 }
 
-func (f *fakeIM) GetMessagesWithLimit(string, int) ([]imessage.Message, error) {
+// GetMessagesWithLimit returns the newest messages, oldest first.
+func (f *fakeIM) GetMessagesWithLimit(_ string, limit int) ([]imessage.Message, error) {
 	f.call("GetMessagesWithLimit")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]imessage.Message(nil), f.history...), nil
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	messages := slices.Clone(f.history)
+	slices.SortStableFunc(messages, func(a, b imessage.Message) int { return a.Header().Time.Compare(b.Header().Time) })
+	return messages[max(0, len(messages)-limit):], nil
 }
 
 func (f *fakeIM) GetChatsWithMessagesAfter(time.Time) ([]imessage.ChatIdentifier, error) {

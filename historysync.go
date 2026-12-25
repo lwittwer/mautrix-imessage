@@ -25,6 +25,7 @@ import (
 	"maps"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,18 +66,16 @@ func (portal *Portal) forwardBackfill() {
 	retry := portal.getTapbackRetry()
 	var start time.Time // without retries, set for catch-up
 	lastMessage := portal.startupResume
-	portal.startupResume = nil // only for the first backfill after startup
 	if lastMessage == nil {
 		lastMessage = portal.bridge.DB.Message.GetLastInChat(portal.GUID)
+	} else if lastMessage.Timestamp == 0 {
+		lastMessage = nil // nothing was stored yet
 	}
-	if lastMessage == nil && portal.BackfillStartTS == 0 {
-		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
-			portal.log.Debugfln("Not backfilling: initial limit is 0")
-			return
-		}
-		portal.log.Debugfln("Fetching up to %d messages for initial backfill", portal.bridge.Config.Bridge.Backfill.InitialLimit)
-		messages, err = portal.bridge.IM.GetMessagesWithLimit(portal.GUID, portal.bridge.Config.Bridge.Backfill.InitialLimit)
-	} else if lastMessage != nil {
+	initial := lastMessage == nil && portal.BackfillStartTS == 0
+	if initial {
+		messages, lastMessage, err = portal.fetchInitialBackfill()
+	}
+	if lastMessage != nil {
 		start = lastMessage.Time().Add(1 * time.Millisecond)
 		since := start
 		if earliest, ok := retry.since(); ok && earliest.Before(start) {
@@ -88,7 +87,7 @@ func (portal *Portal) forwardBackfill() {
 		if since.Before(start) {
 			messages = dropTextsBefore(messages, start)
 		}
-	} else if portal.BackfillStartTS != 0 {
+	} else if !initial {
 		startTime := time.UnixMilli(portal.BackfillStartTS)
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill after portal recovery", startTime.String())
 		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, startTime)
@@ -122,9 +121,35 @@ func (portal *Portal) forwardBackfill() {
 		if len(retry) > 0 {
 			portal.saveTapbackRetry(retry.retained(start))
 		}
+		portal.setStartupResume(nil)
 		return
 	}
 	portal.sendBackfill(texts, tapbacks, retry, start)
+}
+
+// fetchInitialBackfill fetches the newest messages, up to the initial limit.
+// If live messages were stored before an interrupted initial backfill, the
+// limit may not reach back to them. It then returns the first of them instead,
+// to catch up from there without a gap.
+func (portal *Portal) fetchInitialBackfill() ([]imessage.Message, *database.Message, error) {
+	limit := portal.bridge.Config.Bridge.Backfill.InitialLimit
+	if limit <= 0 {
+		portal.log.Debugln("No initial backfill: initial limit is 0")
+		return nil, portal.bridge.DB.Message.GetFirstInChat(portal.GUID), nil
+	}
+	portal.log.Debugfln("Fetching up to %d messages for initial backfill", limit)
+	messages, err := portal.bridge.IM.GetMessagesWithLimit(portal.GUID, limit)
+	if err != nil || len(messages) == 0 || portal.bridge.stopping() {
+		return messages, nil, err
+	}
+	first := portal.bridge.DB.Message.GetFirstInChat(portal.GUID)
+	if first == nil || !messages[0].Header().Time.After(first.Time()) {
+		return messages, nil, nil
+	}
+	for _, msg := range messages {
+		imessage.RemoveTempFiles(msg)
+	}
+	return nil, first, nil
 }
 
 // dropTextsBefore removes the texts that a fetch widened to retry tapbacks
@@ -251,6 +276,72 @@ func (portal *Portal) saveTapbackRetry(retry tapbackRetry) {
 	if !portal.stopped.Load() {
 		portal.setTapbackRetry(retry)
 	}
+}
+
+// getBackfillResume returns the saved resume point, or nil if there is none.
+// Only its timestamp is set.
+func (portal *Portal) getBackfillResume() *database.Message {
+	raw := portal.bridge.DB.KV.Get(database.KVBackfillResumePrefix + portal.GUID)
+	if raw == "" {
+		return nil
+	}
+	timestamp, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		portal.log.Warnfln("Ignoring malformed backfill resume point %q: %v", raw, err)
+		return nil
+	}
+	return &database.Message{Timestamp: timestamp}
+}
+
+// setBackfillResume saves the resume point, or deletes the row if it is nil.
+// The caller holds br.portalsLock.
+func (portal *Portal) setBackfillResume(resume *database.Message) {
+	key := database.KVBackfillResumePrefix + portal.GUID
+	if resume == nil {
+		portal.bridge.DB.KV.Delete(key)
+		return
+	}
+	portal.bridge.DB.KV.Set(key, strconv.FormatInt(resume.Timestamp, 10))
+}
+
+// loadStartupResume notes where the startup backfill starts: where an earlier
+// run left off, or else the newest stored message. An empty room without an
+// initial backfill has nothing to resume.
+func (portal *Portal) loadStartupResume() {
+	if resume := portal.getBackfillResume(); resume != nil {
+		portal.startupResume = resume
+		portal.backfillResumeSaved = true
+		return
+	}
+	portal.startupResume = portal.bridge.DB.Message.GetLastInChat(portal.GUID)
+	if portal.startupResume == nil && portal.bridge.Config.Bridge.Backfill.InitialLimit > 0 {
+		portal.startupResume = &database.Message{}
+	}
+}
+
+// setStartupResume changes the pending resume point, or clears it if resume is
+// nil, and deletes the saved one. The caller holds backfillLock.
+func (portal *Portal) setStartupResume(resume *database.Message) {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	portal.startupResume = resume
+	// Deleting the portal already removed the row, and its GUID may be reused.
+	if portal.backfillResumeSaved && !portal.stopped.Load() {
+		portal.setBackfillResume(nil)
+	}
+	portal.backfillResumeSaved = false
+}
+
+// persistStartupResume saves the pending resume point, if there is one and it
+// isn't saved yet.
+func (portal *Portal) persistStartupResume() {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if portal.startupResume == nil || portal.backfillResumeSaved || portal.stopped.Load() {
+		return
+	}
+	portal.setBackfillResume(portal.startupResume)
+	portal.backfillResumeSaved = true
 }
 
 func tapbackKey(tb *imessage.Tapback) tapbackBatchKey {
@@ -769,6 +860,8 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 			return
 		}
 	}
+
+	portal.setStartupResume(nil) // failed tapbacks have their own retry
 
 	// Resolve reactions only after their target texts have been saved.
 	if len(tapbacks) > 0 {
