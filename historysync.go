@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -85,6 +86,8 @@ func (portal *Portal) forwardBackfill() {
 			portal.log.Errorfln("Panic while backfilling: %v\n%s", err, string(debug.Stack()))
 		}
 	}()
+
+	portal.retryFailedTexts()
 
 	var messages []imessage.Message
 	var err error
@@ -180,13 +183,142 @@ func dropTextsBefore(messages []imessage.Message, start time.Time) []imessage.Me
 	})
 }
 
-// maxTapbackRetryAttempts is how many times sending or saving a backfilled
-// tapback may fail before it's given up on.
+// rememberFailedText adds a text that Matrix didn't accept to the retry list.
+// parts are the parts that failed.
+func (retry tapbackRetry) rememberFailedText(msg *imessage.MessageHeader, parts []int) *tapbackRetryEntry {
+	entry := retry[msg.GUID]
+	if entry == nil {
+		entry = &tapbackRetryEntry{Time: msg.Time.UnixMilli(), Text: true}
+		retry[msg.GUID] = entry
+	}
+	entry.Attempts++
+	entry.Parts = parts
+	return entry
+}
+
+// noteLiveText updates the retry list after sending a live text, whose parts
+// in failed weren't accepted. Once one gets through, the homeserver works
+// again, so it's time to retry the texts that failed before it.
+func (portal *Portal) noteLiveText(msg *imessage.MessageHeader, failed []int) {
+	retry := portal.getTapbackRetry()
+	if len(failed) > 0 {
+		if retry == nil {
+			retry = make(tapbackRetry)
+		}
+		retry.rememberFailedText(msg, failed)
+		portal.saveTapbackRetry(retry)
+		return
+	}
+	if retry[msg.GUID] != nil {
+		delete(retry, msg.GUID)
+		portal.saveTapbackRetry(retry)
+	}
+	if _, ok := retry.textsSince(); ok {
+		portal.bridge.goBackground(func() {
+			portal.lockBackfill()
+			defer portal.unlockBackfill()
+			if !portal.stopped.Load() {
+				portal.retryFailedTexts()
+			}
+		})
+	}
+}
+
+// textsSince returns the time of the earliest text to retry.
+func (retry tapbackRetry) textsSince() (earliest time.Time, ok bool) {
+	for _, entry := range retry {
+		if at := time.UnixMilli(entry.Time); entry.retryableText() && (!ok || at.Before(earliest)) {
+			earliest, ok = at, true
+		}
+	}
+	return earliest, ok
+}
+
+func (entry *tapbackRetryEntry) retryableText() bool {
+	return entry != nil && entry.Text && entry.Attempts < maxTapbackRetryAttempts
+}
+
+// retryFailedTexts sends the texts in the retry list again, each on its own so
+// that one Matrix always rejects can't hold up the others. Call it with the
+// loop paused. They don't mark the room read: newer messages may be unread.
+func (portal *Portal) retryFailedTexts() {
+	retry := portal.getTapbackRetry()
+	since, ok := retry.textsSince()
+	if !ok {
+		return
+	}
+	messages, err := portal.bridge.IM.GetMessagesSinceDate(portal.GUID, since)
+	if err != nil {
+		portal.log.Errorln("Failed to fetch messages that weren't bridged:", err)
+		return
+	}
+	found := make(map[string]bool)
+	homeserverDown := false
+	for _, message := range messages {
+		msg, ok := message.(*imessage.Text)
+		if ok && retry[msg.GUID].retryableText() {
+			found[msg.GUID] = true
+			if !homeserverDown {
+				homeserverDown = !portal.retryFailedText(msg, retry)
+			}
+		}
+		imessage.RemoveTempFiles(message)
+	}
+	if homeserverDown {
+		return
+	}
+	for guid, entry := range retry {
+		if entry.retryableText() && !found[guid] {
+			portal.log.Warnfln("Message %s wasn't bridged and is no longer in the iMessage history", guid)
+			delete(retry, guid)
+		}
+	}
+	portal.saveTapbackRetry(retry)
+}
+
+// retryFailedText sends the parts of msg that failed, and saves the result to
+// the retry list. It returns false if the others should wait too, because the
+// homeserver failed rather than rejecting msg, or the bridge is stopping.
+func (portal *Portal) retryFailedText(msg *imessage.Text, retry tapbackRetry) bool {
+	if portal.bridge.stopping() { // which also cancels attachment downloads
+		return false
+	}
+	entry := retry[msg.GUID]
+	failed, err := entry.Parts, errors.New("double puppeting is not initialized")
+	intent := portal.getIntentForMessage(&msg.MessageHeader)
+	if intent != nil {
+		parts := portal.convertiMessage(msg, intent)
+		failed, err = portal.sendParts(parts, intent, portal.newDBMessage(&msg.MessageHeader), entry)
+	}
+	if err == nil {
+		delete(retry, msg.GUID)
+		if msg.EditedAt > 0 {
+			portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
+		}
+		portal.log.Infofln("Bridged message %s, which failed before", msg.GUID)
+	} else if retry.rememberFailedText(&msg.MessageHeader, failed); !entry.retryableText() {
+		portal.log.Errorfln("Giving up on message %s after %d attempts: %v", msg.GUID, entry.Attempts, err)
+	}
+	portal.saveTapbackRetry(retry)
+	return err == nil || intent == nil || rejectedByMatrix(err)
+}
+
+// rejectedByMatrix reports whether the homeserver refused a request, as
+// opposed to being unreachable or failing.
+func rejectedByMatrix(err error) bool {
+	var httpErr mautrix.HTTPError
+	return errors.As(err, &httpErr) && httpErr.Response != nil &&
+		httpErr.Response.StatusCode/100 == 4 && httpErr.Response.StatusCode != http.StatusTooManyRequests
+}
+
+// maxTapbackRetryAttempts is how many times sending or saving a tapback or
+// text in the retry list may fail before it's given up on.
 const maxTapbackRetryAttempts = 5
 
 // tapbackRetry has the backfilled tapbacks that aren't confirmed bridged yet,
 // by GUID. Catch-up normally starts after the last stored message, which can be
-// newer than they are, so it goes back to the earliest of them (#46).
+// newer than they are, so it goes back to the earliest of them (#46). It also
+// has the texts Matrix didn't accept, which retryFailedTexts sends.
 type tapbackRetry map[string]*tapbackRetryEntry
 
 type tapbackRetryEntry struct {
@@ -194,6 +326,8 @@ type tapbackRetryEntry struct {
 	Attempts int               `json:"attempts"` // failed attempts to send or save it
 	Pending  *database.Tapback `json:"pending,omitempty"`
 	Previous id.EventID        `json:"previous,omitempty"`
+	Text     bool              `json:"text,omitempty"`  // a text, not a tapback
+	Parts    []int             `json:"parts,omitempty"` // of a text, the parts to send, or all if empty
 }
 
 // A confirmed send only needs a local write. A partial batch may already
@@ -233,7 +367,7 @@ func (retry tapbackRetry) retained(start time.Time) tapbackRetry {
 			if !time.UnixMilli(entry.Time).Before(start) {
 				kept[guid] = entry
 			}
-		} else if entry.Pending != nil {
+		} else if entry.Pending != nil || entry.Text {
 			kept[guid] = entry
 		}
 	}
@@ -243,7 +377,7 @@ func (retry tapbackRetry) retained(start time.Time) tapbackRetry {
 // since returns the time of the earliest tapback needing another send.
 func (retry tapbackRetry) since() (earliest time.Time, ok bool) {
 	for _, entry := range retry {
-		if entry.Attempts >= maxTapbackRetryAttempts || entry.Pending != nil {
+		if entry.Attempts >= maxTapbackRetryAttempts || entry.Pending != nil || entry.Text {
 			continue
 		}
 		if at := time.UnixMilli(entry.Time); !ok || at.Before(earliest) {
@@ -363,6 +497,11 @@ func (portal *Portal) selectBackfill(messages []imessage.Message, retry tapbackR
 				tapbacks = append(tapbacks, msg)
 			}
 		case *imessage.Text:
+			if entry := retry[msg.GUID]; entry != nil && entry.Text {
+				portal.log.Debugfln("Skipping message %s in forward backfill batch: it's in the retry list", msg.GUID)
+				imessage.RemoveTempFiles(msg)
+				continue
+			}
 			// Any part counts: the first one may have been redacted.
 			if portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID) != nil ||
 				(msg.ChatGUID != portal.GUID && portal.bridge.DB.Message.GetLastByGUID(msg.ChatGUID, msg.GUID) != nil) {
@@ -774,15 +913,20 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 
 	// Saving the texts moves the next catch-up's start time past the tapbacks.
 	remaining := retry.retained(start)
-	if len(tapbacks) > 0 {
-		armed := make(tapbackRetry, len(tapbacks)+len(remaining))
-		maps.Copy(armed, remaining)
-		for _, tb := range tapbacks {
-			armed[tb.GUID] = retry.entryFor(tb)
-		}
+	armed := make(tapbackRetry, len(tapbacks)+len(remaining))
+	maps.Copy(armed, remaining)
+	for _, tb := range tapbacks {
+		armed[tb.GUID] = retry.entryFor(tb)
+	}
+	if len(armed) > 0 || len(retry) > 0 {
 		portal.saveTapbackRetry(armed)
-	} else if len(retry) > 0 {
-		portal.saveTapbackRetry(remaining)
+	}
+	// Once a newer message is stored, catch-up starts after it. The first
+	// backfill of a room is history, so it isn't worth sending one by one.
+	rememberFailed := func(metas []messageWithIndex) {
+		if !start.IsZero() && !portal.bridge.stopping() {
+			portal.rememberFailedBackfill(armed, metas)
+		}
 	}
 
 	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
@@ -793,12 +937,17 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(texts), len(events))
 	if len(events) > 0 {
 		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead && !keepUnread, events, metas, metaIndexes)
-		if sendErr != nil {
-			return
+		// Single sends stop at the first failure, so keep those before it.
+		if len(eventIDs) > 0 {
+			if err = portal.addBackfillToDB(metas[:len(eventIDs)], eventIDs); err != nil {
+				// The tapbacks may target these texts, so leave them for the retry.
+				portal.log.Errorln("Failed to save backfilled messages:", err)
+				rememberFailed(metas)
+				return
+			}
 		}
-		if err = portal.addBackfillToDB(metas, eventIDs); err != nil {
-			// The tapbacks may target these texts, so leave them for the retry.
-			portal.log.Errorln("Failed to save backfilled messages:", err)
+		if sendErr != nil {
+			rememberFailed(metas[len(eventIDs):])
 			return
 		}
 	}
@@ -809,6 +958,20 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 		portal.saveTapbackRetry(remaining)
 	}
 	portal.log.Infofln("Finished backfill of %d messages and %d tapbacks", len(texts), len(tapbacks))
+}
+
+// rememberFailedBackfill adds the texts of the unsent metas to retry.
+func (portal *Portal) rememberFailedBackfill(retry tapbackRetry, metas []messageWithIndex) {
+	for len(metas) > 0 {
+		var parts []int
+		header := metas[0].MessageHeader
+		for len(metas) > 0 && metas[0].GUID == header.GUID {
+			parts = append(parts, metas[0].Index)
+			metas = metas[1:]
+		}
+		retry.rememberFailedText(header, parts)
+	}
+	portal.saveTapbackRetry(retry)
 }
 
 func (retry tapbackRetry) entryFor(tb *imessage.Tapback) *tapbackRetryEntry {
@@ -914,8 +1077,9 @@ func (portal *Portal) addBackfillToDB(metas []messageWithIndex, eventIDs []id.Ev
 }
 
 // sendBackfillToMatrixServer sends a backfill batch and returns one event ID
-// per event, or an error if the homeserver didn't confirm every event. Nothing
-// may be redacted or stored before it returns successfully.
+// per event, or an error if the homeserver didn't confirm every event, with
+// the event IDs of those before it if they were sent one by one. Nothing else
+// may be redacted or stored.
 func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Event, metas []messageWithIndex,
 	metaIndexes map[messageIndex]int) (eventIDs []id.EventID, err error) {
 	if portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
@@ -951,15 +1115,15 @@ func (portal *Portal) sendBackfillToMatrixServer(isRead bool, events []*event.Ev
 			}
 			var resp *mautrix.RespSendEvent
 			err := portal.bridge.user.retryAsDoublePuppet(meta.Intent, "sending backfill event", func(intent *appservice.IntentAPI) (err error) {
-				resp, err = intent.SendMassagedMessageEvent(portal.MXID, evt.Type, &evt.Content, evt.Timestamp)
+				resp, err = portal.sendEvent(intent, evt.Type, &evt.Content, evt.Timestamp, portal.partTxnID(meta.GUID, meta.Index))
 				return
 			})
 			if err != nil {
 				portal.log.Errorfln("Failed to send event #%d in history: %v", i, err)
-				return nil, err
+				return eventIDs[:i], err
 			}
 			if resp.EventID == "" {
-				return nil, fmt.Errorf("homeserver returned no event ID for backfilled event #%d", i)
+				return eventIDs[:i], fmt.Errorf("homeserver returned no event ID for backfilled event #%d", i)
 			}
 			eventIDs[i] = resp.EventID
 		}

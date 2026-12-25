@@ -349,7 +349,7 @@ func (r *tapbackRoom) timelineCount(evtID id.EventID) int {
 
 // On hungryserv, backfill goes through batch_send with deterministic event
 // IDs. A response missing an event ID (too short, or null in its slot) saves
-// nothing and redacts nothing, so replaying the batch bridges it cleanly.
+// nothing and redacts nothing, so the retry bridges it cleanly.
 // Before stage 6 such a response to a replacement reaction redacted the old
 // reaction and then dropped (or stored without an ID) the new one.
 func TestBatchSendBackfill(t *testing.T) {
@@ -394,8 +394,9 @@ func TestBatchSendBackfill(t *testing.T) {
 				}
 			}
 			batches := r.hs.log(on("batch_send"), succeeded)
-			if len(batches) != 5 {
-				t.Fatalf("expected every backfill batch sent, got %d", len(batches))
+			// The text's faulty batch did reach the room, so it isn't resent.
+			if len(batches) != 4 {
+				t.Fatalf("expected 4 backfill batches, got %d", len(batches))
 			}
 			for _, req := range batches {
 				if req.JSON()["forward"] != true {

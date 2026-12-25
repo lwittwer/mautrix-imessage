@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1598,6 +1599,12 @@ func (portal *Portal) encrypt(intent *appservice.IntentAPI, content *event.Conte
 }
 
 func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.Type, content interface{}, extraContent map[string]interface{}, timestamp int64) (*mautrix.RespSendEvent, error) {
+	return portal.sendMessageWithTxnID(intent, eventType, content, extraContent, timestamp, "")
+}
+
+// sendMessageWithTxnID is sendMessage with a given transaction ID, or a new one
+// if it's empty.
+func (portal *Portal) sendMessageWithTxnID(intent *appservice.IntentAPI, eventType event.Type, content interface{}, extraContent map[string]interface{}, timestamp int64, txnID string) (*mautrix.RespSendEvent, error) {
 	wrappedContent := &event.Content{Parsed: content}
 	wrappedContent.Raw = extraContent
 	var err error
@@ -1608,14 +1615,19 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 
 	var resp *mautrix.RespSendEvent
 	err = portal.bridge.user.retryAsDoublePuppet(intent, "sending message", func(intent *appservice.IntentAPI) (err error) {
-		if timestamp == 0 {
-			resp, err = intent.SendMessageEvent(portal.MXID, eventType, &wrappedContent)
-		} else {
-			resp, err = intent.SendMassagedMessageEvent(portal.MXID, eventType, &wrappedContent, timestamp)
-		}
+		resp, err = portal.sendEvent(intent, eventType, wrappedContent, timestamp, txnID)
 		return
 	})
 	return resp, err
+}
+
+// sendEvent is intent.SendMassagedMessageEvent, which takes no transaction ID.
+func (portal *Portal) sendEvent(intent *appservice.IntentAPI, eventType event.Type, content *event.Content, timestamp int64, txnID string) (*mautrix.RespSendEvent, error) {
+	if err := intent.EnsureJoined(portal.MXID); err != nil {
+		return nil, err
+	}
+	return intent.Client.SendMessageEvent(portal.MXID, eventType, intent.AddDoublePuppetValue(content),
+		mautrix.ReqSendEvent{Timestamp: timestamp, TransactionID: txnID})
 }
 
 // uploadMedia uploads an attachment, logging in again and retrying once if the
@@ -2783,27 +2795,62 @@ func (portal *Portal) convertEditediMessage(msg *imessage.Edit, dbMessage *datab
 	return nil, nil
 }
 
-// sendParts sends the converted parts of message guid. If dbMessage is set,
-// it stores each sent part as a new message. It reports whether all parts
-// sent.
-func (portal *Portal) sendParts(guid string, parts []*ConvertedMessage, intent *appservice.IntentAPI, ts int64, dbMessage *database.Message) bool {
-	allSucceeded := true
+// sendParts sends the converted parts of a new message and stores each one
+// that sent under dbMessage. If retry is set, it sends only the parts that
+// failed before. It returns the parts that failed and the last error.
+func (portal *Portal) sendParts(parts []*ConvertedMessage, intent *appservice.IntentAPI, dbMessage *database.Message, retry *tapbackRetryEntry) (failed []int, err error) {
+	guid := dbMessage.GUID
 	for index, converted := range parts {
-		portal.log.Debugfln("Sending iMessage attachment %s.%d", guid, index)
-		resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, ts)
-		if err != nil {
-			allSucceeded = false
-			portal.log.Errorfln("Failed to send attachment %s.%d: %v", guid, index, err)
+		var eventID id.EventID
+		var sendErr error
+		if retry != nil {
+			if len(retry.Parts) > 0 && !slices.Contains(retry.Parts, index) {
+				continue
+			}
+			eventID, sendErr = portal.findBatchSentPart(guid, index)
+		}
+		if eventID == "" && sendErr == nil {
+			portal.log.Debugfln("Sending iMessage attachment %s.%d", guid, index)
+			var resp *mautrix.RespSendEvent
+			resp, sendErr = portal.sendMessageWithTxnID(intent, converted.Type, converted.Content, converted.Extra, dbMessage.Timestamp, portal.partTxnID(guid, index))
+			if sendErr == nil {
+				eventID = resp.EventID
+			}
+		}
+		if sendErr != nil {
+			failed, err = append(failed, index), sendErr
+			portal.log.Errorfln("Failed to send attachment %s.%d: %v", guid, index, sendErr)
 			continue
 		}
-		portal.log.Debugfln("Handled iMessage attachment %s.%d -> %s", guid, index, resp.EventID)
-		if dbMessage != nil {
-			dbMessage.MXID = resp.EventID
-			dbMessage.Part = index
-			dbMessage.Insert(nil)
-		}
+		portal.log.Debugfln("Handled iMessage attachment %s.%d -> %s", guid, index, eventID)
+		dbMessage.MXID = eventID
+		dbMessage.Part = index
+		dbMessage.Insert(nil)
 	}
-	return allSucceeded
+	return failed, err
+}
+
+// partTxnID returns the transaction ID to send a message part with. It's always
+// the same, so if the response to an earlier attempt was lost, the homeserver
+// returns that event instead of adding another.
+func (portal *Portal) partTxnID(guid string, index int) string {
+	return portal.deterministicEventID(guid, index).String()
+}
+
+// findBatchSentPart returns the event of a message part that is in the room
+// although its batch looked failed, or "" if there is none. Only batches on
+// hungryserv use an event ID that is known beforehand.
+func (portal *Portal) findBatchSentPart(guid string, index int) (id.EventID, error) {
+	if portal.bridge.Config.Homeserver.Software != bridgeconfig.SoftwareHungry {
+		return "", nil
+	}
+	eventID := portal.deterministicEventID(guid, index)
+	if _, err := portal.MainIntent().GetEvent(portal.MXID, eventID); rejectedByMatrix(err) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return eventID, nil
 }
 
 func (portal *Portal) getIntentForMessage(msg *imessage.MessageHeader) *appservice.IntentAPI {
@@ -2935,15 +2982,17 @@ func (portal *Portal) handleIMText(msg *imessage.Text) {
 		portal.log.Warnfln("iMessage %s doesn't contain any attachments nor text", msg.GUID)
 		return
 	}
-	// Each part is retried by the HTTP client, so a part that still fails
-	// isn't retried later: the parts that did send stay as they are.
-	allSent := portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, dbMessage)
+	failed, err := portal.sendParts(parts, intent, dbMessage, nil)
+	if err != nil {
+		portal.log.Warnfln("Will retry message %s after the next one that is bridged: %v", msg.GUID, err)
+	}
+	portal.noteLiveText(&msg.MessageHeader, failed)
 	if dbMessage.MXID == "" {
 		portal.log.Debugfln("Unhandled message %s", msg.GUID)
 		return
 	}
 	// A recorded edit time means the edit is fully on Matrix.
-	if allSent && msg.EditedAt > 0 {
+	if len(failed) == 0 && msg.EditedAt > 0 {
 		portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)
 	}
 	portal.finishNewMessage(&msg.MessageHeader, dbMessage.MXID)
@@ -2971,8 +3020,11 @@ func (portal *Portal) handleIMEdit(msg *imessage.Edit) {
 			portal.log.Warnfln("Failed to convert edit of %s, will retry on replay: %v", msg.GUID, err)
 			return
 		}
-		if !portal.sendParts(msg.GUID, parts, intent, dbMessage.Timestamp, nil) {
-			return
+		for _, part := range parts {
+			if _, err = portal.sendMessage(intent, part.Type, part.Content, part.Extra, dbMessage.Timestamp); err != nil {
+				portal.log.Errorfln("Failed to send edit of %s: %v", msg.GUID, err)
+				return
+			}
 		}
 	}
 	portal.setLastBridgedEdit(msg.GUID, msg.EditedAt)

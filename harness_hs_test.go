@@ -30,6 +30,7 @@ type fakeHS struct {
 	tokens   map[string]id.UserID // valid user access tokens
 	requests []hsRequest
 	rules    []*hsRule
+	txns     map[string]id.EventID // events sent, by token, user and path
 	// batchFaults are applied to upcoming batch send responses in order, as
 	// a misbehaving homeserver might answer.
 	batchFaults []batchFault
@@ -93,6 +94,7 @@ type hsRule struct {
 	gate    chan struct{}
 	entered chan struct{}
 	after   func(hsRequest)
+	lose    bool // handle the request, but answer with status
 }
 
 // on matches requests to route, and to the given type (event, state, account
@@ -110,6 +112,7 @@ func newFakeHS(t *testing.T) *fakeHS {
 		profiles: make(map[id.UserID]map[string]any),
 		media:    make(map[string][]byte),
 		tokens:   make(map[string]id.UserID),
+		txns:     make(map[string]id.EventID),
 	}
 	mux := http.NewServeMux()
 	const c, rooms = "/_matrix/client/v3/", "/_matrix/client/v3/rooms/{room}/"
@@ -197,12 +200,15 @@ func (hs *fakeHS) serve(w http.ResponseWriter, r *http.Request, route string) {
 	switch {
 	case !authorized:
 		status, resp = http.StatusUnauthorized, hsErr("M_UNKNOWN_TOKEN", "unrecognized access token")
-	case rule != nil && rule.status != 0:
+	case rule != nil && rule.status != 0 && !rule.lose:
 		status, resp = rule.status, hsErr(rule.errcode, "injected failure")
 	default:
 		hs.mu.Lock()
 		status, resp = hs.handle(&req, r)
 		hs.mu.Unlock()
+		if rule != nil && rule.lose {
+			status, resp = rule.status, hsErr(rule.errcode, "injected lost response")
+		}
 	}
 	req.Status = status
 	hs.mu.Lock()
@@ -284,6 +290,11 @@ func (hs *fakeHS) fail(match func(hsRequest) bool, status int, errcode string) (
 // failOnce makes the next matching request fail.
 func (hs *fakeHS) failOnce(match func(hsRequest) bool, status int, errcode string) {
 	hs.addRule(&hsRule{match: match, status: status, errcode: errcode, left: 1})
+}
+
+// loseResponse handles the next matching request, but reports a failure.
+func (hs *fakeHS) loseResponse(match func(hsRequest) bool) {
+	hs.addRule(&hsRule{match: match, status: http.StatusInternalServerError, errcode: "M_UNKNOWN", left: 1, lose: true})
 }
 
 // gate blocks the next matching request until release is called. entered is
@@ -549,9 +560,13 @@ func (hs *fakeHS) handle(req *hsRequest, r *http.Request) (int, any) {
 		req.EventID = evt.ID
 		return ok(map[string]any{"event_id": evt.ID})
 	case "send":
-		evt := hs.store(&hsEvent{Room: req.Room, Type: req.Type, Sender: req.Actor, Content: req.Body})
-		req.EventID = evt.ID
-		return ok(map[string]any{"event_id": evt.ID})
+		// Repeating a transaction ID returns the event it created.
+		txn := req.Token + " " + string(req.Actor) + " " + r.URL.Path
+		if req.EventID = hs.txns[txn]; req.EventID == "" {
+			req.EventID = hs.store(&hsEvent{Room: req.Room, Type: req.Type, Sender: req.Actor, Content: req.Body}).ID
+			hs.txns[txn] = req.EventID
+		}
+		return ok(map[string]any{"event_id": req.EventID})
 	case "redact":
 		evt := hs.store(&hsEvent{Room: req.Room, Type: "m.room.redaction", Sender: req.Actor, Redacts: id.EventID(req.Key), Content: req.Body})
 		req.EventID = evt.ID
