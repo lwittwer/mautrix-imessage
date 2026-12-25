@@ -123,9 +123,7 @@ func (portal *Portal) roomFeaturesIntent() *appservice.IntentAPI {
 	// Prefer the DM puppet for unencrypted DMs so the bridge bot is not forced to
 	// join them, matching UpdateBridgeInfo().
 	if portal.IsPrivateChat() && !portal.Encrypted {
-		if puppet := portal.GetDMPuppet(); puppet != nil {
-			return puppet.Intent
-		}
+		return portal.MainIntent()
 	}
 	return portal.bridge.Bot
 }

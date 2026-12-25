@@ -195,7 +195,7 @@ func fnSync(ce *WrappedCommandEvent) {
 		return
 	}
 	ce.Reply("Syncing contacts and portals…")
-	go func() {
+	ce.Bridge.goBackground(func() {
 		defer ce.Bridge.syncInProgress.Store(false)
 		contactStatus := "Contact list refreshed."
 		if err := ce.Bridge.IM.RefreshContactList(); err != nil {
@@ -212,7 +212,7 @@ func fnSync(ce *WrappedCommandEvent) {
 			}
 		}
 		ce.Reply("%s Attempted sync for %d portal rooms.", contactStatus, attempted)
-	}()
+	})
 }
 
 // since describes how long ago t was, or "" if t is unset.

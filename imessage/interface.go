@@ -29,6 +29,8 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
+var ErrContactNotFound = errors.New("no contacts found for address")
+
 var ErrSendTimeout = errors.New("timed out waiting for remote server response; message may still be delivered")
 
 // Event is a sealed union of everything the connector pushes to the bridge.
@@ -64,6 +66,7 @@ type API interface {
 	// GetGroupAvatar returns nil if the group has no avatar.
 	GetGroupAvatar(chatID string) (*LocalFile, error)
 
+	// GetContactInfo returns ErrContactNotFound for an unmatched handle.
 	GetContactInfo(identifier string) (*Contact, error)
 	GetContactList() ([]*Contact, error)
 	SearchContactList(searchTerms string) ([]*Contact, error)
