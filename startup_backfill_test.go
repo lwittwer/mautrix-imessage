@@ -12,35 +12,39 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
-// datedIM is a fakeIM that honours the date GetMessagesSinceDate is given.
-type datedIM struct {
+// watchedIM is a fakeIM that reports each GetMessagesSinceDate call.
+type watchedIM struct {
 	*fakeIM
 	fetched func(since time.Time)
 }
 
-func (d *datedIM) GetMessagesSinceDate(chat string, since time.Time) ([]imessage.Message, error) {
-	d.fetched(since)
-	msgs, err := d.fakeIM.GetMessagesSinceDate(chat, since)
-	return slices.DeleteFunc(msgs, func(msg imessage.Message) bool { return msg.Header().Time.Before(since) }), err
+func (w *watchedIM) GetMessagesSinceDate(chat string, since time.Time) ([]imessage.Message, error) {
+	w.fetched(since)
+	return w.fakeIM.GetMessagesSinceDate(chat, since)
 }
 
 // A live message that arrives before StartupSync reaches its chat must not
 // hide the messages missed while the bridge was down.
 func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 	t.Parallel()
-	const guid = "iMessage;-;" + friend
 	for _, tc := range []struct {
 		name     string
 		batch    bool // the homeserver supports batch sending
 		empty    bool // the portal has no stored messages
 		reID     bool // the chat's GUID changes before its sync
+		merge    bool // the live message moves the group to a new GUID by thread ID
 		inFlight bool // the live message is still being sent during the sync
+		retry    bool // a tapback from before the last stored message is to be retried
+		liveRead bool // the live message was already read on another device
 	}{
 		{name: "batch send", batch: true},
 		{name: "single sends"},
 		{name: "nothing stored", empty: true},
 		{name: "chat GUID changed", reID: true},
+		{name: "group merged by thread ID", merge: true},
 		{name: "live message in flight", inFlight: true},
+		{name: "older tapback retry", batch: true, retry: true},
+		{name: "live message read", batch: true, liveRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -61,7 +65,17 @@ func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 			setJoined(hs, "!first:example.com", testUser, map[string]any{"membership": "join"})
 			setJoined(hs, room, testUser, map[string]any{"membership": "join"})
 			seedPortal(t, br, "iMessage;-;+15550000001", "!first:example.com")
+			guid, threadID := "iMessage;-;"+friend, ""
+			if tc.merge {
+				guid, threadID = "iMessage;+;chat-old", "thread"
+			}
 			portal := seedPortal(t, br, guid, room)
+			if tc.merge {
+				portal.ThreadID = threadID
+				portal.Update(nil)
+				guid = "iMessage;+;chat-new"
+				base.chatInfo[guid] = &imessage.ChatInfo{Identifier: imessage.ParseIdentifier(guid), ThreadID: threadID, Members: []string{friend}}
+			}
 			if !tc.empty {
 				seedMessage(br, portal, "old", 0, "$old") // a minute ago
 			}
@@ -69,15 +83,28 @@ func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 			missed := incomingText(guid, "missed", friend, "missed")
 			missed.Time, missed.IsRead = time.Now().Add(-30*time.Second), true
 			live := incomingText(guid, "live", friend, "live")
-			live.Time = time.Now()
+			live.Time, live.IsRead, live.ThreadID = time.Now(), tc.liveRead, threadID
 			reaction := &imessage.Tapback{
 				MessageHeader: imessage.MessageHeader{GUID: "reaction", ChatGUID: guid, Sender: friendID, Time: live.Time.Add(time.Second)},
 				Target:        imessage.PartRef{GUID: "live"},
 				Type:          imessage.TapbackLove,
 			}
-			base.setHistory(missed, live, reaction)
+			history := []imessage.Message{missed, live, reaction}
+			wantReactions := 1
+			if tc.retry {
+				// The retry widens the fetch, but must neither bring back older
+				// messages nor move the start past the missed one.
+				redacted := incomingText(guid, "redacted", friend, "redacted")
+				redacted.Time = time.Now().Add(-2 * time.Minute)
+				failed := *reaction
+				failed.GUID, failed.Target.GUID, failed.Time = "failed", "old", redacted.Time
+				portal.setTapbackRetry(tapbackRetry{"failed": {Time: failed.Time.UnixMilli(), Attempts: 1}})
+				history = append([]imessage.Message{redacted, &failed}, history...)
+				wantReactions = 2
+			}
+			base.setHistory(history...)
 			stored := func(msgGUID string) bool { return br.DB.Message.GetByGUID(portal.GUID, msgGUID, 0) != nil }
-			im := &datedIM{fakeIM: base}
+			im := &watchedIM{fakeIM: base}
 			var lastSince time.Time
 			im.fetched = func(since time.Time) {
 				lastSince = since
@@ -136,14 +163,18 @@ func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 			if !slices.Equal(bodies, []string{"live", "missed"}) {
 				t.Errorf("room has messages %q, want the live and the missed one once each", bodies)
 			}
-			if n := len(hs.events(room, "m.reaction")); n != 1 {
-				t.Errorf("room has %d reactions, want 1", n)
+			if n := len(hs.events(room, "m.reaction")); n != wantReactions {
+				t.Errorf("room has %d reactions, want %d", n, wantReactions)
 			}
-			// The missed message was read, but it lands after the unread live
-			// one, so marking it read would mark that read too.
-			for _, req := range hs.log(on("batch_send")) {
-				if by := req.JSON()["mark_read_by"]; by != nil && by != "" {
-					t.Errorf("the backfill marked the room read by %v", by)
+			if left := portal.getTapbackRetry(); len(left) != 0 {
+				t.Errorf("tapbacks are still to be retried: %v", left)
+			}
+			// The missed message was read, but it lands after the live one, so
+			// marking it read would mark that read too.
+			if tc.batch {
+				markedRead := len(hs.log(on("batch_send"), func(r hsRequest) bool { return r.JSON()["mark_read_by"] != nil })) > 0
+				if markedRead != tc.liveRead {
+					t.Errorf("backfill marked the room read: %v, but the live message is read: %v", markedRead, tc.liveRead)
 				}
 			}
 
