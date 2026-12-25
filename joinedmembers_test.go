@@ -92,9 +92,9 @@ func (f *memberCacheFixture) setMembership(roomID id.RoomID, user id.UserID, mem
 	setJoined(f.hs, roomID, user, map[string]any{"membership": membership})
 }
 
-// Init registers the handler that the fixture registers by hand.
+// Init registers the handler that the fixture registers by hand. This isn't
+// parallel: Init may change the SQLite driver, which every test shares.
 func TestInitForgetsMembersOnEvent(t *testing.T) {
-	t.Parallel()
 	br, _, _ := newTestBridge(t, func(cfg *config.Config) {
 		cfg.IMessage.BlueBubblesURL = "http://127.0.0.1:1"
 		cfg.IMessage.BlueBubblesPassword = "password"
