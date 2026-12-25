@@ -2,6 +2,7 @@ package bluebubbles
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -272,9 +273,13 @@ func TestCatchUpDuringOwnChange(t *testing.T) {
 			done := inBackground(func() error { return tc.request(bb) })
 			waitFor(t, entered, "the "+tc.name+" to start")
 			since := now.Add(-time.Minute)
-			if n, err := bb.catchUpChat(Chat{GUID: dm}, since, since); err != nil || n != 1 {
-				t.Errorf("catch-up replayed %d messages (%v), want only the other one", n, err)
-			}
+			waitDone(t, inBackground(func() error {
+				n, err := bb.catchUpChat(Chat{GUID: dm}, since, since)
+				if err == nil && n != 1 {
+					err = fmt.Errorf("replayed %d messages, want only the other one", n)
+				}
+				return err
+			}), "catch-up")
 			close(release)
 			waitDone(t, done, "the "+tc.name)
 			if msg, ok := recvMessage(bb, nil); !ok || msg.Header().GUID != "other" {
