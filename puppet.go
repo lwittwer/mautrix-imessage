@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gabriel-vasile/mimetype"
@@ -374,6 +375,34 @@ func (puppet *Puppet) updatePortalNameValue(displayname string) {
 
 func (puppet *Puppet) Sync() {
 	puppet.SyncWithContact(puppet.fetchContact())
+}
+
+// maxParallelPuppetSetups limits how many ghosts setUpNewPuppets syncs at once.
+const maxParallelPuppetSetups = 8
+
+// setUpNewPuppets syncs the members' ghosts that have no name yet, several at
+// once: each takes several requests, and a new group's room waits for all of
+// them. The caller still syncs every member afterwards, which costs no requests
+// for a finished ghost and retries one that failed here.
+func (br *IMBridge) setUpNewPuppets(members []string) {
+	seen := make(map[*Puppet]bool)
+	slots := make(chan struct{}, maxParallelPuppetSetups)
+	var wg sync.WaitGroup
+	for _, member := range members {
+		puppet := br.GetPuppetByLocalID(member)
+		// A member can be listed twice, and its first sync may be running, so
+		// check seen before reading the name.
+		if seen[puppet] || puppet.Displayname != "" {
+			continue
+		}
+		seen[puppet] = true
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			puppet.Sync()
+		})
+	}
+	wg.Wait()
 }
 
 // fetchContact registers the ghost and returns its contact, or nil.

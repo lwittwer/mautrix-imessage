@@ -761,6 +761,7 @@ func (portal *Portal) syncParticipants(chatInfo *imessage.ChatInfo, snapshot joi
 		Msg("Syncing participants")
 	changed := false
 	inChat := make(map[id.UserID]bool, len(chatInfo.Members))
+	portal.bridge.setUpNewPuppets(chatInfo.Members)
 	for _, member := range chatInfo.Members {
 		puppet := portal.bridge.GetPuppetByLocalID(member)
 		puppet.Sync()
