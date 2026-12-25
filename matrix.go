@@ -84,11 +84,12 @@ func (mx *WebsocketCommandHandler) handleEditGhost(_ string, req EditGhostReques
 		return nil, err
 	}
 	if req.Reset {
-		puppet.NameOverridden = false
-		puppet.Update()
-		puppet.Sync()
+		err = puppet.ResetProfile()
 	} else {
-		puppet.SyncWithProfileOverride(req.ProfileOverride)
+		err = puppet.EditProfile(req.ProfileOverride)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return struct{}{}, nil
 }

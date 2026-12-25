@@ -37,6 +37,7 @@ const (
 	KVPortalServicePrefix           = "portal_service:"
 	KVRoomFeaturesPrefix            = "bluebubbles_room_features:"
 	KVPendingTapbackRedactionPrefix = "pending_tapback_redaction:"
+	KVBackfillTapbackRetryPrefix    = "backfill_tapback_retry:"
 
 	ExpectedBridgeInfoVersion = "2"
 )

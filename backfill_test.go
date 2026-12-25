@@ -696,5 +696,596 @@ func TestSyncBackfillWaitsForSend(t *testing.T) {
 	}
 	if !stored {
 		t.Error("history was fetched before the message being sent was stored")
+
+func (r *tapbackRoom) text(guid string, offset time.Duration) *imessage.Text {
+	return &imessage.Text{
+		MessageHeader:  imessage.MessageHeader{GUID: guid, ChatGUID: r.portal.GUID, Sender: friendID, Time: r.start.Add(offset), IsRead: true},
+		MessageContent: imessage.MessageContent{Body: guid},
+	}
+}
+
+func reactionBatch(req hsRequest) bool {
+	return on("batch_send")(req) && strings.Contains(string(req.Body), "m.reaction")
+}
+
+func (r *tapbackRoom) texts() []string {
+	var bodies []string
+	for _, evt := range r.hs.events(room, "m.room.message") {
+		bodies = append(bodies, evt.JSON()["body"].(string))
+	}
+	return bodies
+}
+
+func (r *tapbackRoom) retryMarkers(t *testing.T) []string {
+	t.Helper()
+	rows, err := r.br.DB.KV.GetPrefix("backfill_tapback_retry:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var guids []string
+	for key := range rows {
+		guids = append(guids, strings.TrimPrefix(key, "backfill_tapback_retry:"))
+	}
+	return guids
+}
+
+// Tapbacks whose batch failed are fetched again by the next catch-up, even
+// though newer messages moved its start time past them (issue #46).
+func TestBackfillRecoversFailedTapbacks(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T) *tapbackRoom {
+		t.Helper()
+		r := newTapbackRoom(t, withHungryBatchSend)
+		enableBatchSend(r.br)
+		return r
+	}
+	failReactions := func(r *tapbackRoom) (unfail func()) {
+		return r.hs.fail(reactionBatch, http.StatusInternalServerError, "M_UNKNOWN")
+	}
+	expect := func(t *testing.T, r *tapbackRoom, texts, reactions, markers []string) {
+		t.Helper()
+		if got := r.texts(); !slices.Equal(got, texts) {
+			t.Errorf("expected texts %q, got %q", texts, got)
+		}
+		if got := r.reactions(); !slices.Equal(got, reactions) {
+			t.Errorf("expected reactions %q, got %q", reactions, got)
+		}
+		if got := r.retryMarkers(t); !slices.Equal(got, markers) {
+			t.Errorf("expected retry markers for %q, got %q", markers, got)
+		}
+	}
+
+	for name, offset := range map[string]time.Duration{"earlier": 10 * time.Second, "same time": 20 * time.Second} {
+		t.Run("mixed batch, tapback "+name, func(t *testing.T) {
+			t.Parallel()
+			r := setup(t)
+			history := []imessage.Message{r.tapback("love-1", "target-1", offset, imessage.TapbackLove, false), r.text("text-1", 20*time.Second)}
+			unfail := failReactions(r)
+			r.backfill(history...)
+			expect(t, r, []string{"text-1"}, nil, []string{r.portal.GUID})
+			unfail()
+			r.backfill(history...)
+			expect(t, r, []string{"text-1"}, []string{love}, nil)
+			batches := r.hs.log(reactionBatch, succeeded)
+			if len(batches) != 1 {
+				t.Fatalf("expected one successful tapback batch, got %d", len(batches))
+			}
+			if _, marked := batches[0].JSON()["mark_read_by"]; marked {
+				t.Error("expected a recovered tapback not to mark the room read")
+			}
+			r.backfill(history...)
+			expect(t, r, []string{"text-1"}, []string{love}, nil)
+		})
+	}
+	t.Run("catch-up waits for live removal before checkpointing", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		r.target("target-2")
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		other := r.tapback("like-2", "target-2", 20*time.Second, imessage.TapbackLike, false)
+		remove := r.tapback("remove", "target-1", 40*time.Second, imessage.TapbackLove, true)
+		r.backfill(add)
+		original := r.reactionIDs()[0]
+		if _, err := r.br.DB.Exec("DROP TRIGGER block_tapback"); err != nil {
+			t.Fatal(err)
+		}
+
+		entered, release := r.hs.gate(on("redact"))
+		defer release()
+		if ok, _ := r.portal.enqueue(imessage.MessageEvent{Message: remove}, time.Second); !ok {
+			t.Fatal("failed to enqueue live removal")
+		}
+		waitClosed(t, entered, "live redaction")
+		r.im.setHistory(add, other, r.text("later", 30*time.Second), remove)
+		restore := failReactions(r)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.portal.lockBackfill()
+			defer r.portal.unlockBackfill()
+			r.portal.forwardBackfill()
+		}()
+
+		// Let a nonblocking catch-up checkpoint its failure before the live
+		// handler writes its stale snapshot. A blocking pause needs us to
+		// release the redaction before catch-up can run.
+		waitUntil(t, func() bool {
+			if !r.portal.backfillLock.TryLock() {
+				return true
+			}
+			r.portal.backfillLock.Unlock()
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}, "catch-up to take the backfill lock")
+		select {
+		case <-done:
+			t.Error("catch-up completed during the live redaction")
+		case <-time.After(100 * time.Millisecond):
+		}
+		release()
+		waitClosed(t, done, "catch-up after live removal")
+		flushPortalLoop(t, r.portal)
+		restore()
+		if entry := r.portal.getTapbackRetry()[other.GUID]; entry == nil || entry.Attempts != 1 {
+			t.Errorf("expected the failed Like to remain pending, got %+v", entry)
+		}
+		r.portal.forwardBackfill()
+		r.portal.forwardBackfill()
+		expect(t, r, []string{"later"}, []string{love, like}, nil)
+		if got := r.redactions(); !slices.Equal(got, []string{string(original)}) || r.stored("target-1") != nil {
+			t.Errorf("expected the Love to remain removed, got redactions %q", got)
+		}
+		if row := r.stored("target-2"); row == nil || row.GUID != other.GUID || r.hs.count(reactionBatch) != 3 {
+			t.Errorf("expected the Like recovered exactly once, got row %+v and %d reaction batches", row, r.hs.count(reactionBatch))
+		}
+	})
+	t.Run("pending outgoing reaction survives double puppet outage", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		u := loginDoublePuppet(t, r.br, r.hs, "dp-token")
+		add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		add.IsFromMe = true
+		history := []imessage.Message{add, r.text("text-1", 20*time.Second)}
+		checkPending := func() {
+			t.Helper()
+			expect(t, r, []string{"text-1"}, nil, []string{r.portal.GUID})
+			entry := r.portal.getTapbackRetry()[add.GUID]
+			if entry == nil || entry.Attempts != 1 || entry.Time != add.Time.UnixMilli() || r.hs.count(reactionBatch) != 1 {
+				t.Errorf("expected one failed send and its original retry marker, got %d sends and %+v", r.hs.count(reactionBatch), entry)
+			}
+		}
+		restoreSends := failReactions(r)
+		r.backfill(history...)
+		restoreSends()
+		checkPending()
+
+		restoreLogin := r.hs.fail(on("whoami"), http.StatusServiceUnavailable, "M_UNKNOWN")
+		u.initDoublePuppet()
+		restoreLogin()
+		if u.getDoublePuppetIntent() != nil {
+			t.Fatal("expected double puppet to be unavailable")
+		}
+		for range 2 {
+			r.backfill(history...)
+			checkPending()
+		}
+
+		loginDoublePuppet(t, r.br, r.hs, "dp-token")
+		r.backfill(history...)
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, []string{love}, nil)
+		if n := r.hs.count(reactionBatch); n != 2 {
+			t.Errorf("expected one failed send and one successful retry, got %d sends", n)
+		}
+	})
+	t.Run("reaction-only batch, then a live message", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		unfail := failReactions(r)
+		r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		unfail()
+		seedMessage(r.br, r.portal, "live", 0, "$live")
+		r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		expect(t, r, nil, []string{love}, nil)
+	})
+	t.Run("failed text batch", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		history := []imessage.Message{r.text("text-1", 10*time.Second), r.tapback("love-1", "text-1", 20*time.Second, imessage.TapbackLove, false)}
+		r.hs.failOnce(on("batch_send"), http.StatusInternalServerError, "M_UNKNOWN")
+		r.backfill(history...)
+		expect(t, r, nil, nil, []string{r.portal.GUID})
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, []string{love}, nil)
+	})
+	t.Run("texts not saved", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		history := []imessage.Message{r.text("text-1", 10*time.Second), r.tapback("love-1", "text-1", 20*time.Second, imessage.TapbackLove, false)}
+		// A deferred foreign key violation makes the commit itself fail.
+		for _, stmt := range []string{
+			"CREATE TABLE no_parent (id INTEGER PRIMARY KEY)",
+			"CREATE TABLE no_commit (id INTEGER REFERENCES no_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+			"CREATE TRIGGER block_commit AFTER INSERT ON message BEGIN INSERT INTO no_commit VALUES (1); END",
+		} {
+			if _, err := r.br.DB.Exec(stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.backfill(history...)
+		if got := r.retryMarkers(t); !slices.Equal(got, []string{r.portal.GUID}) || r.hs.count(reactionBatch) != 0 {
+			t.Fatalf("expected the tapbacks kept for a retry, got markers %q", got)
+		}
+		if _, err := r.br.DB.Exec("DROP TRIGGER block_commit"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(history...)
+		if got := r.reactions(); !slices.Equal(got, []string{love}) || len(r.retryMarkers(t)) != 0 {
+			t.Fatalf("expected the tapback recovered, got %q", got)
+		}
+	})
+	t.Run("tapback not saved", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		tapback := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		r.backfill(tapback)
+		if got := r.retryMarkers(t); !slices.Equal(got, []string{r.portal.GUID}) {
+			t.Fatalf("expected the tapback kept for a retry, got markers %q", got)
+		}
+		if _, err := r.br.DB.Exec("DROP TRIGGER block_tapback"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(tapback)
+		if r.stored("target-1") == nil || len(r.retryMarkers(t)) != 0 || r.hs.count(reactionBatch) != 1 {
+			t.Fatal("expected the tapback saved and the marker cleared")
+		}
+	})
+	t.Run("removal after failed insert", func(t *testing.T) {
+		t.Parallel()
+		r := newTapbackRoom(t)
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		r.backfill(add)
+		ids := r.reactionIDs()
+		if len(ids) != 1 || r.stored("target-1") != nil {
+			t.Fatal("expected one sent but unsaved reaction")
+		}
+		r.hs.fail(on("send", "m.reaction"), http.StatusBadRequest, "M_DUPLICATE_ANNOTATION")
+		r.backfill(add) // the second insert still fails
+		if _, err := r.br.DB.Exec("DROP TRIGGER block_tapback"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(add)
+		if row := r.stored("target-1"); row == nil || row.MXID != ids[0] || len(r.retryMarkers(t)) != 0 {
+			t.Errorf("expected original event %s saved and marker cleared, got %+v", ids[0], row)
+		}
+		if n := r.hs.count(on("send", "m.reaction")); n != 1 {
+			t.Errorf("expected one send, got %d", n)
+		}
+		r.backfill(add, r.tapback("remove", "target-1", 15*time.Second, imessage.TapbackLove, true))
+		if got := r.redactions(); !slices.Equal(got, []string{string(ids[0])}) {
+			t.Errorf("expected redaction of %s, got %q", ids[0], got)
+		}
+	})
+	for _, scenario := range []string{"success", "send failure", "redaction failure", "backfill during outage"} {
+		t.Run("replace unsaved reaction/"+scenario, func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t)
+			if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+				t.Fatal(err)
+			}
+			add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+			replace := r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false)
+			remove := r.tapback("remove", "target-1", 30*time.Second, imessage.TapbackLike, true)
+			r.backfill(add)
+			original := r.reactionIDs()[0]
+			if scenario == "backfill during outage" {
+				r.backfill(add, replace)
+			}
+			if _, err := r.br.DB.Exec("DROP TRIGGER block_tapback"); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "send failure" {
+				r.hs.failOnce(on("send", "m.reaction"), http.StatusForbidden, "M_FORBIDDEN")
+				r.portal.HandleiMessageTapback(replace)
+				if len(r.redactions()) != 0 || r.portal.getTapbackRetry()[add.GUID] == nil {
+					t.Fatal("failed replacement discarded its predecessor")
+				}
+				r.backfill(add)
+				if row := r.stored("target-1"); row == nil || row.MXID != original {
+					t.Fatal("failed replacement left the original unrecoverable")
+				}
+				return
+			}
+			if scenario == "redaction failure" {
+				r.hs.failOnce(on("redact"), http.StatusForbidden, "M_FORBIDDEN")
+			}
+			if scenario != "backfill during outage" {
+				r.portal.HandleiMessageTapback(replace)
+			}
+			if got := r.redactions(); !slices.Equal(got, []string{string(original)}) || r.portal.getTapbackRetry()[add.GUID] != nil {
+				t.Fatalf("expected original %s retired on replacement, got redactions %q", original, got)
+			}
+			r.backfill(add, replace)
+			ids := r.reactionIDs()
+			if row := r.stored("target-1"); len(ids) != 2 || row == nil || row.MXID != ids[1] || len(r.retryMarkers(t)) != 0 {
+				t.Fatalf("expected only the replacement stored, got events %q and row %+v", ids, row)
+			}
+			if got := r.hs.log(on("redact"), succeeded); len(got) != 1 || got[0].Key != string(original) {
+				t.Fatalf("expected original redacted by catch-up, got %+v", got)
+			}
+			r.portal.HandleiMessageTapback(remove)
+			for range 2 {
+				r.backfill(add, replace, remove)
+			}
+			if got := r.hs.log(on("redact"), succeeded); len(got) != 2 || got[1].Key != string(ids[1]) || r.stored("target-1") != nil || len(r.reactionIDs()) != 2 {
+				t.Fatalf("expected both reactions removed once, got %+v", got)
+			}
+		})
+	}
+	for _, live := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removal before insert recovers live=%t", live), func(t *testing.T) {
+			t.Parallel()
+			r := newTapbackRoom(t)
+			if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+				t.Fatal(err)
+			}
+			add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+			remove := r.tapback("remove", "target-1", 20*time.Second, imessage.TapbackLove, true)
+			history := []imessage.Message{add, remove, r.text("later", 30*time.Second)}
+			r.backfill(add)
+			ids := r.reactionIDs()
+			if len(ids) != 1 || r.stored("target-1") != nil {
+				t.Fatal("expected one sent but unsaved reaction")
+			}
+			if live {
+				r.portal.HandleiMessageTapback(remove)
+				seedMessage(r.br, r.portal, "later", 0, "$later")
+			} else {
+				r.backfill(history...)
+			}
+			if len(r.retryMarkers(t)) != 0 {
+				t.Error("removal left a pending write")
+			}
+			if _, err := r.br.DB.Exec("DROP TRIGGER block_tapback"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				r.backfill(history...)
+			}
+			if got := r.redactions(); !slices.Equal(got, []string{string(ids[0])}) || r.stored("target-1") != nil || len(r.reactionIDs()) != 1 || len(r.retryMarkers(t)) != 0 {
+				t.Fatalf("expected %s removed once and no stored reaction, got redactions %q, row %+v", ids[0], got, r.stored("target-1"))
+			}
+		})
+	}
+	t.Run("failed redaction before insert recovers", func(t *testing.T) {
+		t.Parallel()
+		r := newTapbackRoom(t)
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		original := r.reactionIDs()[0]
+		remove := r.tapback("remove", "target-1", 20*time.Second, imessage.TapbackLove, true)
+		r.hs.failOnce(on("redact"), http.StatusForbidden, "M_FORBIDDEN")
+		r.portal.HandleiMessageTapback(remove)
+		key := r.key("target-1")
+		if pending := r.portal.getPendingTapbackRedactions(key); len(pending) != 1 || pending[0].EventID != original || len(r.retryMarkers(t)) != 0 {
+			t.Fatalf("expected just the redaction of %s pending, got %+v", original, pending)
+		}
+		r.portal.HandleiMessageTapback(remove)
+		if got := r.hs.log(on("redact"), succeeded); len(got) != 1 || got[0].Key != string(original) || len(r.portal.getPendingTapbackRedactions(key)) != 0 {
+			t.Fatalf("expected successful retry of %s, got %+v", original, got)
+		}
+	})
+	t.Run("removal on first retry of failed update", func(t *testing.T) {
+		t.Parallel()
+		r := newTapbackRoom(t)
+		r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_update BEFORE UPDATE ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(r.tapback("like-1", "target-1", 20*time.Second, imessage.TapbackLike, false), r.text("later", 25*time.Second))
+		ids := r.reactionIDs()
+		if len(ids) != 2 || r.stored("target-1").MXID != ids[0] {
+			t.Fatal("expected the replacement sent but not saved")
+		}
+		if _, err := r.br.DB.Exec("DROP TRIGGER block_update"); err != nil {
+			t.Fatal(err)
+		}
+		r.backfill(r.tapback("remove", "target-1", 30*time.Second, imessage.TapbackLike, true))
+		if got := r.redactions(); !slices.Equal(got, []string{string(ids[0]), string(ids[1])}) || len(r.retryMarkers(t)) != 0 || r.stored("target-1") != nil {
+			t.Errorf("expected both reactions redacted once and state cleared, got %q", got)
+		}
+	})
+	t.Run("reaction only attempt cap", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		failReactions(r)
+		add := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		for range 11 {
+			r.backfill(add)
+		}
+		if n := r.hs.count(reactionBatch); n != maxTapbackRetryAttempts {
+			t.Errorf("expected five sends, got %d", n)
+		}
+		if _, ok := r.portal.getTapbackRetry().since(); ok {
+			t.Error("exhausted tapback widened the fetch window")
+		}
+		r.backfill(add, r.text("later", 20*time.Second))
+		r.portal.forwardBackfill()
+		if n := r.hs.count(reactionBatch); n != maxTapbackRetryAttempts || len(r.retryMarkers(t)) != 0 {
+			t.Errorf("expected marker retired without another send, got %d sends", n)
+		}
+	})
+	t.Run("gives up after the attempt cap", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		history := []imessage.Message{r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false), r.text("text-1", 20*time.Second)}
+		failReactions(r)
+		r.backfill(history...)
+		r.im.mu.Lock()
+		r.im.historyErr = fmt.Errorf("simulated failure")
+		r.im.mu.Unlock()
+		for range 10 { // failed fetches don't count
+			r.portal.forwardBackfill()
+		}
+		r.im.mu.Lock()
+		r.im.historyErr = nil
+		r.im.mu.Unlock()
+		for range 10 {
+			r.portal.forwardBackfill()
+		}
+		if n := r.hs.count(reactionBatch); n != 5 {
+			t.Errorf("expected 5 attempts, got %d", n)
+		}
+		expect(t, r, []string{"text-1"}, nil, nil)
+	})
+	t.Run("doesn't bring back redacted messages", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		history := []imessage.Message{
+			r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false),
+			r.text("redacted", 15*time.Second), r.text("text-1", 20*time.Second),
+		}
+		unfail := failReactions(r)
+		r.backfill(history...)
+		unfail()
+		r.br.DB.Message.GetByGUID(r.portal.GUID, "redacted", 0).Delete()
+		r.backfill(history...)
+		expect(t, r, []string{"redacted", "text-1"}, []string{love}, nil)
+	})
+	t.Run("a rejected tapback doesn't hold up others", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		r.target("target-2")
+		r.target("target-3")
+		rejected := func(req hsRequest) bool { return reactionBatch(req) && strings.Contains(string(req.Body), "$target-1") }
+		r.hs.fail(rejected, http.StatusBadRequest, "M_UNKNOWN")
+		history := []imessage.Message{
+			r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false),
+			r.tapback("like-2", "target-2", 11*time.Second, imessage.TapbackLike, false),
+			r.text("text-1", 20*time.Second),
+		}
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, nil, []string{r.portal.GUID})
+		history = append(history, r.tapback("love-3", "target-3", 30*time.Second, imessage.TapbackLove, false), r.text("text-2", 40*time.Second))
+		r.backfill(history...)
+		expect(t, r, []string{"text-1", "text-2"}, []string{like, love}, []string{r.portal.GUID})
+		for range 5 {
+			r.backfill(history...)
+		}
+		if n := r.hs.count(rejected); n != 5 {
+			t.Errorf("expected 5 attempts, got %d", n)
+		}
+		expect(t, r, []string{"text-1", "text-2"}, []string{like, love}, nil)
+	})
+	t.Run("without batch send", func(t *testing.T) {
+		t.Parallel()
+		r := newTapbackRoom(t)
+		r.target("target-2")
+		r.target("target-3")
+		r.hs.failOnce(func(req hsRequest) bool {
+			return on("send", "m.reaction")(req) && strings.Contains(string(req.Body), "$target-2")
+		}, http.StatusInternalServerError, "M_UNKNOWN")
+		history := []imessage.Message{
+			r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false),
+			r.tapback("like-2", "target-2", 11*time.Second, imessage.TapbackLike, false),
+			r.tapback("love-3", "target-3", 12*time.Second, imessage.TapbackLove, false),
+			r.text("text-1", 20*time.Second),
+		}
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, []string{love, love}, []string{r.portal.GUID})
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, []string{love, love, like}, nil)
+	})
+	t.Run("already sent", func(t *testing.T) {
+		t.Parallel()
+		r := newTapbackRoom(t)
+		r.hs.fail(on("send", "m.reaction"), http.StatusBadRequest, "M_DUPLICATE_ANNOTATION")
+		r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		expect(t, r, nil, nil, nil)
+	})
+	t.Run("doesn't bring back redacted reactions", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		r.target("target-2")
+		unfail := failReactions(r)
+		failed := r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false)
+		r.backfill(failed)
+		unfail()
+		// Bridged live since, then redacted from Matrix, which deletes its row.
+		redacted := r.tapback("like-2", "target-2", 15*time.Second, imessage.TapbackLike, false)
+		seedMessage(r.br, r.portal, "live", 0, "$live")
+		r.backfill(failed, redacted)
+		expect(t, r, nil, []string{love}, nil)
+	})
+	t.Run("portal deleted meanwhile", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		entered, release := r.hs.gate(reactionBatch)
+		r.im.setHistory(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
+		failReactions(r)
+		done := make(chan struct{})
+		go func() { defer close(done); r.portal.forwardBackfill() }()
+		waitClosed(t, entered, "the tapback batch")
+		r.portal.Delete()
+		if _, err := r.br.DB.Exec("CREATE TRIGGER block_tapback BEFORE INSERT ON tapback BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		waitClosed(t, done, "the backfill")
+		if got := r.retryMarkers(t); len(got) != 0 {
+			t.Fatalf("expected no marker for a deleted portal, got %q", got)
+		}
+	})
+	t.Run("follows a re-ID and goes with the portal", func(t *testing.T) {
+		t.Parallel()
+		r := setup(t)
+		history := []imessage.Message{r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false), r.text("text-1", 20*time.Second)}
+		unfail := failReactions(r)
+		r.backfill(history...)
+		r.br.background.Wait() // the ghost's first sync renames the room
+		if !r.portal.reID("any;-;" + friend) {
+			t.Fatal("expected the re-ID to succeed")
+		}
+		expect(t, r, []string{"text-1"}, nil, []string{"any;-;" + friend})
+		unfail()
+		r.backfill(history...)
+		expect(t, r, []string{"text-1"}, []string{love}, nil)
+		failReactions(r)
+		r.backfill(r.tapback("like-1", "target-1", 30*time.Second, imessage.TapbackLike, false))
+		if len(r.retryMarkers(t)) != 1 {
+			t.Fatal("expected a retry marker")
+		}
+		r.portal.Delete()
+		if got := r.retryMarkers(t); len(got) != 0 {
+			t.Fatalf("expected the marker deleted with the portal, got %q", got)
+		}
+	})
+}
+
+// A message whose first part was redacted is still known by its other parts.
+func TestForwardBackfillSkipsPartlyRedactedMessage(t *testing.T) {
+	t.Parallel()
+	r := newTapbackRoom(t)
+	row := r.br.DB.Message.New()
+	row.PortalGUID, row.GUID, row.Part, row.MXID, row.SenderGUID, row.Timestamp = r.portal.GUID, "album", 1, "$album-1", friendID.String(), r.start.UnixMilli()
+	row.Insert(nil)
+	r.backfill(r.text("album", time.Second))
+	if got := r.texts(); len(got) != 0 {
+		t.Fatalf("expected the message not to be bridged again, got %q", got)
 	}
 }

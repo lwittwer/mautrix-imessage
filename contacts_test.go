@@ -374,13 +374,16 @@ func TestProfileUpdateAfterStopSkipsPortals(t *testing.T) {
 	puppet := seedPuppet(br, "+15552224444", "", id.ContentURI{})
 	seedPortal(t, br, "iMessage;-;+15552224444", room)
 	entered, release := hs.gate(func(r hsRequest) bool { return on("profile", "displayname")(r) && isPut(r) })
-	done := make(chan bool)
-	go func() { done <- puppet.UpdateNameDirect("Carol") }()
+	done := make(chan error)
+	go func() {
+		_, err := puppet.UpdateNameDirect("Carol")
+		done <- err
+	}()
 	<-entered
 	br.Stop()
 	release()
-	if !<-done {
-		t.Fatal("expected the profile itself to be updated")
+	if err := <-done; err != nil {
+		t.Fatalf("expected the profile itself to be updated: %v", err)
 	}
 	br.background.Wait() // a job started after the drain would run here
 	if n := hs.count(on("state", "m.room.name")); n != 0 {
@@ -396,8 +399,8 @@ func TestStopWaitsForStartedPortalUpdate(t *testing.T) {
 	puppet := seedPuppet(br, "+15552225555", "", id.ContentURI{})
 	seedPortal(t, br, "iMessage;-;+15552225555", room)
 	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
-	if !puppet.UpdateNameDirect("Dana") {
-		t.Fatal("expected the profile to be updated")
+	if _, err := puppet.UpdateNameDirect("Dana"); err != nil {
+		t.Fatalf("expected the profile to be updated: %v", err)
 	}
 	<-entered
 	stopped := make(chan struct{})
@@ -439,6 +442,36 @@ func TestStopCancelsAvatarDownload(t *testing.T) {
 	go func() { defer close(stopped); br.Stop() }()
 	waitClosed(t, cancelled, "Stop to cancel the avatar request")
 	waitClosed(t, stopped, "Stop to return")
+}
+
+// Stop cancels the Matrix upload and profile write of a downloaded remote
+// avatar instead of waiting out the client's request timeout (issue #45).
+func TestStopCancelsAvatarUpload(t *testing.T) {
+	t.Parallel()
+	for name, stall := range map[string]func(hsRequest) bool{
+		"upload":  on("upload"),
+		"profile": func(r hsRequest) bool { return on("profile", "avatar_url")(r) && isPut(r) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			br, _, hs := newTestBridge(t)
+			br.AS.DefaultHTTPRetries = 4 // as in production
+			puppet := seedPuppet(br, "+15552227777", "", id.ContentURI{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				if _, err := w.Write([]byte("\x89PNG\r\n\x1a\navatar")); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			entered, _ := hs.gate(stall)
+			puppet.SyncWithProfileOverride(ProfileOverride{PhotoURL: srv.URL + "/avatar.png"})
+			waitClosed(t, entered, "the stalled "+name)
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); br.Stop() }()
+			waitClosed(t, stopped, "Stop to return without releasing the "+name)
+		})
+	}
 }
 
 // A member removed from a group who messages again must be re-joined to send
