@@ -257,3 +257,19 @@ func TestTypingForRetiredPortal(t *testing.T) {
 	expectTyping(t, hs, oldRoom, true)
 	expectTyping(t, hs, newRoom, true)
 }
+
+// Deleting a portal during its typing request drops the update queued behind
+// it, and later notifications find no portal.
+func TestTypingForDeletedPortal(t *testing.T) {
+	t.Parallel()
+	br, _, hs, portal := newDMRoom(t)
+	entered, release := hs.gate(on("typing"))
+	notifyTyping(br, portal.GUID, true)
+	waitClosed(t, entered, "the start")
+	notifyTyping(br, portal.GUID, false)
+	portal.Delete()
+	notifyTyping(br, portal.GUID, true)
+	release()
+	waitTypingIdle(t, br)
+	expectTyping(t, hs, room, true)
+}
