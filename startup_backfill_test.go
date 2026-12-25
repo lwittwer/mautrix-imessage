@@ -87,6 +87,25 @@ func TestStartupBackfillAfterLiveMessage(t *testing.T) {
 	}
 }
 
+// With backfill off, nothing uses the resume points, so Start doesn't look
+// them up.
+func TestStartupWithoutBackfill(t *testing.T) {
+	t.Parallel()
+	br, im, _ := newUnstartedTestBridge(t, withBridge(func(cfg *config.BridgeConfig) {
+		cfg.Backfill.Enable = false
+	}))
+	br.wsOnConnectWait.Add(1) // as Init does
+	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
+	seedMessage(br, portal, "old", 0, "$old")
+	br.Start()
+	if portal.startupResume != nil {
+		t.Error("looked up a resume point with backfill off")
+	}
+	live := incomingText(portal.GUID, "live", friend, "live")
+	im.Emit(imessage.MessageEvent{Message: live})
+	waitUntil(t, func() bool { return br.DB.Message.GetByGUID(portal.GUID, "live", 0) != nil }, "the live message")
+}
+
 // A missed tapback is sent after the missed texts, even those newer than it.
 // It marks the room read if they were read, but not if they weren't.
 func TestBackfillReadStateTapbackBeforeText(t *testing.T) {
