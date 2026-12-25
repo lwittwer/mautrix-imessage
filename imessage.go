@@ -17,9 +17,12 @@
 package main
 
 import (
+	"context"
+	"net/http"
 	"time"
 
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -28,6 +31,7 @@ type iMessageHandler struct {
 	bridge *IMBridge
 	log    log.Logger
 	stop   chan struct{}
+	typing chan *imessage.TypingNotification
 }
 
 func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
@@ -35,11 +39,13 @@ func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
 		bridge: bridge,
 		log:    bridge.Log.Sub("iMessage"),
 		stop:   make(chan struct{}),
+		typing: make(chan *imessage.TypingNotification, 32),
 	}
 }
 
 func (imh *iMessageHandler) Start() {
 	events := imh.bridge.IM.Events()
+	go imh.typingLoop()
 	for {
 		select {
 		case evt := <-events:
@@ -52,7 +58,10 @@ func (imh *iMessageHandler) Start() {
 			case *imessage.SendMessageStatus:
 				imh.routeToPortal(evt.ChatGUID, evt)
 			case *imessage.TypingNotification:
-				imh.HandleTypingNotification(evt)
+				select {
+				case imh.typing <- evt:
+				default: // not worth holding up messages for
+				}
 			case *imessage.ChatInfo:
 				imh.HandleChat(evt)
 			}
@@ -226,18 +235,36 @@ func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
 	}
 }
 
+// typingLoop sends typing notifications apart from the event loop, so that a
+// slow request doesn't hold up messages. One loop keeps them in order.
+func (imh *iMessageHandler) typingLoop() {
+	for {
+		select {
+		case notif := <-imh.typing:
+			imh.HandleTypingNotification(notif)
+		case <-imh.stop:
+			return
+		}
+	}
+}
+
 func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
 	portal := imh.bridge.GetPortalByGUIDIfExists(notif.ChatGUID)
 	if portal == nil || len(portal.MXID) == 0 {
 		return
 	}
-	_, err := portal.MainIntent().UserTyping(portal.MXID, notif.Typing, 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	intent := portal.MainIntent()
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{
+		Method:      http.MethodPut,
+		URL:         intent.BuildClientURL("v3", "rooms", portal.MXID, "typing", intent.UserID),
+		RequestJSON: mautrix.ReqTyping{Typing: notif.Typing, Timeout: (60 * time.Second).Milliseconds()},
+		Context:     ctx,
+		MaxAttempts: 1, // by the time of a retry it's outdated
+	})
 	if err != nil {
-		action := "typing"
-		if !notif.Typing {
-			action = "not typing"
-		}
-		portal.log.Warnfln("Failed to mark %s as %s in %s: %v", portal.MainIntent().UserID, action, portal.MXID, err)
+		portal.log.Warnfln("Failed to set typing of %s to %t in %s: %v", intent.UserID, notif.Typing, portal.MXID, err)
 	}
 }
 

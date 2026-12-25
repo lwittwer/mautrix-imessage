@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix/id"
+
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -60,5 +62,30 @@ func TestTypingNotificationReachesMatrix(t *testing.T) {
 		if timeout := body["timeout"]; want && timeout != float64(60000) {
 			t.Errorf("request %d timeout = %v, want 60000", i, timeout)
 		}
+	}
+}
+
+// All chats share the iMessage event loop, so a typing request that is stuck
+// in one chat must not delay a message in another. The stop waiting behind it
+// still follows, so a late start doesn't leave the ghost typing.
+func TestStalledTypingDoesNotBlockOtherChats(t *testing.T) {
+	t.Parallel()
+	const other, otherRoom = "iMessage;-;+15553330001", id.RoomID("!other:example.com")
+	br, im, hs, portal := newDMRoom(t)
+	seedPortal(t, br, other, otherRoom)
+	entered, release := hs.gate(on("typing"))
+	defer release()
+	go br.IMHandler.Start()
+
+	im.Emit(&imessage.TypingNotification{ChatGUID: portal.GUID, Typing: true})
+	waitClosed(t, entered, "the typing request")
+	im.Emit(&imessage.TypingNotification{ChatGUID: portal.GUID, Typing: false})
+	im.Emit(imessage.MessageEvent{Message: incomingText(other, "msg-1", "+15553330001", "hello")})
+	waitUntil(t, func() bool { return len(hs.events(otherRoom, "m.room.message")) == 1 }, "the message in the other chat")
+
+	release()
+	waitUntil(t, func() bool { return hs.count(on("typing")) == 2 }, "the stop")
+	if last := hs.log(on("typing"))[1]; last.JSON()["typing"] != false {
+		t.Errorf("expected the stop last, got %v", last.JSON())
 	}
 }
