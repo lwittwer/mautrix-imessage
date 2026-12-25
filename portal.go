@@ -142,14 +142,9 @@ func (portal *Portal) reID(newGUID string) bool {
 // roomCreateLock held so a background rename or avatar update (applyMeta) sees
 // one identity from start to end, and the bridge info sent here has its result
 // (#42, #72).
-//
-// CreateMatrixRoom takes backfillLock while holding roomCreateLock, so
-// roomCreateLock comes first here too. That also means the loop isn't parked
-// while this waits for a rename that is waiting for the homeserver.
 func (portal *Portal) pausedReID(newGUID string) reIDOutcome {
-	portal.roomCreateLock.Lock()
+	portal.pauseForReID()
 	defer portal.roomCreateLock.Unlock()
-	portal.pauseLoop(true)
 	// Something may have claimed newGUID in between, so decide again.
 	outcome := portal.reIDLocked(newGUID, true)
 	portal.resumeLoop()
@@ -157,6 +152,23 @@ func (portal *Portal) pausedReID(newGUID string) reIDOutcome {
 		portal.UpdateBridgeInfo()
 	}
 	return outcome
+}
+
+// pauseForReID takes roomCreateLock and pauses the loop, without holding one
+// while it waits for the other. The loop and backfill keep running while a
+// rename waits for the homeserver, and a rename, which Stop waits for, never
+// waits for a backfill. It also can't deadlock with CreateMatrixRoom, which
+// takes backfillLock while holding roomCreateLock.
+func (portal *Portal) pauseForReID() {
+	for {
+		portal.pauseLoop(true)
+		if portal.roomCreateLock.TryLock() {
+			return
+		}
+		portal.resumeLoop()
+		portal.roomCreateLock.Lock()
+		portal.roomCreateLock.Unlock() //nolint:staticcheck // only waits for the holder to finish
+	}
 }
 
 // reIDLocked is the part of reID that runs under br.portalsLock. It only
@@ -519,7 +531,8 @@ type Portal struct {
 	roomCreateLock sync.Mutex
 	// reIDLock serializes reID calls. Take it before any other portal lock,
 	// and take the others in this order: roomCreateLock, backfillLock,
-	// br.portalsLock.
+	// br.portalsLock. pauseForReID only tries roomCreateLock, so it may hold
+	// backfillLock already.
 	reIDLock         sync.Mutex
 	messageDedup     map[string]SentMessage
 	messageDedupLock sync.Mutex

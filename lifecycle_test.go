@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1121,5 +1122,132 @@ func TestGroupRenameIsStored(t *testing.T) {
 	}
 	if row := br.DB.Portal.GetByGUID(guid); row == nil || row.Name != "New Name" {
 		t.Fatalf("expected the new name stored, got %+v", row)
+	}
+}
+
+// A re-ID that waits for a backfill doesn't hold up a rename, and so doesn't
+// hold up Stop, which waits for renames.
+func TestReIDWaitingForBackfillDoesNotBlockRename(t *testing.T) {
+	t.Parallel()
+	const handle, oldGUID, newGUID = "+15559400008", "iMessage;-;+15559400008", "any;-;+15559400008"
+	br, _, _ := newTestBridge(t, withPortalMetaAlways)
+	puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
+	portal := seedPortal(t, br, oldGUID, room)
+	portal.lockBackfill() // a backfill is running
+	var once sync.Once
+	finishBackfill := func() { once.Do(portal.unlockBackfill) }
+	t.Cleanup(finishBackfill)
+	done := startReID(portal, newGUID)
+	// Give the re-ID time to start waiting. It mustn't hold roomCreateLock.
+	for range 50 {
+		if !portal.roomCreateLock.TryLock() {
+			break
+		}
+		portal.roomCreateLock.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	renameGhost(t, puppet, "New Name")
+	stopped := make(chan struct{})
+	go func() {
+		br.Stop()
+		close(stopped)
+	}()
+	waitClosed(t, stopped, "Stop to return during the backfill")
+	if row := br.DB.Portal.GetByGUID(oldGUID); row == nil || row.Name != "New Name" {
+		t.Fatalf("expected the new name stored, got %+v", row)
+	}
+	finishBackfill()
+	if !waitReID(t, done) {
+		t.Fatal("expected the re-ID to succeed")
+	}
+	if row := br.DB.Portal.GetByGUID(newGUID); row == nil || row.GUID != newGUID || row.Name != "New Name" {
+		t.Fatalf("expected the row moved with its new name, got %+v", row)
+	}
+}
+
+// Renames, avatar updates, re-IDs, backfills, incoming messages, lookups and
+// room creation on the same DM all finish, with Stop in the middle of them,
+// and leave the stored row matching the portal. Run under -race.
+func TestPortalLocksUnderLoad(t *testing.T) {
+	t.Parallel()
+	const handle = "+15559400009"
+	guids := []string{"iMessage;-;" + handle, "SMS;-;" + handle, "any;-;" + handle}
+	for _, hasRoom := range []bool{true, false} {
+		t.Run(fmt.Sprintf("room %v", hasRoom), func(t *testing.T) {
+			t.Parallel()
+			br, im, _ := newTestBridge(t, withPortalMetaAlways, withBridge(func(cfg *config.BridgeConfig) {
+				cfg.Backfill.Enable, cfg.Backfill.InitialLimit = true, 10
+			}))
+			puppet := seedPuppet(br, handle, "Name", id.ContentURI{})
+			mxid := room
+			if !hasRoom {
+				mxid = ""
+			}
+			portal := seedPortal(t, br, guids[0], mxid)
+			im.setHistory(incomingText(guids[0], "history-1", handle, "missed"))
+
+			const rounds = 15
+			var wg, half sync.WaitGroup
+			run := func(fn func(i int)) {
+				half.Add(1)
+				wg.Go(func() {
+					for i := range rounds {
+						if i == rounds/2 {
+							half.Done()
+						}
+						fn(i)
+					}
+				})
+			}
+			run(func(i int) { puppet.updatePortalNameValue(fmt.Sprintf("Name %d", i)) })
+			run(func(i int) {
+				puppet.updatePortalAvatarValue(id.MustParseContentURI(fmt.Sprintf("mxc://example.com/%d", i)), nil)
+			})
+			run(func(i int) { portal.reID(guids[(i+1)%len(guids)]) })
+			run(func(int) {
+				portal.lockBackfill()
+				defer portal.unlockBackfill()
+				if hasRoom {
+					portal.forwardBackfill()
+				}
+			})
+			run(func(i int) { br.GetPortalByGUIDIfExists(guids[i%len(guids)]) })
+			if hasRoom {
+				run(func(i int) {
+					msg := incomingText(guids[i%len(guids)], fmt.Sprintf("in-%d", i), handle, "hi")
+					portal.enqueue(imessage.MessageEvent{Message: msg}, time.Second)
+				})
+			} else {
+				run(func(int) {
+					if err := portal.CreateMatrixRoom(nil, nil); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Go(func() {
+				half.Wait()
+				br.Stop()
+			})
+			finished := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(finished)
+			}()
+			select {
+			case <-finished:
+			case <-time.After(30 * time.Second):
+				stacks := make([]byte, 1<<20)
+				t.Fatalf("deadlock:\n%s", stacks[:runtime.Stack(stacks, true)])
+			}
+			flushPortalLoop(t, portal)
+			row := br.DB.Portal.GetByGUID(portal.GUID)
+			if row == nil || row.GUID != portal.GUID || row.Name != portal.Name || row.AvatarURL != portal.AvatarURL || row.MXID != portal.MXID {
+				t.Fatalf("stored row %+v doesn't match the portal %+v", row, portal.Portal)
+			}
+			if br.DB.Portal.Count() != 1 {
+				t.Fatalf("expected one portal, got %d", br.DB.Portal.Count())
+			}
+		})
 	}
 }
