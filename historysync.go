@@ -412,6 +412,11 @@ func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event
 	batchLastPart := make(map[string]int, len(messages))
 	var isRead bool
 	for _, msg := range messages {
+		// Stop also cancels attachment downloads, so what's left may be
+		// incomplete. The next start bridges the whole batch.
+		if portal.bridge.stopping() {
+			return nil, nil, nil, false, errors.New("bridge is stopping")
+		}
 		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
 			continue

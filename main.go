@@ -70,6 +70,7 @@ type IMBridge struct {
 	readyOnce     sync.Once
 	stop          chan struct{}
 	stopOnce      sync.Once
+	startupSync   sync.WaitGroup // Stop waits for it
 	portalsByMXID map[id.RoomID]*Portal
 	portalsByGUID map[string]*Portal
 	portalsLock   sync.Mutex
@@ -317,10 +318,10 @@ func (br *IMBridge) Start() {
 	br.wsOnConnectWait.Done()
 	br.WaitWebsocketConnected()
 
-	go func() {
+	br.startupSync.Go(func() {
 		members := br.StartupSync()
 		br.syncContactProfiles(members)
-	}()
+	})
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()
 	go br.pendingTapbackRedactionSweepLoop()
@@ -342,6 +343,9 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		if joined != nil {
 			members[portal.MXID] = joined
 		}
+		if br.stopping() { // the next start syncs the rest
+			return members
+		}
 		portal.sync(true, members)
 		alreadySynced[portal.GUID] = true
 		if forceUpdateBridgeInfo {
@@ -350,9 +354,7 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			portal.roomCreateLock.Lock()
 			ok := portal.updateBridgeInfo()
 			portal.roomCreateLock.Unlock()
-			if !ok {
-				bridgeInfoUpdated = false
-			}
+			bridgeInfoUpdated = bridgeInfoUpdated && ok
 		}
 	}
 	if forceUpdateBridgeInfo {
@@ -370,7 +372,7 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		return members
 	}
 	for _, chat := range chats {
-		if alreadySynced[chat.ChatGUID] {
+		if alreadySynced[chat.ChatGUID] || br.stopping() {
 			continue
 		}
 		alreadySynced[chat.ChatGUID] = true
@@ -439,8 +441,20 @@ func (br *IMBridge) Stop() {
 		close(br.stop)
 		br.IM.Stop()
 		br.IMHandler.Stop()
+		// The database closes once Stop returns.
+		br.startupSync.Wait()
 		br.stopBackground()
 	})
+}
+
+// stopping reports whether Stop has started, for loops that it waits for.
+func (br *IMBridge) stopping() bool {
+	select {
+	case <-br.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 // stopContext returns a context that is cancelled once Stop starts, for

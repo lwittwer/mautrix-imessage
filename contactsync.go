@@ -44,6 +44,9 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 
 	matched := make(map[id.UserID]*Puppet)
 	for _, puppet := range br.GetAllPuppets() {
+		if br.stopping() {
+			return
+		}
 		contact, err := br.IM.GetContactInfo(puppet.ID)
 		if err != nil || contact == nil {
 			continue
@@ -80,6 +83,9 @@ func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, membe
 			continue
 		}
 		seenRooms[portal.MXID] = true
+		if br.stopping() {
+			return
+		}
 		joined, ok := members[portal.MXID]
 		if !ok {
 			resp, err := br.Bot.JoinedMembers(portal.MXID)
