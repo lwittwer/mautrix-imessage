@@ -56,7 +56,7 @@ func (bb *blueBubbles) ResolveIdentifier(address string) (string, error) {
 		handle = "+" + numericOnly(address)
 	}
 
-	res, err := call[Handle](bb, apiRequest{method: http.MethodGet, path: "/api/v1/handle/" + handle, unlocked: true})
+	res, err := call[Handle](bb, apiRequest{method: http.MethodGet, path: "/api/v1/handle/" + handle, read: true})
 	var statusErr *HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound:

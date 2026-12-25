@@ -696,6 +696,8 @@ func TestSyncBackfillWaitsForSend(t *testing.T) {
 	}
 	if !stored {
 		t.Error("history was fetched before the message being sent was stored")
+	}
+}
 
 func (r *tapbackRoom) text(guid string, offset time.Duration) *imessage.Text {
 	return &imessage.Text{

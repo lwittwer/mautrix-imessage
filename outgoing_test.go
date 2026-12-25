@@ -134,6 +134,41 @@ func TestTimedOutSendDedupIsOneShot(t *testing.T) {
 	}
 }
 
+// The iMessage side can list or echo a message before its send returns. The
+// echo waits for the send in the portal's loop, so it's matched by GUID.
+func TestEchoDuringSend(t *testing.T) {
+	t.Parallel()
+	br, im, hs := newTestBridge(t)
+	loginDoublePuppet(t, br, hs, "dp-token")
+	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
+	release := make(chan struct{})
+	im.respond = func(Sent) (*imessage.SendResponse, error) {
+		<-release
+		return nil, nil
+	}
+	portal.MatrixMessages <- matrixText("$own", room, "hello")
+	im.waitSent(t, 1)
+	for _, guid := range []string{"sent-1", "typed-in-messages"} {
+		br.IMHandler.HandleMessage(&imessage.Text{
+			MessageHeader:  imessage.MessageHeader{GUID: guid, ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now()},
+			MessageContent: imessage.MessageContent{Body: "hello"},
+		})
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for br.DB.Message.GetByGUID(portal.GUID, "typed-in-messages", 0) == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	flushPortalLoop(t, portal)
+	// Only the message that isn't an echo is bridged.
+	if n := len(hs.events(room, "m.room.message")); n != 1 {
+		t.Errorf("bridged %d messages, want 1", n)
+	}
+	if row := br.DB.Message.GetByGUID(portal.GUID, "sent-1", 0); row == nil || row.MXID != "$own" {
+		t.Errorf("expected the echo to stay mapped to the Matrix message, got %+v", row)
+	}
+}
+
 // Message status events: a send reports success with an empty delivered list,
 // and BlueBubbles' later "delivered" adds the recipient. Only private-API
 // iMessage and RCS DMs carry the list. Encrypted rooms get statuses from the

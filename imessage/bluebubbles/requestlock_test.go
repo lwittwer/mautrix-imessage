@@ -79,6 +79,15 @@ func readAttachment(bb *blueBubbles, guid string) error {
 	return err
 }
 
+// ignoreStatus drops an HTTP error the fake server answered with.
+func ignoreStatus(err error) error {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return nil
+	}
+	return err
+}
+
 func TestReadsAndSendsDoNotWaitForEachOther(t *testing.T) {
 	t.Parallel()
 	for _, tc := range bbReads {
@@ -95,14 +104,7 @@ func TestReadsAndSendsDoNotWaitForEachOther(t *testing.T) {
 			f.on(tc.route, gated(reading, releaseRead, fail(http.StatusNotFound, "not found")))
 			f.on("POST "+textPath, reply(Message{GUID: "sent-1"}))
 
-			read := func() error {
-				err := tc.read(bb)
-				var notFound *HTTPStatusError
-				if errors.As(err, &notFound) {
-					return nil // the gated route's own answer
-				}
-				return err
-			}
+			read := func() error { return ignoreStatus(tc.read(bb)) }
 			readDone := inBackground(read)
 			waitFor(t, reading, "the read to start")
 			waitDone(t, inBackground(func() error { return sendText(bb) }), "a send during a stalled read")
@@ -161,30 +163,32 @@ func TestStalledSendBlocksLockedRequests(t *testing.T) {
 	}
 }
 
-// BlueBubbles converts an attachment when asked for its info, so those
-// requests stay one at a time.
-func TestAttachmentConversionsAreSerialized(t *testing.T) {
+// Reads stay one at a time. That bounds the load they add beside a send, and
+// asking for an attachment's info converts it, which must not overlap.
+func TestReadsAreSerialized(t *testing.T) {
 	t.Parallel()
-	f := newFakeBB(t)
-	bb, _ := f.connector()
-	t.Cleanup(bb.Stop)
-	f.addAttachment(Attachment{GUID: "att-1"}, []byte("one"))
-	f.addAttachment(Attachment{GUID: "att-2"}, []byte("two"))
-	entered, release := make(chan struct{}, 8), make(chan struct{})
-	f.on("GET /api/v1/attachment/att-1", gated(entered, release, f.serveAttachment))
+	for _, tc := range bbReads {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeBB(t)
+			bb, _ := f.connector()
+			t.Cleanup(bb.Stop)
+			f.addAttachment(Attachment{GUID: "att-0"}, []byte("data"))
+			entered, release := make(chan struct{}, 8), make(chan struct{})
+			f.on("GET /api/v1/attachment/att-0", gated(entered, release, f.serveAttachment))
 
-	first := inBackground(func() error { return readAttachment(bb, "att-1") })
-	waitFor(t, entered, "the first attachment info request")
-	second := inBackground(func() error { return readAttachment(bb, "att-2") })
-	time.Sleep(lockSettle)
-	if n := f.count("GET", "/api/v1/attachment/att-2"); n != 0 {
-		t.Error("a second attachment was requested during a conversion")
-	}
-	close(release)
-	waitDone(t, first, "the first attachment")
-	waitDone(t, second, "the second attachment")
-	if n := f.count("GET", "/api/v1/attachment/att-2/download"); n != 1 {
-		t.Errorf("the second attachment was downloaded %d times, want 1", n)
+			first := inBackground(func() error { return readAttachment(bb, "att-0") })
+			waitFor(t, entered, "the first read")
+			before := f.count("", "/")
+			second := inBackground(func() error { return ignoreStatus(tc.read(bb)) })
+			time.Sleep(lockSettle)
+			if n := f.count("", "/"); n != before {
+				t.Error("a second read was sent while one was in progress")
+			}
+			close(release)
+			waitDone(t, first, "the first read")
+			waitDone(t, second, "the second read")
+		})
 	}
 }
 
@@ -229,6 +233,58 @@ func TestInterruptedReadReleasesLocks(t *testing.T) {
 			}
 			if !tc.stopped {
 				waitDone(t, inBackground(func() error { return sendText(bb) }), "a send after the interrupted read")
+			}
+		})
+	}
+}
+
+// Catch-up can list an edit or unsend from Matrix before its request returns.
+// It must not replay it, and neither may the live event that follows.
+func TestCatchUpDuringOwnChange(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	other := Message{GUID: "other", Text: "edited on the phone", DateCreated: now.UnixMilli(), DateEdited: now.UnixMilli()}
+	for _, tc := range []struct {
+		name, path string
+		changed    Message
+		request    func(bb *blueBubbles) error
+	}{
+		{
+			"edit", "/edit", Message{GUID: "own", Text: "new", DateCreated: now.UnixMilli(), DateEdited: now.UnixMilli()},
+			func(bb *blueBubbles) error { _, err := bb.EditMessage(dm, "own", "new", 0); return err },
+		},
+		{
+			"unsend", "/unsend", Message{GUID: "own", DateCreated: now.UnixMilli(), DateRetracted: now.UnixMilli()},
+			func(bb *blueBubbles) error { _, err := bb.UnsendMessage(dm, "own", 0, true); return err },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeBB(t)
+			bb, _ := f.connector()
+			t.Cleanup(bb.Stop)
+			bb.usingPrivateAPI.Store(true)
+			tc.changed.Chats = []Chat{{GUID: dm}}
+			entered, release := make(chan struct{}, 8), make(chan struct{})
+			f.on("POST /api/v1/message/own"+tc.path, gated(entered, release, reply(tc.changed)))
+			f.onChatMessages(dm, reply([]Message{other, tc.changed}))
+
+			done := inBackground(func() error { return tc.request(bb) })
+			waitFor(t, entered, "the "+tc.name+" to start")
+			since := now.Add(-time.Minute)
+			if n, err := bb.catchUpChat(Chat{GUID: dm}, since, since); err != nil || n != 1 {
+				t.Errorf("catch-up replayed %d messages (%v), want only the other one", n, err)
+			}
+			close(release)
+			waitDone(t, done, "the "+tc.name)
+			if msg, ok := recvMessage(bb, nil); !ok || msg.Header().GUID != "other" {
+				t.Errorf("expected only the other message replayed, got %+v", msg)
+			}
+			if err := bb.handleMessageUpdated(tc.changed); err != nil {
+				t.Error(err)
+			}
+			if msg, ok := recvMessage(bb, nil); ok {
+				t.Errorf("the live event was bridged back as %T", msg)
 			}
 		})
 	}

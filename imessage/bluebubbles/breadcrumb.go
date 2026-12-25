@@ -210,8 +210,8 @@ func (bb *blueBubbles) breadcrumbTemplateFor(guid string) string {
 				{Statement: "message.associated_message_type = 3", Args: map[string]any{}},
 			},
 		},
-		unlocked: true,
-		quiet:    true,
+		read:  true,
+		quiet: true,
 	})
 	if err != nil {
 		bb.log.Debug().Err(err).Str("guid", guid).Msg("Failed to look up the Fitness breadcrumb row of a reply")
