@@ -34,9 +34,9 @@ func referencedAttachments(raw Message) []string {
 // one is. The kept row takes the shown row's slot, and the other slot stays,
 // so that rich-link indices still line up.
 //
-// If the sizes differ, the shown row is a downscaled copy of the other. Such
-// a pair is only collapsed if exactly one file is on the Mac: otherwise
-// keeping the shown one could lose the full-size photo.
+// If the sizes differ, the shown row is usually a downscaled copy of the
+// other, so with both files on the Mac the larger one is kept. With neither
+// there, the pair is left alone: which one can still be fetched is unknown.
 func collapseRCSDuplicate(raw Message) []Attachment {
 	service := raw.Handle.Service
 	if service == "" && len(raw.Chats) > 0 {
@@ -62,12 +62,16 @@ func collapseRCSDuplicate(raw Message) []Attachment {
 	other := 1 - shown
 	shownOnMac := raw.Attachments[shown].TransferState == transferStateFinished
 	otherOnMac := raw.Attachments[other].TransferState == transferStateFinished
+	keepOther := otherOnMac && !shownOnMac
 	if shownOnMac == otherOnMac && a.TotalBytes != b.TotalBytes {
-		return raw.Attachments
+		if !shownOnMac {
+			return raw.Attachments
+		}
+		keepOther = raw.Attachments[other].TotalBytes > raw.Attachments[shown].TotalBytes
 	}
 	// A copy: raw.Attachments is shared with the caller.
 	out := slices.Clone(raw.Attachments)
-	if otherOnMac && !shownOnMac {
+	if keepOther {
 		out[shown], out[other] = out[other], out[shown]
 	}
 	out[other].duplicate = true

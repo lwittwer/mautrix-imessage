@@ -63,7 +63,9 @@ func TestCollapseRCSDuplicate(t *testing.T) {
 		// The shown row is a downscaled copy of the other.
 		{"sizes differ, only shown on the Mac", 5, 0, resizeRow, []string{"at_0_M", ""}},
 		{"sizes differ, only other on the Mac", 0, 5, resizeRow, []string{"at_1_M", ""}},
-		{"sizes differ, both on the Mac", 5, 5, resizeRow, both},
+		{"other larger, both on the Mac", 5, 5, resizeRow, []string{"at_1_M", ""}},
+		{"other larger and listed first, both on the Mac", 5, 5, func(m *Message) { resizeRow(m); swapRows(m) }, []string{"", "at_1_M"}},
+		{"shown larger, both on the Mac", 5, 5, func(m *Message) { m.Attachments[0].TotalBytes = 99 }, []string{"at_0_M", ""}},
 		{"sizes differ, neither on the Mac", 0, 0, resizeRow, both},
 
 		{"from me without a handle", 5, 5, func(m *Message) { m.IsFromMe, m.Handle = true, Handle{} }, []string{"at_0_M", ""}},
