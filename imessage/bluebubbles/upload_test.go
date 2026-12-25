@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -82,6 +84,41 @@ func TestSendFileUploadsExactBytes(t *testing.T) {
 		}
 		if !bytes.Equal(got, data) {
 			t.Errorf("%d bytes: uploaded %d different bytes", size, len(got))
+		}
+	}
+}
+
+// The streamed body is what multipart.Writer would have written in memory.
+func TestFormMatchesMultipartWriter(t *testing.T) {
+	t.Parallel()
+	for _, data := range [][]byte{nil, []byte("x"), patterned(100 << 10)} {
+		// One field, since the order of several is random.
+		body, err := form{
+			fields: map[string]string{"chatGuid": dm}, fileKey: "attachment", fileName: `a "b".jpg`,
+			file: bytes.NewReader(data), fileSize: int64(len(data)),
+		}.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, params, err := mime.ParseMediaType(body.contentType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want bytes.Buffer
+		w := multipart.NewWriter(&want)
+		part, err := io.Writer(nil), errors.Join(w.SetBoundary(params["boundary"]), w.WriteField("chatGuid", dm))
+		if err == nil {
+			part, err = w.CreateFormFile("attachment", `a "b".jpg`)
+		}
+		if err == nil {
+			_, err = part.Write(data)
+		}
+		if err = errors.Join(err, w.Close()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body.reader())
+		if err != nil || !bytes.Equal(got, want.Bytes()) || body.size() != int64(want.Len()) || body.contentType != w.FormDataContentType() {
+			t.Errorf("%d byte file: body of %d bytes (size %d) differs from the expected %d, %v", len(data), len(got), body.size(), want.Len(), err)
 		}
 	}
 }

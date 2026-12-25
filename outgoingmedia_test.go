@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -157,6 +159,72 @@ func TestBadOutgoingMediaIsRefused(t *testing.T) {
 type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// randomChunks returns at most a random number of bytes per read.
+type randomChunks struct {
+	src io.Reader
+	rng *rand.Rand
+}
+
+func (r randomChunks) Read(p []byte) (int, error) {
+	return r.src.Read(p[:min(len(p), 1+r.rng.IntN(5000))])
+}
+
+// Streaming must accept, refuse and decrypt exactly what mautrix's
+// DecryptInPlace does, however the download is split up.
+func TestStreamedDecryptionMatchesDecryptInPlace(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rng := rand.New(rand.NewPCG(1, 2))
+	accepted, refused := 0, 0
+	for i := range 600 {
+		data := make([]byte, rng.IntN(100<<10))
+		if i%3 == 0 {
+			// Around the AES block and io.Copy buffer sizes.
+			data = make([]byte, []int{0, 16, 32 << 10, 64 << 10}[rng.IntN(4)]+rng.IntN(3))
+		}
+		for j := range data {
+			data[j] = byte(rng.Uint32())
+		}
+		ciphertext, file := encryptMedia(t, data)
+		at := rng.IntN(len(ciphertext) + 1)
+		switch rng.IntN(8) {
+		case 0:
+			ciphertext = ciphertext[:at]
+		case 1:
+			ciphertext = append(ciphertext, byte(at))
+		case 2:
+			if at < len(ciphertext) {
+				ciphertext[at] ^= 1 << rng.IntN(8)
+			}
+		case 3:
+			fields := []*string{&file.Key.Key, &file.InitVector, &file.Hashes.SHA256, &file.Version, &file.Key.Algorithm}
+			field := fields[rng.IntN(len(fields))]
+			raw := []byte(*field)
+			raw[rng.IntN(len(raw))] = "A\n=!"[rng.IntN(4)]
+			*field = string(raw)
+		}
+		reference, want := *file, bytes.Clone(ciphertext)
+		wantErr := reference.DecryptInPlace(want)
+
+		path := filepath.Join(dir, strconv.Itoa(i))
+		_, err := saveMatrixMedia(path, randomChunks{bytes.NewReader(ciphertext), rng}, file)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("case %d (%d bytes): got error %v, want %v", i, len(data), err, wantErr)
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("case %d (%d bytes): decrypted differently, %v", i, len(data), err)
+		}
+	}
+	if accepted < 100 || refused < 100 {
+		t.Fatalf("expected a mix of files, got %d accepted and %d refused", accepted, refused)
+	}
+}
 
 // The name comes from Matrix, so it must not place the file outside its temp dir.
 func TestOutgoingMediaNameStaysInTempDir(t *testing.T) {

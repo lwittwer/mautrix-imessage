@@ -1,8 +1,7 @@
 package main
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -24,36 +23,17 @@ func saveMatrixMedia(path string, body io.Reader, file *event.EncryptedFileInfo)
 	if file == nil {
 		return "download", writeTempFile(path, body)
 	}
-	// attachment.DecryptStream can't be used here: when decrypting, it hashes
-	// the plaintext, so it never checks the ciphertext against the event.
 	if err = file.PrepareForDecryption(); err != nil {
 		return "decrypt", err
 	}
-	// Decode into arrays, as mautrix does, so a malformed event can't make
-	// NewCTR panic on a short IV.
-	var key [32]byte
-	var iv [aes.BlockSize]byte
-	var wantHash, gotHash [sha256.Size]byte
-	if _, err = base64.RawURLEncoding.Decode(key[:], []byte(file.Key.Key)); err != nil {
-		return "decrypt", attachment.InvalidKey
-	}
-	if _, err = base64.RawStdEncoding.Decode(iv[:], []byte(file.InitVector)); err != nil {
-		return "decrypt", attachment.InvalidInitVector
-	}
-	if _, err = base64.RawStdEncoding.Decode(wantHash[:], []byte(file.Hashes.SHA256)); err != nil {
-		return "decrypt", attachment.InvalidHash
-	}
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return "decrypt", err
-	}
+	// DecryptStream's own check, in Close, doesn't work: it hashes the
+	// plaintext. Hash the ciphertext here and only use it to decrypt.
 	hash := sha256.New()
-	err = writeTempFile(path, cipher.StreamReader{S: cipher.NewCTR(block, iv[:]), R: io.TeeReader(body, hash)})
-	if err != nil {
+	if err = writeTempFile(path, file.DecryptStream(io.TeeReader(body, hash))); err != nil {
 		return "download", err
 	}
-	hash.Sum(gotHash[:0])
-	if gotHash != wantHash {
+	want, err := base64.RawStdEncoding.DecodeString(file.Hashes.SHA256)
+	if err != nil || !bytes.Equal(hash.Sum(nil), want) {
 		return "decrypt", attachment.HashMismatch
 	}
 	return "", nil
