@@ -693,3 +693,27 @@ func TestFilteredRoomInvitedBot(t *testing.T) {
 		})
 	}
 }
+
+func TestRetiredPortalDropsHandover(t *testing.T) {
+	t.Parallel()
+	r := newFilteredRoom(t)
+	r.im.setContact(shortCode, &imessage.Contact{FirstName: "Bank"})
+	guid := r.portal.GUID
+	entered, release := r.hs.gate(func(req hsRequest) bool { return on("state", "m.room.name")(req) && isPut(req) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.portal.syncFilteredRoom(true)
+	}()
+	waitClosed(t, entered, "handover room rename")
+	r.portal.Delete()
+	r.br.GetPortalByGUID(guid)
+	release()
+	waitClosed(t, done, "handover")
+	if row := r.br.DB.Portal.GetByGUID(guid); row == nil || row.MXID != "" || row.Name != "" {
+		t.Fatalf("handover overwrote the replacement portal: %+v", row)
+	}
+	if r.hs.count(on("state", "m.bridge"), isPut) != 0 || r.membership(r.old) != "join" {
+		t.Fatal("handover published bridge info or removed the old ghost after deletion")
+	}
+}

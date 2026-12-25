@@ -348,7 +348,7 @@ func applyMeta(portal *Portal, meta func(portal *Portal) bool) {
 	}
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
-	if meta(portal) {
+	if !portal.stopped.Load() && meta(portal) {
 		portal.UpdateBridgeInfo()
 	}
 }
