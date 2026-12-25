@@ -60,7 +60,7 @@ func TestAnalyzeAudioPCM(t *testing.T) {
 }
 
 // Files sent from Matrix without an extension get one from their content,
-// since Messages.app relies on it.
+// since Messages.app relies on it. Any directory in the name is dropped.
 func TestOutgoingMediaExtensionInference(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -76,6 +76,7 @@ func TestOutgoingMediaExtensionInference(t *testing.T) {
 		{pdfHeader, "", "file", "application/pdf"},
 		{minimalPNG, "photo.jpeg", "photo.jpeg", "image/png"},
 		{pdfHeader, "document", "document", "application/pdf"},
+		{minimalPNG, "../escaped.png", "escaped.png", "image/png"},
 	}
 	br, im, hs := newTestBridge(t)
 	portal := seedPortal(t, br, "iMessage;-;+15551234567", room)

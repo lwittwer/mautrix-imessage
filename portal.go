@@ -2078,6 +2078,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 	if filename == "" {
 		filename = "file"
 	}
+	filename = filepath.Base(filename) // a name like ../x mustn't leave the temp dir
 	detectedMime := mimetype.Detect(data)
 	mimeType := detectedMime.String()
 	if filepath.Ext(filename) == "" {
