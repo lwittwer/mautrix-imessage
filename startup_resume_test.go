@@ -18,17 +18,20 @@ import (
 
 const resumeChat = "iMessage;-;" + friend
 
-func withInitialBackfill(cfg *config.Config) {
-	cfg.Bridge.Backfill.Enable, cfg.Bridge.Backfill.InitialLimit = true, 100
-}
-
 // startRun starts a bridge process on prev's database, with its own connector.
 // It doesn't stop prev, so without a Stop prev counts as crashed.
 func startRun(t *testing.T, prev *IMBridge, hs *fakeHS, history ...imessage.Message) (*IMBridge, *fakeIM) {
 	t.Helper()
+	return startRunWithLimit(t, prev, hs, 100, history...)
+}
+
+func startRunWithLimit(t *testing.T, prev *IMBridge, hs *fakeHS, limit int, history ...imessage.Message) (*IMBridge, *fakeIM) {
+	t.Helper()
 	im := newFakeIM()
 	im.setHistory(history...)
-	br := buildTestBridge(t, prev.DB, im, hs, withHungryBatchSend, withInitialBackfill)
+	br := buildTestBridge(t, prev.DB, im, hs, withHungryBatchSend, withBridge(func(cfg *config.BridgeConfig) {
+		cfg.Backfill.Enable, cfg.Backfill.InitialLimit = true, limit
+	}))
 	enableBatchSend(br)
 	br.wsOnConnectWait.Add(1) // as Init does
 	br.Start()
@@ -148,6 +151,69 @@ func TestStartupBackfillResumesAfterRestart(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Messages missed after the first live message in an empty room are all
+// bridged, even if the initial limit doesn't cover them.
+func TestInterruptedInitialBackfillLeavesNoGap(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		firstLimit, secondLimit int
+		wantRow                 bool // after the first run
+		liveAgain               bool // before the second run's backfill
+		want                    []string
+	}{
+		{"limit 1", 1, 1, true, false, []string{"A", "B", "C"}},
+		{"limit 1 and another live message", 1, 1, true, true, []string{"A", "D", "B", "C"}},
+		{"limit 0", 0, 0, false, false, []string{"A", "B", "C"}},
+		{"limit 0 and another live message", 0, 0, false, true, []string{"A", "D", "B", "C"}},
+		{"limit lowered to 0", 1, 0, true, false, []string{"A", "B", "C"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			text := func(guid string, ago time.Duration) *imessage.Text {
+				msg := incomingText(resumeChat, guid, friend, guid)
+				msg.Time = time.Now().Add(-ago)
+				return msg
+			}
+			a, b, c, d := text("A", 4*time.Minute), text("B", 3*time.Minute), text("C", 2*time.Minute), text("D", time.Minute)
+			seed, _, hs := newUnstartedTestBridge(t)
+			setJoined(hs, room, testUser, map[string]any{"membership": "join"})
+			seedPortal(t, seed, resumeChat, room)
+
+			// run starts a bridge that gets live before startup sync reaches the room.
+			run := func(prev *IMBridge, limit int, live *imessage.Text, history ...imessage.Message) (*IMBridge, func()) {
+				syncing, resumeSync := hs.gate(on("joined_members"))
+				br, im := startRunWithLimit(t, prev, hs, limit, history...)
+				t.Cleanup(resumeSync) // before br is stopped, which waits for the sync
+				waitClosed(t, syncing, "startup sync to begin")
+				if live != nil {
+					im.Emit(imessage.MessageEvent{Message: live})
+					waitUntil(t, func() bool { return br.DB.Message.GetByGUID(resumeChat, live.GUID, 0) != nil }, "the live message")
+				}
+				return br, resumeSync
+			}
+			br, _ := run(seed, tc.firstLimit, a, a) // crashes
+			if saved := len(resumeRows(t, br)) != 0; saved != tc.wantRow {
+				t.Fatalf("saved a resume point = %v, want %v", saved, tc.wantRow)
+			}
+			var live *imessage.Text
+			history := []imessage.Message{a, b, c}
+			if tc.liveAgain {
+				live = d
+				history = append(history, d)
+			}
+			br, resumeSync := run(br, tc.secondLimit, live, history...)
+			resumeSync()
+			waitUntil(t, func() bool {
+				return br.DB.Message.GetByGUID(resumeChat, "C", 0) != nil && len(resumeRows(t, br)) == 0
+			}, "the backfill")
+			if bodies := roomBodies(hs, room); !slices.Equal(bodies, tc.want) {
+				t.Errorf("room has messages %q, want %q", bodies, tc.want)
+			}
+		})
 	}
 }
 

@@ -71,15 +71,11 @@ func (portal *Portal) forwardBackfill() {
 	} else if lastMessage.Timestamp == 0 {
 		lastMessage = nil // nothing was stored yet
 	}
-	if lastMessage == nil && portal.BackfillStartTS == 0 {
-		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
-			portal.log.Debugfln("Not backfilling: initial limit is 0")
-			portal.setStartupResume(nil)
-			return
-		}
-		portal.log.Debugfln("Fetching up to %d messages for initial backfill", portal.bridge.Config.Bridge.Backfill.InitialLimit)
-		messages, err = portal.bridge.IM.GetMessagesWithLimit(portal.GUID, portal.bridge.Config.Bridge.Backfill.InitialLimit)
-	} else if lastMessage != nil {
+	initial := lastMessage == nil && portal.BackfillStartTS == 0
+	if initial {
+		messages, lastMessage, err = portal.fetchInitialBackfill()
+	}
+	if lastMessage != nil {
 		start = lastMessage.Time().Add(1 * time.Millisecond)
 		since := start
 		if earliest, ok := retry.since(); ok && earliest.Before(start) {
@@ -91,7 +87,7 @@ func (portal *Portal) forwardBackfill() {
 		if since.Before(start) {
 			messages = dropTextsBefore(messages, start)
 		}
-	} else if portal.BackfillStartTS != 0 {
+	} else if !initial {
 		startTime := time.UnixMilli(portal.BackfillStartTS)
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill after portal recovery", startTime.String())
 		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, startTime)
@@ -129,6 +125,31 @@ func (portal *Portal) forwardBackfill() {
 		return
 	}
 	portal.sendBackfill(texts, tapbacks, retry, start)
+}
+
+// fetchInitialBackfill fetches the newest messages, up to the initial limit.
+// If live messages were stored before an interrupted initial backfill, the
+// limit may not reach back to them. It then returns the first of them instead,
+// to catch up from there without a gap.
+func (portal *Portal) fetchInitialBackfill() ([]imessage.Message, *database.Message, error) {
+	limit := portal.bridge.Config.Bridge.Backfill.InitialLimit
+	if limit <= 0 {
+		portal.log.Debugln("No initial backfill: initial limit is 0")
+		return nil, portal.bridge.DB.Message.GetFirstInChat(portal.GUID), nil
+	}
+	portal.log.Debugfln("Fetching up to %d messages for initial backfill", limit)
+	messages, err := portal.bridge.IM.GetMessagesWithLimit(portal.GUID, limit)
+	if err != nil || len(messages) == 0 || portal.bridge.stopping() {
+		return messages, nil, err
+	}
+	first := portal.bridge.DB.Message.GetFirstInChat(portal.GUID)
+	if first == nil || !messages[0].Header().Time.After(first.Time()) {
+		return messages, nil, nil
+	}
+	for _, msg := range messages {
+		imessage.RemoveTempFiles(msg)
+	}
+	return nil, first, nil
 }
 
 // dropTextsBefore removes the texts that a fetch widened to retry tapbacks
@@ -284,7 +305,8 @@ func (portal *Portal) setBackfillResume(resume *database.Message) {
 }
 
 // loadStartupResume notes where the startup backfill starts: where an earlier
-// run left off, or else the newest stored message.
+// run left off, or else the newest stored message. An empty room without an
+// initial backfill has nothing to resume.
 func (portal *Portal) loadStartupResume() {
 	if resume := portal.getBackfillResume(); resume != nil {
 		portal.startupResume = resume
@@ -292,7 +314,7 @@ func (portal *Portal) loadStartupResume() {
 		return
 	}
 	portal.startupResume = portal.bridge.DB.Message.GetLastInChat(portal.GUID)
-	if portal.startupResume == nil {
+	if portal.startupResume == nil && portal.bridge.Config.Bridge.Backfill.InitialLimit > 0 {
 		portal.startupResume = &database.Message{}
 	}
 }
