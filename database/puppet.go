@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -65,10 +64,6 @@ func (pq *PuppetQuery) Get(id string) *Puppet {
 type Puppet struct {
 	db  *Database
 	log log.Logger
-
-	// saveLock orders whole-row updates, so one that read the fields earlier
-	// can't replace a later one. Nothing else is locked while holding it.
-	saveLock sync.Mutex
 
 	ID             string
 	Displayname    string
@@ -121,8 +116,6 @@ func (puppet *Puppet) Update() {
 }
 
 func (puppet *Puppet) UpdateWithError() error {
-	puppet.saveLock.Lock()
-	defer puppet.saveLock.Unlock()
 	result, err := puppet.db.Exec("UPDATE puppet SET displayname=$1, name_overridden=$2, avatar_hash=$3, avatar_url=$4, contact_info_set=$5 WHERE id=$6",
 		puppet.Displayname, puppet.NameOverridden, puppet.avatarHashSlice(), puppet.AvatarURL.String(), puppet.ContactInfoSet, puppet.ID)
 	if err != nil {

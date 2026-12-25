@@ -121,13 +121,23 @@ func (portal *Portal) reID(newGUID string) bool {
 	defer portal.reIDLock.Unlock()
 	outcome := portal.reIDLocked(newGUID, false)
 	if outcome == reIDNeedsPause {
-		outcome = portal.pausedReID(newGUID)
+		portal.pauseLoop(true)
+		// Something may have claimed newGUID in between, so decide again.
+		outcome = portal.reIDLocked(newGUID, true)
+		portal.resumeLoop()
 	}
 	switch outcome {
 	case reIDRetired:
 		portal.cleanupRetiredRoom()
 		return false
 	case reIDMoved:
+		if len(portal.MXID) > 0 {
+			// Sync may rename the room in the background (applyMeta), which
+			// holds roomCreateLock while it writes the name (#42).
+			portal.roomCreateLock.Lock()
+			portal.UpdateBridgeInfo()
+			portal.roomCreateLock.Unlock()
+		}
 		portal.log.Debugln("Chat ID changed successfully")
 		return true
 	case reIDUnchanged:
@@ -136,39 +146,6 @@ func (portal *Portal) reID(newGUID string) bool {
 		return false
 	}
 	return false
-}
-
-// pausedReID moves the portal with its loop and backfill parked, and with
-// roomCreateLock held so a background rename or avatar update (applyMeta) sees
-// one identity from start to end, and the bridge info sent here has its result
-// (#42, #72).
-func (portal *Portal) pausedReID(newGUID string) reIDOutcome {
-	portal.pauseForReID()
-	defer portal.roomCreateLock.Unlock()
-	// Something may have claimed newGUID in between, so decide again.
-	outcome := portal.reIDLocked(newGUID, true)
-	portal.resumeLoop()
-	if outcome == reIDMoved && len(portal.MXID) > 0 {
-		portal.UpdateBridgeInfo()
-	}
-	return outcome
-}
-
-// pauseForReID takes roomCreateLock and pauses the loop, without holding one
-// while it waits for the other. The loop and backfill keep running while a
-// rename waits for the homeserver, and a rename, which Stop waits for, never
-// waits for a backfill. It also can't deadlock with CreateMatrixRoom, which
-// takes backfillLock while holding roomCreateLock.
-func (portal *Portal) pauseForReID() {
-	for {
-		portal.pauseLoop(true)
-		if portal.roomCreateLock.TryLock() {
-			return
-		}
-		portal.resumeLoop()
-		portal.roomCreateLock.Lock()
-		portal.roomCreateLock.Unlock() //nolint:staticcheck // only waits for the holder to finish
-	}
 }
 
 // reIDLocked is the part of reID that runs under br.portalsLock. It only
@@ -529,10 +506,7 @@ type Portal struct {
 
 	filtered       *filteredDM
 	roomCreateLock sync.Mutex
-	// reIDLock serializes reID calls. Take it before any other portal lock,
-	// and take the others in this order: roomCreateLock, backfillLock,
-	// br.portalsLock. pauseForReID only tries roomCreateLock, so it may hold
-	// backfillLock already.
+	// reIDLock serializes reID calls. Take it before any other portal lock.
 	reIDLock         sync.Mutex
 	messageDedup     map[string]SentMessage
 	messageDedupLock sync.Mutex

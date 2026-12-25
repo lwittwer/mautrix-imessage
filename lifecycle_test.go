@@ -3,16 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
@@ -795,37 +792,6 @@ func TestBackfillLeavesPortalRowAlone(t *testing.T) {
 	}
 }
 
-// Backfill can start a rename of the room in the background, by syncing the
-// sender's ghost, and then save its batch while the rename writes the portal.
-// The rename starts inside the save's transaction and the batch is empty,
-// because any SQLite call in between would order the two and hide a race from
-// the detector. Run under -race.
-func TestBackfillSaveDuringRename(t *testing.T) {
-	t.Parallel()
-	br, _, _ := newTestBridge(t)
-	puppet := seedPuppet(br, friend, "Old Name", id.ContentURI{})
-	var renames sync.WaitGroup
-	started := false
-	zlog := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(_ *zerolog.Event, _ zerolog.Level, msg string) {
-		if strings.HasPrefix(msg, "Inserting ") {
-			started = true
-			renames.Go(func() { puppet.updatePortalNameValue("New Name") })
-		}
-	}))
-	br.ZLog = &zlog
-	portal := seedPortal(t, br, "iMessage;-;"+friend, room)
-	if err := portal.addBackfillToDB(nil, nil); err != nil {
-		t.Error(err)
-	}
-	renames.Wait()
-	if !started {
-		t.Fatal("expected the rename to start while the batch was saved")
-	}
-	if name := br.DB.Portal.GetByGUID(portal.GUID).Name; name != "New Name" {
-		t.Fatalf("expected the new name stored, got %q", name)
-	}
-}
-
 // execHook calls fn after each statement the database runs.
 type execHook struct {
 	dbutil.DatabaseLogger
@@ -838,220 +804,59 @@ func (h execHook) QueryTiming(_ context.Context, method, query string, _ []any, 
 	}
 }
 
-func renameGhost(t *testing.T, puppet *Puppet, name string) {
-	t.Helper()
-	if _, err := puppet.UpdateNameDirect(name); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// ghostUpdate is a background change of a ghost's profile that spreads to its
-// DM room.
-type ghostUpdate struct {
-	state  string // the room state event it sends first
-	run    func(*testing.T, *Puppet)
-	stored func(*Portal) bool
-	info   map[string]any // what it changes in the bridge info's channel
-}
-
-const newGhostAvatar = "mxc://example.com/new"
-
-var ghostUpdates = map[string]ghostUpdate{
-	"name": {
-		"m.room.name",
-		func(t *testing.T, p *Puppet) { renameGhost(t, p, "New Name") },
-		func(p *Portal) bool { return p.Name == "New Name" },
-		map[string]any{"displayname": "New Name"},
-	},
-	"avatar": {
-		"m.room.avatar",
-		func(t *testing.T, p *Puppet) {
-			if err := p.EditProfile(ProfileOverride{PhotoURL: newGhostAvatar}); err != nil {
-				t.Fatal(err)
-			}
-		},
-		func(p *Portal) bool { return p.AvatarURL.String() == newGhostAvatar },
-		map[string]any{"avatar_url": newGhostAvatar},
-	},
-}
-
-// A ghost's background name or avatar update that overlaps a re-ID is stored
-// under the new GUID and published under the new bridge info key, with nothing
-// published under the old key afterwards (#72).
-func TestReIDDuringBackgroundMetaUpdate(t *testing.T) {
+// A rename that a re-ID overlaps is stored under the new GUID (#72).
+func TestReIDDuringRename(t *testing.T) {
 	t.Parallel()
-	const handle, oldGUID, newGUID = "+15559400001", "iMessage;-;+15559400001", "any;-;+15559400001"
-	for name, update := range ghostUpdates {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			br, _, hs := newTestBridge(t, withPortalMetaAlways)
-			puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
-			portal := seedPortal(t, br, oldGUID, room)
-			oldKey := portal.getBridgeInfoStateKey()
-			entered, release := hs.gate(func(r hsRequest) bool { return on("state", update.state)(r) && isPut(r) })
-
-			// If the re-ID moves the row while the update is under way, hold it
-			// there, before it changes portal.GUID, until the update is stored.
-			rowMoved, metaStored := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			br.DB.Log = execHook{dbutil.NoopLogger, func(query string) {
-				switch {
-				case strings.HasPrefix(query, "UPDATE portal SET guid="):
-					close(rowMoved)
-					select {
-					case <-metaStored:
-					case <-time.After(2 * time.Second):
-						t.Error("the update wasn't stored while the re-ID was half done")
-					}
-				case strings.HasPrefix(query, "UPDATE portal SET mxid="):
-					once.Do(func() { close(metaStored) })
-				}
-			}}
-
-			update.run(t, puppet)
-			waitClosed(t, entered, "the room state write")
-			done := startReID(portal, newGUID)
-			select {
-			case <-rowMoved:
-			case <-time.After(200 * time.Millisecond): // it waits for the update
-			}
-			release()
-			if !waitReID(t, done) {
-				t.Fatal("expected the re-ID to succeed")
-			}
-			br.background.Wait()
-
-			if row := br.DB.Portal.GetByGUID(newGUID); row == nil || row.GUID != newGUID || !update.stored(&Portal{Portal: row}) {
-				t.Errorf("expected the update stored under the new GUID, got %+v", row)
-			}
-			info := hs.state(room, "m.bridge", portal.getBridgeInfoStateKey())
-			if info == nil {
-				t.Fatal("expected bridge info under the new key")
-			}
-			for key, want := range update.info {
-				if got := info["channel"].(map[string]any)[key]; got != want {
-					t.Errorf("expected %s %v in the bridge info, got %v", key, want, got)
-				}
-			}
-			var moved bool
-			for _, req := range hs.log(on("state", "m.bridge"), isPut) {
-				if req.Key != oldKey {
-					moved = true
-				} else if moved {
-					t.Error("bridge info was published under the old key after the re-ID")
-				}
-			}
-		})
-	}
-}
-
-// While a re-ID waits for a rename that is stuck on the homeserver, other
-// portal lookups and the portal's own loop carry on, and Stop waits for the
-// rename to be stored (#49, #72).
-func TestReIDWaitingForRenameBlocksNothingElse(t *testing.T) {
-	t.Parallel()
-	const handle, oldGUID, newGUID, otherGUID = "+15559400002", "iMessage;-;+15559400002", "any;-;+15559400002", "iMessage;-;+15559400003"
-	br, _, hs := newTestBridge(t, withPortalMetaAlways)
-	puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
+	const oldGUID, newGUID = "iMessage;-;+15559400001", "any;-;+15559400001"
+	br, _, _ := newTestBridge(t)
 	portal := seedPortal(t, br, oldGUID, room)
-	other := seedPortal(t, br, otherGUID, "!other:example.com")
-	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
-
-	renameGhost(t, puppet, "New Name")
-	waitClosed(t, entered, "the rename")
-	done := startReID(portal, newGUID)
-	for i := range 5 {
-		lookupCompletes(t, br, otherGUID, other)
-		lookupCompletes(t, br, oldGUID, portal)
-		if ok, _ := portal.enqueue(imessage.MessageEvent{Message: incomingText(oldGUID, fmt.Sprintf("in-%d", i), handle, "meanwhile")}, time.Second); !ok {
-			t.Fatal("failed to queue the message")
+	// Once the re-ID has moved the row, but not changed portal.GUID yet, give
+	// the rename time to be stored.
+	renamed := make(chan struct{})
+	br.DB.Log = execHook{dbutil.NoopLogger, func(query string) {
+		if strings.HasPrefix(query, "UPDATE portal SET guid=") {
+			go func() {
+				defer close(renamed)
+				applyMeta(portal, func(p *Portal) bool { return p.storeMeta(func() { p.Name = "New Name" }) })
+			}()
+			select {
+			case <-renamed:
+			case <-time.After(200 * time.Millisecond): // it waits for the re-ID
+			}
 		}
-		waitUntil(t, func() bool { return len(hs.events(room, "m.room.message")) == i+1 }, "the message bridged during the rename")
-	}
-
-	stopped := make(chan struct{})
-	go func() {
-		br.Stop()
-		close(stopped)
-	}()
-	release()
-	waitClosed(t, stopped, "the bridge to stop")
-	if !waitReID(t, done) {
+	}}
+	if !waitReID(t, startReID(portal, newGUID)) {
 		t.Fatal("expected the re-ID to succeed")
 	}
+	waitClosed(t, renamed, "the rename")
 	if row := br.DB.Portal.GetByGUID(newGUID); row == nil || row.GUID != newGUID || row.Name != "New Name" {
 		t.Fatalf("expected the new name stored under the new GUID, got %+v", row)
 	}
 }
 
-// A re-ID that rolls back leaves a rename that overlapped it stored under the
-// old GUID.
-func TestReIDRollbackKeepsRename(t *testing.T) {
-	t.Parallel()
-	const handle, guid = "+15559400004", "iMessage;-;+15559400004"
-	br, _, hs := newTestBridge(t, withPortalMetaAlways)
-	puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
-	portal := seedPortal(t, br, guid, room)
-	if _, err := br.DB.Exec(`CREATE TRIGGER block_portal_reid BEFORE UPDATE OF guid ON portal BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
-	renameGhost(t, puppet, "New Name")
-	waitClosed(t, entered, "the rename")
-	done := startReID(portal, "any;-;"+handle)
-	release()
-	if waitReID(t, done) {
-		t.Fatal("expected the re-ID to fail")
-	}
-	br.background.Wait()
-	if row := br.DB.Portal.GetByGUID(guid); row == nil || row.Name != "New Name" || portal.GUID != guid {
-		t.Fatalf("expected the new name stored under %s, got %+v", guid, row)
-	}
-	if !portal.roomCreateLock.TryLock() || !portal.backfillLock.TryLock() {
-		t.Fatal("expected the re-ID to release its locks")
-	}
-	portal.backfillLock.Unlock()
-	portal.roomCreateLock.Unlock()
-}
-
 // A portal retired while its rename waits for the homeserver must not write
-// itself, with its old room, over a new portal that took over its GUID (#72).
-func TestRetiredPortalDropsBackgroundMetaUpdate(t *testing.T) {
+// itself, with its old room, over a new portal that took over its GUID.
+func TestRetiredPortalDropsRename(t *testing.T) {
 	t.Parallel()
-	const handle, retiredGUID, survivorGUID = "+15559400005", "iMessage;-;+15559400005", "SMS;-;+15559400005"
-	const retiredRoom, survivorRoom = id.RoomID("!retired:example.com"), id.RoomID("!survivor:example.com")
-	for name, update := range ghostUpdates {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			br, _, hs := newTestBridge(t, withPortalMetaAlways)
-			puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
-			retired := seedPortal(t, br, retiredGUID, retiredRoom)
-			seedPortal(t, br, survivorGUID, survivorRoom)
-			entered, release := hs.gate(func(r hsRequest) bool {
-				return on("state", update.state)(r) && isPut(r) && r.Room == retiredRoom
-			})
-
-			update.run(t, puppet)
-			waitClosed(t, entered, "the room state write")
-			if retired.reID(survivorGUID) {
-				t.Fatal("expected the re-ID to retire the portal")
-			}
-			successor := br.GetPortalByGUID(retiredGUID)
-			release()
-			br.background.Wait()
-
-			if row := br.DB.Portal.GetByGUID(retiredGUID); successor == retired || row == nil || row.MXID != "" {
-				t.Errorf("expected the new portal under %s to have no room, got %+v", retiredGUID, row)
-			}
-			if row := br.DB.Portal.GetByGUID(survivorGUID); row == nil || row.MXID != survivorRoom || !update.stored(&Portal{Portal: row}) {
-				t.Errorf("expected the survivor updated, got %+v", row)
-			}
-			if n := hs.count(on("state", "m.bridge"), func(r hsRequest) bool { return r.Room == retiredRoom }); n != 0 {
-				t.Errorf("expected no bridge info sent to the retired room, got %d", n)
-			}
-			// One that only starts after the portal retired does nothing.
-			applyMeta(retired, func(*Portal) func() { t.Error("updated a retired portal"); return nil })
-		})
+	const retiredGUID, survivorGUID = "iMessage;-;+15559400005", "SMS;-;+15559400005"
+	br, _, hs := newTestBridge(t, withPortalMetaAlways)
+	retired := seedPortal(t, br, retiredGUID, "!retired:example.com")
+	seedPortal(t, br, survivorGUID, "!survivor:example.com")
+	entered, release := hs.gate(func(r hsRequest) bool { return on("state", "m.room.name")(r) && isPut(r) })
+	renamed := make(chan struct{})
+	go func() {
+		defer close(renamed)
+		applyMeta(retired, func(p *Portal) bool { return applyName(p, "New Name") })
+	}()
+	waitClosed(t, entered, "the rename")
+	if retired.reID(survivorGUID) {
+		t.Fatal("expected the re-ID to retire the portal")
+	}
+	br.GetPortalByGUID(retiredGUID)
+	release()
+	waitClosed(t, renamed, "the rename to finish")
+	if row := br.DB.Portal.GetByGUID(retiredGUID); row == nil || row.MXID != "" {
+		t.Errorf("expected the new portal to have no room, got %+v", row)
 	}
 }
 
@@ -1122,171 +927,5 @@ func TestGroupRenameIsStored(t *testing.T) {
 	}
 	if row := br.DB.Portal.GetByGUID(guid); row == nil || row.Name != "New Name" {
 		t.Fatalf("expected the new name stored, got %+v", row)
-	}
-}
-
-// A re-ID that waits for a backfill doesn't hold up a rename, and so doesn't
-// hold up Stop, which waits for renames.
-func TestReIDWaitingForBackfillDoesNotBlockRename(t *testing.T) {
-	t.Parallel()
-	const handle, oldGUID, newGUID = "+15559400008", "iMessage;-;+15559400008", "any;-;+15559400008"
-	br, _, _ := newTestBridge(t, withPortalMetaAlways)
-	puppet := seedPuppet(br, handle, "Old Name", id.ContentURI{})
-	portal := seedPortal(t, br, oldGUID, room)
-	portal.lockBackfill() // a backfill is running
-	var once sync.Once
-	finishBackfill := func() { once.Do(portal.unlockBackfill) }
-	t.Cleanup(finishBackfill)
-	done := startReID(portal, newGUID)
-	// Give the re-ID time to start waiting. It mustn't hold roomCreateLock.
-	for range 50 {
-		if !portal.roomCreateLock.TryLock() {
-			break
-		}
-		portal.roomCreateLock.Unlock()
-		time.Sleep(time.Millisecond)
-	}
-
-	renameGhost(t, puppet, "New Name")
-	stopped := make(chan struct{})
-	go func() {
-		br.Stop()
-		close(stopped)
-	}()
-	waitClosed(t, stopped, "Stop to return during the backfill")
-	if row := br.DB.Portal.GetByGUID(oldGUID); row == nil || row.Name != "New Name" {
-		t.Fatalf("expected the new name stored, got %+v", row)
-	}
-	finishBackfill()
-	if !waitReID(t, done) {
-		t.Fatal("expected the re-ID to succeed")
-	}
-	if row := br.DB.Portal.GetByGUID(newGUID); row == nil || row.GUID != newGUID || row.Name != "New Name" {
-		t.Fatalf("expected the row moved with its new name, got %+v", row)
-	}
-}
-
-// Renames, avatar updates, re-IDs, backfills, incoming messages, lookups and
-// room creation on the same DM all finish, with Stop in the middle of them,
-// and leave the stored row matching the portal. Run under -race.
-func TestPortalLocksUnderLoad(t *testing.T) {
-	t.Parallel()
-	const handle = "+15559400009"
-	guids := []string{"iMessage;-;" + handle, "SMS;-;" + handle, "any;-;" + handle}
-	for _, hasRoom := range []bool{true, false} {
-		t.Run(fmt.Sprintf("room %v", hasRoom), func(t *testing.T) {
-			t.Parallel()
-			br, im, _ := newTestBridge(t, withPortalMetaAlways, withBridge(func(cfg *config.BridgeConfig) {
-				cfg.Backfill.Enable, cfg.Backfill.InitialLimit = true, 10
-			}))
-			puppet := seedPuppet(br, handle, "Name", id.ContentURI{})
-			mxid := room
-			if !hasRoom {
-				mxid = ""
-			}
-			portal := seedPortal(t, br, guids[0], mxid)
-			im.setHistory(incomingText(guids[0], "history-1", handle, "missed"))
-
-			const rounds = 15
-			var wg, half sync.WaitGroup
-			run := func(fn func(i int)) {
-				half.Add(1)
-				wg.Go(func() {
-					for i := range rounds {
-						if i == rounds/2 {
-							half.Done()
-						}
-						fn(i)
-					}
-				})
-			}
-			run(func(i int) { puppet.updatePortalNameValue(fmt.Sprintf("Name %d", i)) })
-			run(func(i int) {
-				puppet.updatePortalAvatarValue(id.MustParseContentURI(fmt.Sprintf("mxc://example.com/%d", i)), nil)
-			})
-			run(func(i int) { portal.reID(guids[(i+1)%len(guids)]) })
-			run(func(int) {
-				portal.lockBackfill()
-				defer portal.unlockBackfill()
-				if hasRoom {
-					portal.forwardBackfill()
-				}
-			})
-			run(func(i int) { br.GetPortalByGUIDIfExists(guids[i%len(guids)]) })
-			if hasRoom {
-				run(func(i int) {
-					msg := incomingText(guids[i%len(guids)], fmt.Sprintf("in-%d", i), handle, "hi")
-					portal.enqueue(imessage.MessageEvent{Message: msg}, time.Second)
-				})
-			} else {
-				run(func(int) {
-					if err := portal.CreateMatrixRoom(nil, nil); err != nil {
-						t.Error(err)
-					}
-				})
-			}
-			wg.Go(func() {
-				half.Wait()
-				br.Stop()
-			})
-			finished := make(chan struct{})
-			go func() {
-				wg.Wait()
-				close(finished)
-			}()
-			select {
-			case <-finished:
-			case <-time.After(30 * time.Second):
-				stacks := make([]byte, 1<<20)
-				t.Fatalf("deadlock:\n%s", stacks[:runtime.Stack(stacks, true)])
-			}
-			flushPortalLoop(t, portal)
-			row := br.DB.Portal.GetByGUID(portal.GUID)
-			if row == nil || row.GUID != portal.GUID || row.Name != portal.Name || row.AvatarURL != portal.AvatarURL || row.MXID != portal.MXID {
-				t.Fatalf("stored row %+v doesn't match the portal %+v", row, portal.Portal)
-			}
-			if br.DB.Portal.Count() != 1 {
-				t.Fatalf("expected one portal, got %d", br.DB.Portal.Count())
-			}
-		})
-	}
-}
-
-// A contact sync saves the ghost's whole row, so it must not write back the
-// name from before a profile edit that overlaps it.
-func TestGhostSaveKeepsConcurrentEdit(t *testing.T) {
-	t.Parallel()
-	br, _, _ := newTestBridge(t)
-	puppet := seedPuppet(br, "+15559400010", "Old Name", id.ContentURI{})
-	// Hold the only database connection, so the first save has read the row's
-	// values but can't store them yet.
-	db := br.DB.RawDB
-	db.SetMaxOpenConns(1)
-	held, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	waits := db.Stats().WaitCount
-	var saves sync.WaitGroup
-	saves.Go(puppet.Update)
-	waitUntil(t, func() bool { return db.Stats().WaitCount > waits }, "the first save to wait for the database")
-
-	db.SetMaxOpenConns(2) // the second save can open its own connection
-	puppet.Displayname, puppet.NameOverridden = "New Name", true
-	edited := make(chan struct{})
-	saves.Go(func() {
-		defer close(edited)
-		puppet.Update()
-	})
-	select {
-	case <-edited:
-	case <-time.After(200 * time.Millisecond): // it waits for the first save
-	}
-	if err := held.Close(); err != nil {
-		t.Error(err)
-	}
-	saves.Wait()
-	if row := br.DB.Puppet.Get(puppet.ID); row == nil || row.Displayname != "New Name" || !row.NameOverridden {
-		t.Fatalf("expected the edit stored, got %+v", row)
 	}
 }

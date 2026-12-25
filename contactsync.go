@@ -62,8 +62,10 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 		// Reconcile DM room metadata even when the puppet itself didn't change.
 		doName, doAvatar := !nameUpdated && name != "", !avatarUpdated && !avatar.IsEmpty()
 		if doName || doAvatar {
-			puppet.updatePortalMeta(func(p *Portal) func() {
-				return applyProfileRepair(p, doName, name, doAvatar, avatar, hash)
+			puppet.updatePortalMeta(func(p *Portal) bool {
+				nameChanged := doName && applyName(p, name)
+				avatarChanged := doAvatar && applyAvatar(p, avatar, hash)
+				return nameChanged || avatarChanged
 			})
 		}
 		if name != "" || !avatar.IsEmpty() {
@@ -72,27 +74,6 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 	}
 	br.ZLog.Debug().Int("matched", len(matched)).Msg("Synced contact profiles for existing puppets")
 	br.syncGroupMemberProfiles(matched, members)
-}
-
-func applyProfileRepair(p *Portal, doName bool, name string, doAvatar bool, avatar id.ContentURI, hash *[32]byte) func() {
-	var setName, setAvatar func()
-	if doName {
-		setName = applyName(p, name)
-	}
-	if doAvatar {
-		setAvatar = applyAvatar(p, avatar, hash)
-	}
-	if setName == nil && setAvatar == nil {
-		return nil
-	}
-	return func() {
-		if setName != nil {
-			setName()
-		}
-		if setAvatar != nil {
-			setAvatar()
-		}
-	}
 }
 
 // syncGroupMemberProfiles rewrites stale per-room member profiles of matched
