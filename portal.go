@@ -519,6 +519,9 @@ type Portal struct {
 	loopPause    chan chan struct{}
 	loopResume   chan struct{}
 	backfillLock sync.Mutex
+	// startupResume is the newest message stored before startup, until the
+	// first backfill has used it. Guarded by backfillLock.
+	startupResume *database.Message
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
