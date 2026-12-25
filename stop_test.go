@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,8 +25,9 @@ func TestStopEndsStartupSync(t *testing.T) {
 	im.setContact("+15550000009", &imessage.Contact{FirstName: "New", LastName: "name"})
 	stopDuringFirstChat(t, br, hs)
 
-	for _, req := range hs.log(on("joined_members")) {
-		if req.Room != hs.log(on("joined_members"))[0].Room {
+	synced := hs.log(on("joined_members"))
+	for _, req := range synced {
+		if req.Room != synced[0].Room {
 			t.Errorf("synced %s after Stop", req.Room)
 		}
 	}
@@ -71,46 +73,27 @@ func stopDuringFirstChat(t *testing.T, br *IMBridge, hs *fakeHS) {
 	waitClosed(t, stopped, "Stop to return")
 }
 
-// Stop cancels attachment downloads, so a backfill that it interrupts sends
-// nothing rather than failed attachments, and the next start sends it whole.
-func TestStopDuringBackfillSendsNothing(t *testing.T) {
-	t.Parallel()
-	r := newTapbackRoom(t)
-	fetched := r.text("text-1", time.Minute)
-	fetched.Attachments = []imessage.Attachment{&imessage.FailedDownload{FileName: "photo.jpg", Err: "context canceled"}}
-	r.im.setHistory(fetched)
-	r.br.Stop()
-	r.portal.forwardBackfill()
-	if messages, _ := bridgedMessages(r.hs); len(messages) != 0 {
-		t.Errorf("sent %q while stopping", messages)
-	}
-	if r.br.DB.Message.GetLastByGUID(r.portal.GUID, "text-1") != nil {
-		t.Error("stored a message that wasn't sent")
-	}
-}
-
-// A stop during the fetch also leaves tapbacks and their removals, and the
-// record of which ones to retry, for the next start.
-func TestStopDuringBackfillSkipsTapbacks(t *testing.T) {
+// Stop cancels attachment downloads, so a backfill whose fetch it interrupts
+// sends and stores nothing.
+func TestStopDuringBackfillFetchSendsNothing(t *testing.T) {
 	t.Parallel()
 	r := newTapbackRoom(t)
 	r.target("target-2")
 	r.backfill(r.tapback("love-1", "target-1", 10*time.Second, imessage.TapbackLove, false))
-	if len(r.reactions()) != 1 {
-		t.Fatalf("expected one reaction before Stop, got %v", r.reactions())
-	}
 	photo := &imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)}
 	text := r.text("text-1", 40*time.Second)
-	text.Attachments = []imessage.Attachment{photo}
+	text.Attachments = []imessage.Attachment{photo, &imessage.FailedDownload{FileName: "photo.jpg", Err: "context canceled"}}
 	r.br.Stop()
-	for _, batch := range [][]imessage.Message{
-		{r.tapback("like-2", "target-2", 30*time.Second, imessage.TapbackLike, false)},
-		{r.tapback("remove-1", "target-1", 20*time.Second, imessage.TapbackLove, true), text},
-	} {
-		r.backfill(batch...)
+	r.backfill(
+		r.tapback("remove-1", "target-1", 20*time.Second, imessage.TapbackLove, true),
+		r.tapback("like-2", "target-2", 30*time.Second, imessage.TapbackLike, false),
+		text,
+	)
+	if messages, _ := bridgedMessages(r.hs); len(messages) != 0 {
+		t.Errorf("sent %q while stopping", messages)
 	}
-	if got := r.reactions(); len(got) != 1 {
-		t.Errorf("sent reactions while stopping: %v", got)
+	if got := r.reactions(); !slices.Equal(got, []string{love}) {
+		t.Errorf("room has reactions %v, want only the one from before Stop", got)
 	}
 	if got := r.redactions(); len(got) != 0 {
 		t.Errorf("redacted %v while stopping", got)
@@ -123,18 +106,27 @@ func TestStopDuringBackfillSkipsTapbacks(t *testing.T) {
 	}
 }
 
-// A stop while the fetched messages are being converted sends none of them.
+// A stop during the first text's conversion skips the other texts and sends
+// nothing, also if there are no others.
 func TestStopWhileConvertingBackfillSendsNothing(t *testing.T) {
 	t.Parallel()
-	r := newTapbackRoom(t)
-	first := r.text("text-1", time.Minute)
-	first.Attachments = []imessage.Attachment{
-		&imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)},
-	}
-	r.hs.afterOnce(on("upload"), func(hsRequest) { r.br.Stop() })
-	r.backfill(first, r.text("text-2", 2*time.Minute))
-	waitClosed(t, r.br.stop, "the photo's upload to stop the bridge")
-	if messages, _ := bridgedMessages(r.hs); len(messages) != 0 {
-		t.Errorf("sent %q while stopping", messages)
+	for _, guids := range [][]string{{"text-1"}, {"text-1", "text-2"}} {
+		r := newTapbackRoom(t)
+		var batch []imessage.Message
+		for i, guid := range guids {
+			text := r.text(guid, time.Duration(i+1)*time.Minute)
+			text.Attachments = []imessage.Attachment{
+				&imessage.LocalFile{FileName: "photo.png", MimeType: "image/png", Path: writeTemp(t, "photo.png", minimalPNG)},
+			}
+			batch = append(batch, text)
+		}
+		r.hs.afterOnce(on("upload"), func(hsRequest) { r.br.Stop() })
+		r.backfill(batch...)
+		if n := r.hs.count(on("upload")); n != 1 {
+			t.Errorf("%d texts: uploaded %d photos, want only the first", len(guids), n)
+		}
+		if messages, _ := bridgedMessages(r.hs); len(messages) != 0 {
+			t.Errorf("%d texts: sent %q while stopping", len(guids), messages)
+		}
 	}
 }

@@ -27,15 +27,6 @@ func (f *fakeBB) stopOnDownload(bb *blueBubbles, guid string) {
 	})
 }
 
-// attachmentRequests returns the paths of the attachment requests, in order.
-func (f *fakeBB) attachmentRequests() []string {
-	var paths []string
-	for _, req := range f.log(http.MethodGet, "/api/v1/attachment/") {
-		paths = append(paths, req.Path)
-	}
-	return paths
-}
-
 // Stopping during a history download ends the whole batch: nothing more is
 // requested and the files that were already downloaded are removed.
 func TestStopDuringHistoryDownload(t *testing.T) {
@@ -67,7 +58,11 @@ func TestStopDuringHistoryDownload(t *testing.T) {
 		"/api/v1/attachment/b1", "/api/v1/attachment/b1/download",
 		"/api/v1/attachment/b2", "/api/v1/attachment/b2/download",
 	}
-	if got := f.attachmentRequests(); !slices.Equal(got, want) {
+	var got []string
+	for _, req := range f.log(http.MethodGet, "/api/v1/attachment/") {
+		got = append(got, req.Path)
+	}
+	if !slices.Equal(got, want) {
 		t.Errorf("requested %q, want %q", got, want)
 	}
 	if left, err := os.ReadDir(tmpDir); err != nil || len(left) != 0 {

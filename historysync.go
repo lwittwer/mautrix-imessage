@@ -374,9 +374,8 @@ func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event
 	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 	for _, msg := range messages {
-		// Don't hold up Stop. The next start bridges the whole batch.
 		if portal.bridge.stopping() {
-			return nil, nil, nil, false, errors.New("bridge is stopping")
+			break // sendBackfill discards the batch
 		}
 		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
@@ -746,6 +745,9 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	}
 
 	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
+	if portal.bridge.stopping() {
+		return
+	}
 	if err != nil {
 		portal.log.Errorfln("Failed to convert messages for backfill: %v", err)
 		return
