@@ -203,6 +203,9 @@ type Attachment struct {
 	Height            int64  `json:"height,omitempty"`
 	Width             int64  `json:"width,omitempty"`
 	totalBytesMissing bool
+	// onlyIfOnMac fails the download at once if the file isn't on the Mac's
+	// disk, instead of waiting for BlueBubbles to get it from iCloud.
+	onlyIfOnMac bool
 }
 
 func (a *Attachment) UnmarshalJSON(data []byte) error {

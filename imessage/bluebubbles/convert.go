@@ -389,10 +389,18 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 // downloadAttachmentData downloads attachment guid to a temp file. info, when
 // known, supplies its file name and MIME type.
 func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
+	// By default BlueBubbles (1.9.10+, with the Private API) asks iCloud for a
+	// file that isn't on disk and waits up to 10 minutes for it. force=false
+	// makes it answer at once; versions before 1.9.2 ignore the parameter.
+	var query map[string]string
+	if metadata != nil && metadata.onlyIfOnMac {
+		query = map[string]string{"force": "false"}
+	}
 	// The download skips bbRequestLock: a large file mustn't hold up sends.
 	resp, err := bb.open(apiRequest{
 		method:   http.MethodGet,
 		path:     "/api/v1/attachment/" + guid + "/download",
+		query:    query,
 		client:   clientMedia,
 		unlocked: true,
 		quiet:    true,

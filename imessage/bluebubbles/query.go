@@ -175,6 +175,13 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
 		msg = bb.preferQueriedChat(msg, Chat{GUID: chatID})
+		if time.Since(time.UnixMilli(msg.DateCreated)) > 24*time.Hour {
+			// Each wait would hold up the whole backfill, and unlike a new
+			// message's files, these are no longer about to arrive.
+			for i := range msg.Attachments {
+				msg.Attachments[i].onlyIfOnMac = true
+			}
+		}
 		converted, err := bb.convertMessage(msg, asNew)
 		if errors.Is(err, errNotBridged) {
 			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")
