@@ -170,6 +170,13 @@ func TestCatchUpGivesUpOnFailingChat(t *testing.T) {
 		t.Fatalf("expected %d tries, got %d", catchUpMaxTries, n)
 	}
 
+	// Nothing is left to run: no request and, after many times the retry
+	// delay, no retry.
+	time.Sleep(100 * time.Millisecond)
+	if n := f.count("POST", "/api/v1/chat/query"); n != catchUpMaxTries || !bb.takeMissedSince().IsZero() {
+		t.Fatalf("expected the catch-ups to stop after %d, got %d", catchUpMaxTries, n)
+	}
+
 	before := f.count("POST", "/api/v1/message/query")
 	queried := make(chan struct{}, 16)
 	list := f.route("POST", "/api/v1/message/query")
@@ -393,4 +400,64 @@ func TestCatchUpSkipsReplacedRename(t *testing.T) {
 	if n, err := bb.catchUpChat(Chat{GUID: dm}, now.Add(-time.Minute), now.Add(-time.Hour)); err != nil || n != 0 {
 		t.Fatalf("expected nothing replayed, got %d, %v", n, err)
 	}
+}
+
+// Live messages that keep overflowing the buffer can't make catch-ups run
+// back to back, and they stop once the messages do. After a catch-up, only
+// live events that fill the other half of the buffer start another.
+func TestCatchUpsStopAfterOverload(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	s := newLiveServer(t, f)
+	fb, ok := s.bb.bridge.(*fakeBridge)
+	if !ok {
+		t.Fatal("not a fake bridge")
+	}
+	const live = 2000
+	delivered := make(chan struct{})
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		seen := make(map[string]bool)
+		for {
+			select {
+			case evt := <-s.bb.events:
+				msg, ok := evt.(imessage.MessageEvent)
+				if !ok || seen[msg.Message.Header().GUID] {
+					continue
+				}
+				guid := msg.Message.Header().GUID
+				seen[guid] = true
+				fb.mu.Lock()
+				fb.messagesSince = map[string][]string{dm: append(fb.messagesSince[dm], guid)}
+				fb.mu.Unlock()
+				if len(seen) == live {
+					close(delivered)
+				}
+				time.Sleep(200 * time.Microsecond)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	start := time.Now().UnixMilli()
+	for i := range live {
+		s.live(t, Message{GUID: fmt.Sprintf("live-%d", i), DateCreated: start + int64(i), Text: "live"})
+	}
+	waitFor(t, delivered, "every live message")
+	// Wait until no catch-up started for several polls.
+	passes, quiet := 0, 0
+	for deadline := time.Now().Add(10 * time.Second); quiet < 5; quiet++ {
+		if time.Now().After(deadline) {
+			t.Fatalf("catch-ups went on after the messages stopped, %d so far", passes)
+		}
+		time.Sleep(catchUpRoomPoll)
+		if n := f.count("POST", "/api/v1/chat/query"); n != passes {
+			passes, quiet = n, 0
+		}
+	}
+	if limit := live/(cap(s.bb.events)/2) + 1; passes == 0 || passes > limit {
+		t.Fatalf("expected 1 to %d catch-ups, got %d", limit, passes)
+	}
+	t.Logf("%d catch-ups for %d messages", passes, live)
 }
