@@ -19,6 +19,7 @@ package database
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 
 	log "maunium.net/go/maulogger/v2"
 
@@ -94,29 +95,39 @@ func (tapback *Tapback) Scan(row dbutil.Scannable) *Tapback {
 }
 
 func (tapback *Tapback) Insert(txn dbutil.Execable) {
+	if err := tapback.InsertExec(txn); err != nil {
+		tapback.log.Warnln(err)
+	}
+}
+
+func (tapback *Tapback) InsertExec(txn dbutil.Execable) error {
 	if txn == nil {
 		txn = tapback.db
 	}
 	_, err := txn.Exec("INSERT INTO tapback (portal_guid, guid, message_guid, message_part, sender_guid, handle_guid, type, emoji, mxid) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
 		tapback.PortalGUID, tapback.GUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, tapback.HandleGUID, tapback.Type, tapback.Emoji, tapback.MXID)
 	if err != nil {
-		tapback.log.Warnfln("Failed to insert tapback %s/%s.%d/%s: %v", tapback.PortalGUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, err)
+		return fmt.Errorf("failed to insert tapback %s/%s.%d/%s: %w", tapback.PortalGUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, err)
 	}
+	return nil
 }
 
 func (tapback *Tapback) Update() {
-	tapback.UpdateExec(tapback.db)
+	if err := tapback.UpdateExec(tapback.db); err != nil {
+		tapback.log.Warnln(err)
+	}
 }
 
-func (tapback *Tapback) UpdateExec(txn dbutil.Execable) {
+func (tapback *Tapback) UpdateExec(txn dbutil.Execable) error {
 	if txn == nil {
 		txn = tapback.db
 	}
 	_, err := txn.Exec("UPDATE tapback SET guid=$5, type=$6, emoji=$7, mxid=$8 WHERE portal_guid=$1 AND message_guid=$2 AND message_part=$3 AND sender_guid=$4",
 		tapback.PortalGUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, tapback.GUID, tapback.Type, tapback.Emoji, tapback.MXID)
 	if err != nil {
-		tapback.log.Warnfln("Failed to update tapback %s/%s.%d/%s: %v", tapback.PortalGUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, err)
+		return fmt.Errorf("failed to update tapback %s/%s.%d/%s: %w", tapback.PortalGUID, tapback.MessageGUID, tapback.MessagePart, tapback.SenderGUID, err)
 	}
+	return nil
 }
 
 func (tapback *Tapback) Delete() {

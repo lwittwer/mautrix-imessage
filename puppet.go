@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/gabriel-vasile/mimetype"
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge"
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
@@ -170,36 +172,45 @@ func (puppet *Puppet) UpdateName(contact *imessage.Contact) bool {
 		// Don't update displayname if there's no contact list name available
 		return false
 	}
-	return puppet.UpdateNameDirect(contact.Name())
+	updated, err := puppet.UpdateNameDirect(contact.Name())
+	if err != nil {
+		puppet.log.Warnln(err)
+	}
+	return updated
 }
 
-func (puppet *Puppet) UpdateNameDirect(name string) bool {
+// UpdateNameDirect sets the ghost's name, or its handle if name is empty, and
+// returns whether it changed. The caller saves the puppet.
+func (puppet *Puppet) UpdateNameDirect(name string) (bool, error) {
 	if len(name) == 0 {
 		// TODO format if phone numbers
 		name = puppet.ID
 	}
 	newName := puppet.bridge.Config.Bridge.FormatDisplayname(name)
-	if puppet.Displayname != newName {
-		err := puppet.Intent.SetDisplayName(newName)
-		if err != nil {
-			puppet.log.Warnln("Failed to set display name:", err)
-			return false
-		}
-		puppet.Displayname = newName
-		puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(newName) })
-		return true
+	if puppet.Displayname == newName {
+		return false, nil
 	}
-	return false
+	err := puppet.setFormattedName(newName)
+	return err == nil, err
+}
+
+func (puppet *Puppet) setFormattedName(name string) error {
+	if err := puppet.Intent.SetDisplayName(name); err != nil {
+		return fmt.Errorf("failed to set display name: %w", err)
+	}
+	puppet.Displayname = name
+	puppet.bridge.goBackground(func() { puppet.updatePortalNameValue(name) })
+	return nil
 }
 
 func (puppet *Puppet) UpdateAvatar(contact *imessage.Contact) bool {
 	if contact == nil {
 		return false
 	}
-	return puppet.UpdateAvatarFromBytes(contact.Avatar)
+	return puppet.UpdateAvatarFromBytes(context.Background(), contact.Avatar)
 }
 
-func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
+func (puppet *Puppet) UpdateAvatarFromBytes(ctx context.Context, avatar []byte) bool {
 	if len(avatar) == 0 {
 		return false
 	}
@@ -207,19 +218,19 @@ func (puppet *Puppet) UpdateAvatarFromBytes(avatar []byte) bool {
 	if puppet.AvatarHash == nil || *puppet.AvatarHash != avatarHash {
 		puppet.AvatarHash = &avatarHash
 		mimeTypeData := mimetype.Detect(avatar)
-		resp, err := puppet.Intent.UploadBytesWithName(avatar, mimeTypeData.String(), "avatar"+mimeTypeData.Extension())
+		resp, err := uploadAvatar(ctx, puppet.Intent, avatar, mimeTypeData.String(), "avatar"+mimeTypeData.Extension())
 		if err != nil {
 			puppet.AvatarHash = nil
 			puppet.log.Warnln("Failed to upload avatar:", err)
 			return false
 		}
-		return puppet.UpdateAvatarFromMXC(resp.ContentURI)
+		return puppet.UpdateAvatarFromMXC(ctx, resp.ContentURI)
 	}
 	return false
 }
 
-func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
-	err := puppet.Intent.SetAvatarURL(mxc)
+func (puppet *Puppet) UpdateAvatarFromMXC(ctx context.Context, mxc id.ContentURI) bool {
+	err := setAvatarURL(ctx, puppet.Intent, mxc)
 	if err != nil {
 		puppet.AvatarHash = nil
 		puppet.log.Warnln("Failed to set avatar:", err)
@@ -229,6 +240,63 @@ func (puppet *Puppet) UpdateAvatarFromMXC(mxc id.ContentURI) bool {
 	avatarHash := copyAvatarHash(puppet.AvatarHash)
 	puppet.bridge.goBackground(func() { puppet.updatePortalAvatarValue(mxc, avatarHash) })
 	return true
+}
+
+// avatarMaxAttempts turns off retries for a cancellable context: mautrix sleeps
+// between attempts without checking the context, which would hold up Stop. 0
+// keeps the client's default.
+func avatarMaxAttempts(ctx context.Context) int {
+	if ctx.Done() != nil {
+		return 1
+	}
+	return 0
+}
+
+// uploadAvatar is intent.UploadBytesWithName, and setAvatarURL is
+// intent.SetAvatarURL, with a context so Stop can cancel them: this mautrix
+// version's methods take none.
+func uploadAvatar(ctx context.Context, intent *appservice.IntentAPI, data []byte, contentType, fileName string) (*mautrix.RespMediaUpload, error) {
+	var resp mautrix.RespMediaUpload
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{
+		Method:       http.MethodPost,
+		URL:          intent.BuildURLWithQuery(mautrix.MediaURLPath{"v3", "upload"}, map[string]string{"filename": fileName}),
+		Headers:      http.Header{"Content-Type": {contentType}},
+		RequestBytes: data,
+		ResponseJSON: &resp,
+		Context:      ctx,
+		MaxAttempts:  avatarMaxAttempts(ctx),
+	})
+	return &resp, err
+}
+
+func setAvatarURL(ctx context.Context, intent *appservice.IntentAPI, mxc id.ContentURI) error {
+	if err := intent.EnsureRegistered(); err != nil {
+		return err
+	}
+	urlPath := intent.BuildClientURL("v3", "profile", intent.UserID, "avatar_url")
+	var current struct {
+		AvatarURL id.ContentURI `json:"avatar_url"`
+	}
+	_, err := intent.MakeFullRequest(mautrix.FullRequest{
+		Method:       http.MethodGet,
+		URL:          urlPath,
+		ResponseJSON: &current,
+		Context:      ctx,
+		MaxAttempts:  avatarMaxAttempts(ctx),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to check current avatar URL: %w", err)
+	} else if current.AvatarURL == mxc {
+		return nil
+	}
+	_, err = intent.MakeFullRequest(mautrix.FullRequest{
+		Method:      http.MethodPut,
+		URL:         urlPath,
+		RequestJSON: map[string]string{"avatar_url": mxc.String()},
+		Context:     ctx,
+		MaxAttempts: avatarMaxAttempts(ctx),
+	})
+	return err
 }
 
 func copyAvatarHash(hash *[32]byte) *[32]byte {
@@ -305,6 +373,11 @@ func (puppet *Puppet) updatePortalNameValue(displayname string) {
 }
 
 func (puppet *Puppet) Sync() {
+	puppet.SyncWithContact(puppet.fetchContact())
+}
+
+// fetchContact registers the ghost and returns its contact, or nil.
+func (puppet *Puppet) fetchContact() *imessage.Contact {
 	err := puppet.Intent.EnsureRegistered()
 	if err != nil {
 		puppet.log.Errorln("Failed to ensure registered:", err)
@@ -314,8 +387,7 @@ func (puppet *Puppet) Sync() {
 	if err != nil {
 		puppet.log.Errorln("Failed to get contact info:", err)
 	}
-
-	puppet.SyncWithContact(contact)
+	return contact
 }
 
 var avatarDownloadClient = http.Client{
@@ -342,7 +414,7 @@ func (puppet *Puppet) backgroundAvatarUpdate(url string) {
 		puppet.log.Warnfln("Failed to read override avatar from %s: %v", url, err)
 		return
 	}
-	puppet.UpdateAvatarFromBytes(body)
+	puppet.UpdateAvatarFromBytes(ctx, body)
 }
 
 func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
@@ -351,16 +423,68 @@ func (puppet *Puppet) syncAvatarWithRawURL(rawURL string) {
 		puppet.bridge.goBackground(func() { puppet.backgroundAvatarUpdate(rawURL) })
 		return
 	}
-	puppet.UpdateAvatarFromMXC(mxc)
+	puppet.UpdateAvatarFromMXC(context.Background(), mxc)
 }
 
+// SyncWithProfileOverride applies a client's profile hint. Contact names can
+// replace the name later, and it doesn't replace one set by EditProfile.
 func (puppet *Puppet) SyncWithProfileOverride(override ProfileOverride) {
-	if len(override.Displayname) > 0 {
-		puppet.UpdateNameDirect(override.Displayname)
+	if len(override.Displayname) > 0 && !puppet.NameOverridden {
+		updated, err := puppet.UpdateNameDirect(override.Displayname)
+		if err != nil {
+			puppet.log.Warnln(err)
+		} else if updated {
+			puppet.Update()
+		}
 	}
 	if len(override.PhotoURL) > 0 {
 		puppet.syncAvatarWithRawURL(override.PhotoURL)
 	}
+}
+
+func (puppet *Puppet) saveProfileName(name string, overridden bool) error {
+	// After a failed save and restart, the stored name can be stale. Let
+	// the intent check Matrix and skip the PUT if the name already matches.
+	if err := puppet.setFormattedName(puppet.bridge.Config.Bridge.FormatDisplayname(name)); err != nil {
+		return err
+	}
+	// Keep the name Matrix accepted in memory. Always retry the write even
+	// when the name is unchanged after a previous database failure.
+	puppet.NameOverridden = overridden
+	if err := puppet.UpdateWithError(); err != nil {
+		return fmt.Errorf("failed to save ghost name: %w", err)
+	}
+	return nil
+}
+
+// EditProfile applies an explicit profile edit. The name is kept until
+// ResetProfile.
+func (puppet *Puppet) EditProfile(override ProfileOverride) error {
+	if len(override.Displayname) > 0 {
+		// Save before the avatar download starts changing fields in the background.
+		if err := puppet.saveProfileName(override.Displayname, true); err != nil {
+			return err
+		}
+	}
+	if len(override.PhotoURL) > 0 {
+		puppet.syncAvatarWithRawURL(override.PhotoURL)
+	}
+	return nil
+}
+
+// ResetProfile goes back to the contact's name and avatar, or to the handle if
+// there's no contact name. If Matrix rejects the change, the edited name is kept.
+func (puppet *Puppet) ResetProfile() error {
+	contact := puppet.fetchContact()
+	name := puppet.ID
+	if contact.HasName() {
+		name = contact.Name()
+	}
+	if err := puppet.saveProfileName(name, false); err != nil {
+		return err
+	}
+	puppet.SyncWithContact(contact)
+	return nil
 }
 
 func (puppet *Puppet) UpdateContactInfo() bool {

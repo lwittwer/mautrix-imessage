@@ -102,6 +102,7 @@ type fakeIM struct {
 	contacts   map[string]*imessage.Contact
 	resolve    map[string]string
 	refreshErr error
+	historyErr error
 }
 
 var _ imessage.API = (*fakeIM)(nil)
@@ -211,11 +212,20 @@ func (f *fakeIM) Capabilities() imessage.Capabilities {
 	return f.caps
 }
 
-func (f *fakeIM) GetMessagesSinceDate(string, time.Time) ([]imessage.Message, error) {
+func (f *fakeIM) GetMessagesSinceDate(_ string, since time.Time) ([]imessage.Message, error) {
 	f.call("GetMessagesSinceDate")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]imessage.Message(nil), f.history...), nil
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	var messages []imessage.Message
+	for _, msg := range f.history {
+		if msg.Header().Time.UnixMilli() >= since.UnixMilli() { // BlueBubbles' "after" is inclusive
+			messages = append(messages, msg)
+		}
+	}
+	return messages, nil
 }
 
 func (f *fakeIM) GetMessagesWithLimit(string, int) ([]imessage.Message, error) {

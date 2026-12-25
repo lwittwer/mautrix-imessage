@@ -15,6 +15,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/config"
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 func withSharedSecret(cfg *config.Config) {
@@ -379,4 +380,202 @@ func TestEditGhostTargetRequiresUserOrRoom(t *testing.T) {
 	if _, err := br.WebsocketHandler.handleEditGhost("edit_ghost", EditGhostRequest{}); err == nil {
 		t.Fatal("expected an error when neither user_id nor room_id is set")
 	}
+}
+
+// Names set through edit_ghost are stored and win over contact names and
+// start_dm hints until they are reset (issue #68).
+func TestEditGhostName(t *testing.T) {
+	t.Parallel()
+	const handle = "+15553334444"
+	putName := func(r hsRequest) bool { return on("profile", "displayname")(r) && isPut(r) }
+	edit := func(t *testing.T, br *IMBridge, req EditGhostRequest) error {
+		t.Helper()
+		req.UserID = br.FormatPuppetMXID(handle)
+		_, err := br.WebsocketHandler.handleEditGhost("edit_ghost", req)
+		return err
+	}
+	named := func(name string) EditGhostRequest {
+		return EditGhostRequest{ProfileOverride: ProfileOverride{Displayname: name}}
+	}
+	expect := func(t *testing.T, br *IMBridge, name string, overridden bool) {
+		t.Helper()
+		br.background.Wait()
+		puppet, stored := br.GetPuppetByLocalID(handle), br.DB.Puppet.Get(handle)
+		if puppet.Displayname != name || puppet.NameOverridden != overridden {
+			t.Errorf("expected the ghost to have name %q (overridden %t), got %q (%t)", name, overridden, puppet.Displayname, puppet.NameOverridden)
+		}
+		if stored.Displayname != name || stored.NameOverridden != overridden {
+			t.Errorf("expected the database to have name %q (overridden %t), got %q (%t)", name, overridden, stored.Displayname, stored.NameOverridden)
+		}
+	}
+	setup := func(t *testing.T, name string) (*IMBridge, *fakeIM, *fakeHS) {
+		t.Helper()
+		br, im, hs := newTestBridge(t)
+		seedPuppet(br, handle, name, id.ContentURI{})
+		return br, im, hs
+	}
+	mustEdit := func(t *testing.T, br *IMBridge, req EditGhostRequest) {
+		t.Helper()
+		if err := edit(t, br, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice := &imessage.Contact{FirstName: "Alice"}
+
+	t.Run("survives contact sync and restart", func(t *testing.T) {
+		t.Parallel()
+		br, im, hs := setup(t, "Alice")
+		im.setContact(handle, alice)
+		mustEdit(t, br, named("Custom"))
+		br.GetPuppetByLocalID(handle).Sync()
+		expect(t, br, "Custom", true)
+		br = restartBridge(t, br, hs)
+		br.GetPuppetByLocalID(handle).Sync()
+		expect(t, br, "Custom", true)
+	})
+	t.Run("same name is still protected", func(t *testing.T) {
+		t.Parallel()
+		br, _, _ := setup(t, "Alice")
+		mustEdit(t, br, named("Alice"))
+		br.GetPuppetByLocalID(handle).SyncWithContact(&imessage.Contact{FirstName: "Bob"})
+		expect(t, br, "Alice", true)
+	})
+	t.Run("avatar-only edit doesn't protect the name", func(t *testing.T) {
+		t.Parallel()
+		br, _, _ := setup(t, "Alice")
+		mustEdit(t, br, EditGhostRequest{ProfileOverride: ProfileOverride{PhotoURL: "mxc://example.com/custom"}})
+		expect(t, br, "Alice", false)
+	})
+	t.Run("failed edit", func(t *testing.T) {
+		t.Parallel()
+		br, _, hs := setup(t, "Alice")
+		unfail := hs.fail(putName, http.StatusForbidden, "M_FORBIDDEN")
+		if err := edit(t, br, named("Custom")); err == nil {
+			t.Error("expected a failed edit to return an error")
+		}
+		expect(t, br, "Alice", false)
+		unfail()
+		mustEdit(t, br, named("Custom"))
+		hs.fail(putName, http.StatusForbidden, "M_FORBIDDEN")
+		if err := edit(t, br, named("Other")); err == nil {
+			t.Error("expected a failed edit to return an error")
+		}
+		expect(t, br, "Custom", true)
+	})
+	t.Run("start_dm", func(t *testing.T) {
+		t.Parallel()
+		br, _, _ := setup(t, "Alice")
+		portal := br.GetPortalByGUID("iMessage;-;" + handle)
+		startDM := func() {
+			portal.roomCreateLock.Lock() // as CreateMatrixRoom does
+			defer portal.roomCreateLock.Unlock()
+			portal.preCreateDMSync(&ProfileOverride{Displayname: "Hint"})
+		}
+		startDM()
+		expect(t, br, "Hint", false)
+		mustEdit(t, br, named("Custom"))
+		startDM()
+		expect(t, br, "Custom", true)
+		if portal.Name != "Custom" {
+			t.Errorf("expected the room to take the edited name, got %q", portal.Name)
+		}
+	})
+	t.Run("reset", func(t *testing.T) {
+		t.Parallel()
+		br, im, _ := setup(t, "Alice")
+		mustEdit(t, br, named("Custom"))
+		mustEdit(t, br, EditGhostRequest{Reset: true})
+		expect(t, br, handle, false) // no contact: back to the handle
+		im.setContact(handle, alice)
+		mustEdit(t, br, named("Custom"))
+		mustEdit(t, br, EditGhostRequest{Reset: true})
+		expect(t, br, "Alice", false)
+	})
+	t.Run("reset unnamed contact uses the ghost handle", func(t *testing.T) {
+		t.Parallel()
+		br, im, _ := setup(t, "Alice")
+		im.setContact(handle, &imessage.Contact{Phones: []string{handle}, Emails: []string{"other@example.com"}})
+		mustEdit(t, br, named("Custom"))
+		mustEdit(t, br, EditGhostRequest{Reset: true})
+		expect(t, br, handle, false)
+	})
+	custom, reset := named("Custom"), EditGhostRequest{Reset: true}
+	for _, tc := range []struct {
+		name        string
+		first, next EditGhostRequest
+		restart     bool
+	}{
+		{"retry edit", custom, custom, false},
+		{"retry reset", reset, reset, false},
+		{"restart then retry edit", custom, custom, true},
+		{"restart then retry reset", reset, reset, true},
+		{"restart then undo edit", custom, reset, true},
+		{"restart then undo reset", reset, custom, true},
+	} {
+		t.Run("failed name save/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := setup(t, "Alice")
+			im.setContact(handle, alice)
+			guid := "iMessage;-;" + handle
+			br.GetPortalByGUID(guid)
+			before, accepted := "Alice", "Custom"
+			if tc.first.Reset {
+				mustEdit(t, br, custom)
+				br.background.Wait()
+				before, accepted = "Custom", "Alice"
+			}
+			checkProfile := func(want string) {
+				t.Helper()
+				br.background.Wait()
+				profile, err := br.GetPuppetByLocalID(handle).Intent.GetOwnDisplayName()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if profile.DisplayName != want {
+					t.Errorf("Matrix name = %q, want %q", profile.DisplayName, want)
+				}
+				if got := br.GetPortalByGUID(guid).Name; got != want {
+					t.Errorf("DM name = %q, want %q", got, want)
+				}
+			}
+			if _, err := br.DB.Exec(`CREATE TRIGGER block_name BEFORE UPDATE ON puppet BEGIN SELECT RAISE(ABORT, 'write failed'); END`); err != nil {
+				t.Fatal(err)
+			}
+			puts := hs.count(putName, succeeded)
+			if err := edit(t, br, tc.first); err == nil || !strings.Contains(err.Error(), "write failed") {
+				t.Fatalf("expected name save error, got %v", err)
+			}
+			checkProfile(accepted)
+			if stored := br.DB.Puppet.Get(handle); stored.Displayname != before || stored.NameOverridden != tc.first.Reset {
+				t.Fatalf("unexpected stored name after failed save: %q (%t)", stored.Displayname, stored.NameOverridden)
+			}
+			if _, err := br.DB.Exec("DROP TRIGGER block_name"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.restart {
+				br = restartBridge(t, br, hs)
+			}
+			mustEdit(t, br, tc.next)
+			want, wantPuts := accepted, 1
+			if tc.next.Reset != tc.first.Reset {
+				want, wantPuts = before, 2
+			}
+			expect(t, br, want, !tc.next.Reset)
+			checkProfile(want)
+			if got := hs.count(putName, succeeded) - puts; got != wantPuts {
+				t.Errorf("Matrix name updates = %d, want %d", got, wantPuts)
+			}
+		})
+	}
+	t.Run("failed reset keeps the edited name", func(t *testing.T) {
+		t.Parallel()
+		br, im, hs := setup(t, "Alice")
+		mustEdit(t, br, named("Custom"))
+		im.setContact(handle, &imessage.Contact{FirstName: "Alice", Avatar: minimalPNG})
+		hs.fail(putName, http.StatusForbidden, "M_FORBIDDEN")
+		if err := edit(t, br, EditGhostRequest{Reset: true}); err == nil {
+			t.Error("expected a failed reset to return an error")
+		}
+		expect(t, br, "Custom", true)
+	})
 }
