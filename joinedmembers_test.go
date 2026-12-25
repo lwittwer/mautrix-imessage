@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridge/commands"
 	"maunium.net/go/mautrix/event"
@@ -183,6 +184,110 @@ func TestMemberRemovalForgetsMembers(t *testing.T) {
 	f.br.periodicSyncOnce()
 	if n := f.hs.count(on("kick")); n != 0 {
 		t.Fatalf("expected no kicks, got %d", n)
+	}
+}
+
+// iMessage reporting a participant change is always checked against the room's
+// current members.
+func TestChatChangeFetchesMembers(t *testing.T) {
+	t.Parallel()
+	f := newMemberCacheFixture(t)
+	const guid = "iMessage;+;chat0"
+	extra := f.br.FormatPuppetMXID("+15550000099")
+	f.setMembership(f.groups[0], extra, "join") // never delivered
+	chat, err := f.im.GetChatInfo(guid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.br.IMHandler.HandleChat(chat)
+	if got := f.membership(f.groups[0], extra); got != "leave" {
+		t.Fatalf("expected the unexpected member kicked, got %v", got)
+	}
+}
+
+// A ghost that left unnoticed can't send. The failure makes the next sync
+// re-join it rather than waiting for the cached list to get old.
+func TestForbiddenSendForgetsMembers(t *testing.T) {
+	t.Parallel()
+	f := newMemberCacheFixture(t)
+	roomID, ghost := f.groups[0], f.br.FormatPuppetMXID(groupMember)
+	f.setMembership(roomID, ghost, "leave") // never delivered
+	f.hs.failOnce(on("send"), http.StatusForbidden, "M_FORBIDDEN")
+	f.br.GetPortalByMXID(roomID).HandleiMessage(incomingText("iMessage;+;chat0", "text-1", groupMember, "hello"))
+	f.br.periodicSyncOnce()
+	if got := f.membership(roomID, ghost); got != "join" {
+		t.Fatalf("expected the ghost re-joined, got %v", got)
+	}
+}
+
+// Events delivered out of order leave the state store wrong, but the next sync
+// still fetches the real list.
+func TestOutOfOrderMemberEventHeals(t *testing.T) {
+	t.Parallel()
+	f := newMemberCacheFixture(t)
+	roomID := f.groups[0]
+	f.setMembership(roomID, testUser, "leave")
+	f.deliverAndForget(t, roomID, testUser)
+	f.setMembership(roomID, testUser, "join") // its event came first
+	f.br.periodicSyncOnce()
+	if !f.br.StateStore.IsInRoom(roomID, testUser) {
+		t.Fatal("expected the user's real membership stored")
+	}
+}
+
+// A cached list that disagrees with the iMessage chat, such as from a partial
+// response, lasts one sync and removes nobody who belongs in the room.
+func TestWrongCachedListLastsOneSync(t *testing.T) {
+	t.Parallel()
+	f := newMemberCacheFixture(t)
+	roomID, gone := f.groups[0], f.br.FormatPuppetMXID("+15550000099")
+	for name, joined := range map[string]map[id.UserID]mautrix.JoinedMember{
+		"empty":   nil,
+		"partial": {hsBot: {}, f.br.FormatPuppetMXID(groupMember): {}},
+		"extra":   {hsBot: {}, testUser: {}, f.br.FormatPuppetMXID(groupMember): {}, f.br.FormatPuppetMXID("+15550000012"): {}, gone: {}},
+	} {
+		f.br.joinedMembers.mu.Lock()
+		f.br.joinedMembers.rooms[roomID] = &cachedMembers{joined: joined, fetchedAt: time.Now()}
+		f.br.joinedMembers.mu.Unlock()
+		f.br.periodicSyncOnce()
+		for _, user := range []id.UserID{testUser, f.br.FormatPuppetMXID(groupMember), f.br.FormatPuppetMXID("+15550000012")} {
+			if got := f.membership(roomID, user); got != "join" {
+				t.Fatalf("%s: expected %s still joined, got %v", name, user, got)
+			}
+		}
+		// Profile sync may already have replaced it with the real one.
+		if cached, ok := f.br.joinedMembers.get(roomID); ok && len(cached) != 4 {
+			t.Fatalf("%s: expected the wrong list forgotten, got %v", name, cached)
+		}
+	}
+}
+
+// The cache is keyed by room, so it stays right when a chat's GUID changes,
+// and a room dropped by a merge is forgotten.
+func TestReIDKeepsMembersByRoom(t *testing.T) {
+	t.Parallel()
+	f := newMemberCacheFixture(t)
+	moved, retired := f.br.GetPortalByMXID(f.groups[0]), f.br.GetPortalByMXID(f.groups[1])
+	const newGUID = "iMessage;+;moved"
+	f.im.mu.Lock()
+	info := *f.im.chatInfo[moved.GUID]
+	info.Identifier = imessage.ParseIdentifier(newGUID)
+	f.im.chatInfo[newGUID] = &info
+	f.im.mu.Unlock()
+	if !moved.reID(newGUID) {
+		t.Fatal("expected the re-ID to succeed")
+	}
+	if n := f.cycle(); n != 0 {
+		t.Fatalf("expected the moved room's list reused, got %d fetches", n)
+	}
+	if retired.reID(newGUID) {
+		t.Fatal("expected the second portal merged into the first")
+	}
+	if _, ok := f.br.joinedMembers.get(f.groups[1]); ok {
+		t.Fatal("expected the retired room's members forgotten")
+	}
+	if n := f.cycle(); n != 0 || f.membership(f.groups[0], testUser) != "join" {
+		t.Fatalf("expected the kept room untouched, got %d fetches", n)
 	}
 }
 

@@ -1602,6 +1602,10 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 		}
 		return
 	})
+	if errors.Is(err, mautrix.MForbidden) {
+		// The ghost may have left unnoticed. Let the next sync re-join it.
+		portal.bridge.joinedMembers.forget(portal.MXID)
+	}
 	return resp, err
 }
 

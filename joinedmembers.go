@@ -12,7 +12,7 @@ import (
 
 // joinedMembersMaxAge bounds how long a missed membership event can go
 // unnoticed.
-const joinedMembersMaxAge = 24 * time.Hour
+const joinedMembersMaxAge = 12 * time.Hour
 
 // joinedMembersCache keeps each room's last fetched joined members, so the
 // hourly sync doesn't fetch lists that haven't changed. A room is forgotten
@@ -88,7 +88,8 @@ func (br *IMBridge) fetchJoinedMembers(intent *appservice.IntentAPI, roomID id.R
 	}
 	c.mu.Lock()
 	// entry may be unreachable by now, in which case this does nothing.
-	entry.joined, entry.fetchedAt = resp.Joined, time.Now()
+	// Round drops the monotonic clock, which stops while a Mac sleeps.
+	entry.joined, entry.fetchedAt = resp.Joined, time.Now().Round(0)
 	c.mu.Unlock()
 	return resp.Joined, nil
 }

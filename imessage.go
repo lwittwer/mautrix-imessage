@@ -248,6 +248,8 @@ func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
 	}
 	if len(portal.MXID) > 0 {
 		portal.log.Infoln("Syncing Matrix room to handle chat command")
+		// The chat just changed, so compare it with the room's current members.
+		imh.bridge.joinedMembers.forget(portal.MXID)
 		portal.SyncWithInfo(chat)
 	} else {
 		portal.log.Infoln("Creating Matrix room to handle chat command")
