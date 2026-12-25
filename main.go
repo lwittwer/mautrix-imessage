@@ -431,8 +431,14 @@ func (br *IMBridge) periodicSyncOnce() {
 		br.ZLog.Warn().Err(err).Msg("Failed to refresh contact list during periodic sync")
 	}
 	br.syncBlueBubblesContactProfiles()
+	if br.stopping() {
+		return
+	}
 	for _, portal := range br.GetAllPortals() {
-		if portal.MXID != "" && !br.stopping() {
+		if br.stopping() {
+			return
+		}
+		if portal.MXID != "" {
 			portal.Sync(false)
 		}
 	}

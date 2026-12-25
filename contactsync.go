@@ -41,6 +41,9 @@ func (br *IMBridge) syncBlueBubblesContactProfiles() {
 // syncContactProfiles is syncBlueBubblesContactProfiles reusing the group
 // rooms' joined members from members where it has them.
 func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
+	if br.stopping() {
+		return
+	}
 	br.contactProfileSyncLock.Lock()
 	defer br.contactProfileSyncLock.Unlock()
 
@@ -83,7 +86,7 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 // puppets in existing group rooms, fetching the joined members of rooms that
 // members doesn't have.
 func (br *IMBridge) syncGroupMemberProfiles(puppets map[id.UserID]*Puppet, members joinedMembersSnapshot) {
-	if len(puppets) == 0 {
+	if len(puppets) == 0 || br.stopping() {
 		return
 	}
 	seenRooms := make(map[id.RoomID]bool)

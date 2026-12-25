@@ -170,8 +170,10 @@ func (bb *blueBubbles) preferQueriedChat(raw Message, queried Chat) Message {
 	return raw
 }
 
-// convertChatQueryMessages converts newest-first query results to oldest-first messages.
-func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []imessage.Message {
+// convertChatQueryMessages converts newest-first query results to oldest-first
+// messages. It returns no messages if the connector stops meanwhile, since that
+// cancels the attachment downloads.
+func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) ([]imessage.Message, error) {
 	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
 		msg = bb.preferQueriedChat(msg, Chat{GUID: chatID})
@@ -183,6 +185,12 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 			}
 		}
 		converted, err := bb.convertMessage(msg, asNew)
+		if ctxErr := bb.context().Err(); ctxErr != nil {
+			for _, done := range append(resp, converted) {
+				imessage.RemoveTempFiles(done)
+			}
+			return nil, ctxErr
+		}
 		if errors.Is(err, errNotBridged) {
 			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")
 			continue
@@ -193,7 +201,7 @@ func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Messag
 		resp = append(resp, converted)
 	}
 	slices.Reverse(resp)
-	return resp
+	return resp, nil
 }
 
 func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([]imessage.Message, error) {
@@ -208,7 +216,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([
 	if err != nil {
 		return nil, err
 	}
-	return bb.convertChatQueryMessages(chatID, messages), nil
+	return bb.convertChatQueryMessages(chatID, messages)
 }
 
 func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessage.Message, error) {
@@ -222,7 +230,7 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 	if err != nil {
 		return nil, err
 	}
-	return bb.convertChatQueryMessages(chatID, messages), nil
+	return bb.convertChatQueryMessages(chatID, messages)
 }
 
 // getMessageWith is the related data getMessage asks GET
