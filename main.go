@@ -339,6 +339,9 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 	bridgeInfoUpdated := true
 	alreadySynced := make(map[string]bool)
 	for _, portal := range br.GetAllPortals() {
+		if br.stopping() {
+			return members // the next start syncs the rest
+		}
 		skip, joined := portal.startupMembers()
 		if skip || portal.MXID == "" {
 			// Don't retry an unverified or abandoned filtered room as a new chat.
@@ -370,12 +373,24 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			br.ZLog.Warn().Msg("Failed to update bridge info in some rooms, will retry on next start")
 		}
 	}
+	br.syncNewChats(alreadySynced, members)
+	return members
+}
+
+// syncNewChats is the part of StartupSync for recent chats without a portal.
+func (br *IMBridge) syncNewChats(alreadySynced map[string]bool, members joinedMembersSnapshot) {
+	if br.stopping() {
+		return
+	}
 	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-daysToDuration(br.Config.Bridge.Backfill.InitialSyncMaxAge)))
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
-		return members
+		return
 	}
 	for _, chat := range chats {
+		if br.stopping() {
+			return
+		}
 		if alreadySynced[chat.ChatGUID] {
 			continue
 		}
@@ -388,7 +403,6 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		portal.sync(true, members)
 	}
 	br.ZLog.Info().Msg("Startup sync complete")
-	return members
 }
 
 func (br *IMBridge) PeriodicSync() {
@@ -418,6 +432,9 @@ func (br *IMBridge) periodicSyncOnce() {
 	}
 	br.syncBlueBubblesContactProfiles()
 	for _, portal := range br.GetAllPortals() {
+		if br.stopping() {
+			return
+		}
 		if portal.MXID != "" {
 			portal.Sync(false)
 		}
@@ -452,6 +469,16 @@ func (br *IMBridge) Stop() {
 		br.IMHandler.Stop()
 		br.stopBackground()
 	})
+}
+
+// stopping reports whether Stop has started, for syncs that it waits for.
+func (br *IMBridge) stopping() bool {
+	select {
+	case <-br.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 // stopContext returns a context that is cancelled once Stop starts, for

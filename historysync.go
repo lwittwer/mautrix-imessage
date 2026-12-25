@@ -93,6 +93,14 @@ func (portal *Portal) forwardBackfill() {
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill after portal recovery", startTime.String())
 		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, startTime)
 	}
+	if portal.bridge.stopping() {
+		// Stop cancels attachment downloads, so what was fetched may lack its
+		// files. The next start bridges the whole batch.
+		for _, msg := range messages {
+			imessage.RemoveTempFiles(msg)
+		}
+		return
+	}
 	if err != nil {
 		portal.log.Errorln("Failed to fetch messages for backfilling:", err)
 		return
@@ -366,6 +374,9 @@ func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event
 	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 	for _, msg := range messages {
+		if portal.bridge.stopping() {
+			break // sendBackfill discards the batch
+		}
 		intent := portal.getIntentForMessage(&msg.MessageHeader)
 		if intent == nil {
 			continue
@@ -734,6 +745,9 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	}
 
 	events, metas, metaIndexes, isRead, err := portal.convertBackfill(texts)
+	if portal.bridge.stopping() {
+		return
+	}
 	if err != nil {
 		portal.log.Errorfln("Failed to convert messages for backfill: %v", err)
 		return
