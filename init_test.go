@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"go.mau.fi/util/dbutil"
+	"maunium.net/go/mautrix/appservice"
 
 	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/database"
@@ -28,6 +29,7 @@ func TestInitSyncsEveryCommit(t *testing.T) {
 			cfg.IMessage.BlueBubblesPassword = "password"
 		})
 		br.Bridge.DB = rawDB
+		br.EventProcessor = appservice.NewEventProcessor(br.AS)
 		br.Init()
 
 		var synchronous, foreignKeys int
