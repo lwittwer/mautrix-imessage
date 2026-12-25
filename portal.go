@@ -496,11 +496,9 @@ type Portal struct {
 	loopPause    chan chan struct{}
 	loopResume   chan struct{}
 	backfillLock sync.Mutex
-	// startupResume is where the first backfill after startup resumes: the
-	// time of the newest message stored before live events started (zero if
-	// there was none). It is nil once used, and for portals without a room at
-	// startup. Guarded by backfillLock.
-	startupResume *time.Time
+	// startupResume is the newest message stored before startup, until the
+	// first backfill has used it. Guarded by backfillLock.
+	startupResume *database.Message
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool

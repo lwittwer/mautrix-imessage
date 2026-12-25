@@ -305,9 +305,11 @@ func (br *IMBridge) Start() {
 	if err := br.IM.Start(); err != nil {
 		br.ZLog.Fatal().Err(err).Msg("Error in iMessage connection")
 	}
-	// Before live iMessage events (IMHandler) and Matrix events (markReady),
-	// both of which store messages.
-	br.recordStartupResumePoints()
+	// Before anything can store a new message: that would look like the point
+	// to backfill from, and what was missed before it would be lost.
+	for _, portal := range br.GetAllPortals() {
+		portal.startupResume = br.DB.Message.GetLastInChat(portal.GUID)
+	}
 	go br.IMHandler.Start()
 	// Unblock Matrix event handlers only after user, double puppeting and the
 	// iMessage connector are ready, but before releasing

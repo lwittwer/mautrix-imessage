@@ -53,32 +53,6 @@ func (portal *Portal) unlockBackfill() {
 	portal.resumeLoop()
 }
 
-// recordStartupResumePoints notes the newest stored message of every portal
-// for its startup backfill. Call it before anything can store new messages: a
-// live one stored before StartupSync reaches its portal would otherwise look
-// like the point to resume from, and what was missed before it would be lost.
-func (br *IMBridge) recordStartupResumePoints() {
-	if !br.Config.Bridge.Backfill.Enable {
-		return
-	}
-	for _, portal := range br.GetAllPortals() {
-		resumeFrom := portal.lastStoredTime()
-		portal.startupResume = &resumeFrom
-	}
-}
-
-// lastStoredTime returns the time of the newest stored message, or the zero
-// time if there is none.
-func (portal *Portal) lastStoredTime() time.Time {
-	if last := portal.bridge.DB.Message.GetLastInChat(portal.GUID); last != nil {
-		return last.Time()
-	}
-	return time.Time{}
-}
-
-// forwardBackfill bridges the messages after the portal's resume point. Call
-// it with the loop paused: until a live message it is bridging is stored, the
-// backfill can't tell that it's already in the room.
 func (portal *Portal) forwardBackfill() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -90,29 +64,26 @@ func (portal *Portal) forwardBackfill() {
 	var err error
 	retry := portal.getTapbackRetry()
 	var start time.Time // without retries, set for catch-up
-	var resumeFrom time.Time
-	if portal.startupResume != nil {
-		// Only the first backfill after startup uses it.
-		resumeFrom = *portal.startupResume
-		portal.startupResume = nil
-	} else {
-		resumeFrom = portal.lastStoredTime()
+	lastMessage := portal.startupResume
+	portal.startupResume = nil // only for the first backfill after startup
+	if lastMessage == nil {
+		lastMessage = portal.bridge.DB.Message.GetLastInChat(portal.GUID)
 	}
-	if resumeFrom.IsZero() && portal.BackfillStartTS == 0 {
+	if lastMessage == nil && portal.BackfillStartTS == 0 {
 		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
 			portal.log.Debugfln("Not backfilling: initial limit is 0")
 			return
 		}
 		portal.log.Debugfln("Fetching up to %d messages for initial backfill", portal.bridge.Config.Bridge.Backfill.InitialLimit)
 		messages, err = portal.bridge.IM.GetMessagesWithLimit(portal.GUID, portal.bridge.Config.Bridge.Backfill.InitialLimit)
-	} else if !resumeFrom.IsZero() {
-		start = resumeFrom.Add(1 * time.Millisecond)
+	} else if lastMessage != nil {
+		start = lastMessage.Time().Add(1 * time.Millisecond)
 		since := start
 		if earliest, ok := retry.since(); ok && earliest.Before(start) {
 			since = earliest
 			portal.log.Debugfln("Going back to %s to retry tapbacks that weren't bridged", since.String())
 		}
-		portal.log.Debugfln("Fetching messages since %s for catchup backfill", resumeFrom.String())
+		portal.log.Debugfln("Fetching messages since %s for catchup backfill", lastMessage.Time().String())
 		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, since)
 		if since.Before(start) {
 			messages = dropTextsBefore(messages, start)
@@ -145,25 +116,7 @@ func (portal *Portal) forwardBackfill() {
 		}
 		return
 	}
-	portal.sendBackfill(texts, tapbacks, retry, start, portal.endsWithBridgedUnread(messages, texts))
-}
-
-// endsWithBridgedUnread reports whether the newest text of a fetched batch is
-// unread and not in texts because it's already in the room. The backfill lands
-// after it there, so marking the backfill read would mark it read too.
-func (portal *Portal) endsWithBridgedUnread(messages []imessage.Message, texts []*imessage.Text) bool {
-	for _, msg := range slices.Backward(messages) {
-		if newest, ok := msg.(*imessage.Text); ok {
-			return !slices.Contains(texts, newest) && !portal.isReadInBackfill(&newest.MessageHeader)
-		}
-	}
-	return false
-}
-
-// isReadInBackfill reports whether a backfill ending in msg is marked read.
-func (portal *Portal) isReadInBackfill(msg *imessage.MessageHeader) bool {
-	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
-	return msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
+	portal.sendBackfill(texts, tapbacks, retry, start)
 }
 
 // dropTextsBefore removes the texts that a fetch widened to retry tapbacks
@@ -410,6 +363,7 @@ func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event
 	metas := make([]messageWithIndex, 0, len(messages))
 	metaIndexes := make(map[messageIndex]int, len(messages))
 	batchLastPart := make(map[string]int, len(messages))
+	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 	for _, msg := range messages {
 		intent := portal.getIntentForMessage(&msg.MessageHeader)
@@ -462,7 +416,7 @@ func (portal *Portal) convertBackfill(messages []*imessage.Text) ([]*event.Event
 		if len(converted) > 0 {
 			batchLastPart[msg.GUID] = len(converted) - 1
 		}
-		isRead = portal.isReadInBackfill(&msg.MessageHeader)
+		isRead = msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
 	}
 	return events, metas, metaIndexes, isRead, nil
 }
@@ -669,6 +623,7 @@ func (portal *Portal) retryPendingTapbackRedactions(msg *imessage.Tapback, key t
 func (portal *Portal) convertTapbacks(messages []*imessage.Tapback, previous, retry tapbackRetry) ([]*event.Event, []messageWithIndex, bool) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
+	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
 	var isRead bool
 
 	// selectBackfill kept the final tapback per (target, sender) for stored
@@ -752,15 +707,13 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Tapback, previous, re
 			Index:           0,
 		})
 
-		isRead = portal.isReadInBackfill(&msg.MessageHeader)
+		isRead = msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
 	}
 	return events, metas, isRead
 }
 
 // sendBackfill bridges a batch. retry has the tapbacks that failed before.
-// keepUnread leaves the room's read marker alone even if the batch ends in a
-// read message.
-func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback, retry tapbackRetry, start time.Time, keepUnread bool) {
+func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.Tapback, retry tapbackRetry, start time.Time) {
 	defer func() {
 		for _, msg := range texts {
 			imessage.RemoveTempFiles(msg)
@@ -787,7 +740,10 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 	}
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(texts), len(events))
 	if len(events) > 0 {
-		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead && !keepUnread, events, metas, metaIndexes)
+		if last := portal.bridge.DB.Message.GetLastInChat(portal.GUID); last != nil && last.Time().After(texts[len(texts)-1].Time) {
+			isRead = false // it would mark that newer, live message read too
+		}
+		eventIDs, sendErr := portal.sendBackfillToMatrixServer(isRead, events, metas, metaIndexes)
 		if sendErr != nil {
 			return
 		}
@@ -800,7 +756,7 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 
 	// Resolve reactions only after their target texts have been saved.
 	if len(tapbacks) > 0 {
-		portal.sendTapbackBatches(tapbacks, retry, remaining, start, keepUnread)
+		portal.sendTapbackBatches(tapbacks, retry, remaining, start)
 		portal.saveTapbackRetry(remaining)
 	}
 	portal.log.Infofln("Finished backfill of %d messages and %d tapbacks", len(texts), len(tapbacks))
@@ -814,7 +770,7 @@ func (retry tapbackRetry) entryFor(tb *imessage.Tapback) *tapbackRetryEntry {
 }
 
 // Keep the prior retry set separate so only new reactions are batched together.
-func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, remaining tapbackRetry, start time.Time, keepUnread bool) {
+func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, remaining tapbackRetry, start time.Time) {
 	events, metas, isRead := portal.convertTapbacks(tapbacks, retry, remaining)
 	canBatch := portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)
 	for len(metas) > 0 {
@@ -826,7 +782,7 @@ func (portal *Portal) sendTapbackBatches(tapbacks []*imessage.Tapback, retry, re
 			}
 		}
 		// Only the final batch of new reactions can mark the room read.
-		markRead := isRead && !keepUnread && n == len(metas) && retry[metas[n-1].GUID] == nil
+		markRead := isRead && n == len(metas) && retry[metas[n-1].GUID] == nil
 		batch := metas[:n]
 		eventIDs, err := portal.sendTapbackBatch(events[:n], batch, markRead, remaining)
 		events, metas = events[n:], metas[n:]
