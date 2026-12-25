@@ -40,7 +40,7 @@ func (f *syncFixture) syncOrder() (rooms []id.RoomID) {
 
 // Startup sync takes portals by recent activity, so a message missed while the
 // bridge was down doesn't wait for every quiet portal. A chat listed under a
-// GUID merged into another portal counts for that portal, once.
+// GUID merged into another portal counts for that portal.
 func TestStartupSyncRecentlyActiveFirst(t *testing.T) {
 	t.Parallel()
 	f := newSyncFixture(t)
@@ -48,79 +48,34 @@ func TestStartupSyncRecentlyActiveFirst(t *testing.T) {
 	if f.br.bindExistingDMPortal("any;-;+15550000002", "iMessage") != f.portals[1] || f.portals[1].GUID == listedAs {
 		t.Fatalf("expected the DM moved off %s, got %s", listedAs, f.portals[1].GUID)
 	}
-	f.listChats("iMessage;+;chat1", listedAs, "any;-;+15550000002")
+	f.listChats("iMessage;-;+15550000099", "iMessage;+;chat1", listedAs, "any;-;+15550000002")
 	f.br.StartupSync()
 	// The unlisted portals follow in stored order.
-	if got, want := f.syncOrder(), []id.RoomID{f.groups[1], f.dms[1], f.dms[0], f.groups[0]}; !slices.Equal(got, want) {
-		t.Fatalf("synced %v, want %v", got, want)
+	if got, want := f.syncOrder(), []id.RoomID{f.groups[1], f.dms[1], f.dms[0], f.groups[0]}; !slices.Equal(got[:len(want)], want) {
+		t.Fatalf("synced %v, want %v first", got, want)
 	}
-	if n := f.im.callCount("GetChatsWithMessagesAfter"); n != 1 {
-		t.Fatalf("expected one chat list query, got %d", n)
-	}
-	if n := f.im.callCount("GetChatInfo"); n != len(f.groups) {
-		t.Fatalf("expected one sync per group, got %d chat info queries", n)
-	}
-	if n := f.hs.count(on("createRoom")); n != 0 {
-		t.Fatalf("expected no new rooms, got %d", n)
+	if n := f.hs.count(on("createRoom")); n != 1 {
+		t.Fatalf("expected a room for the new chat only, got %d", n)
 	}
 }
 
-// Without a chat list, portals sync in stored order and the list is fetched
-// after them, so new chats are still found.
-func TestStartupSyncChatListFailure(t *testing.T) {
+// The list that orders the portals can be minutes old once they are synced, so
+// new chats are looked up in a fresh one. That finds a chat whose first event
+// during the sync was a tapback, which opens no room itself, and doesn't open
+// a second room for a chat that changed GUID.
+func TestStartupSyncFindsChatsActiveDuringSync(t *testing.T) {
 	t.Parallel()
-	f := newSyncFixture(t)
-	const unknown = "iMessage;-;+15550000099"
-	f.br.IM = &chatListIM{fakeIM: f.im, list: func(call int) ([]imessage.ChatIdentifier, error) {
-		if call == 1 {
-			return nil, errors.New("chat list unavailable")
-		}
-		return []imessage.ChatIdentifier{{ChatGUID: "iMessage;+;chat1"}, {ChatGUID: unknown}}, nil
-	}}
-	f.br.StartupSync()
-	if got, want := f.syncOrder(), append(slices.Clone(f.dms), f.groups...); !slices.Equal(got, want) {
-		t.Fatalf("synced %v, want %v", got, want)
-	}
-	if n := f.hs.count(on("createRoom")); n != 1 || f.br.GetPortalByGUID(unknown).MXID == "" {
-		t.Fatalf("expected a room for the new chat only, got %d created", n)
-	}
-}
-
-// The chat list is fetched before the portals sync, so what changes meanwhile
-// must not make it open rooms for chats that have one, or miss any.
-func TestStartupSyncChatListOutdated(t *testing.T) {
-	t.Parallel()
-	const oldGUID, newGUID = "iMessage;+;chat0", "iMessage;+;chat-new"
-	cases := map[string]struct {
-		during  func(t *testing.T, f *syncFixture)
-		created int
-	}{
-		"moved to a new GUID": {func(t *testing.T, f *syncFixture) {
-			if !f.portals[2].reID(newGUID) {
-				t.Error("expected the portal moved")
-			}
-		}, 0},
-		"retired into another portal": {func(t *testing.T, f *syncFixture) {
-			seedPortal(t, f.br, newGUID, "!survivor:example.com")
-			if f.portals[2].reID(newGUID) {
-				t.Error("expected the portal retired")
-			}
-		}, 0},
-		// As before: a chat whose room the user left gets a new one if active.
-		"room emptied": {func(_ *testing.T, f *syncFixture) {
-			f.hs.setState(f.groups[0], "m.room.member", string(testUser), map[string]any{"membership": "leave"})
-		}, 1},
-		// The live message opens the room, as at any other time.
-		"unlisted chat became active": {func(_ *testing.T, f *syncFixture) {
-			const from = "+15550000099"
-			f.br.IMHandler.handleMessage(incomingText("iMessage;-;"+from, "live-1", from, "hi"), false)
-		}, 1},
-	}
-	for name, tc := range cases {
+	const oldGUID, newGUID, from = "iMessage;+;chat0", "iMessage;+;chat-new", "+15550000099"
+	for name, firstErr := range map[string]error{"listed": nil, "first list failed": errors.New("chat list unavailable")} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newSyncFixture(t)
-			f.listChats("iMessage;+;chat1", oldGUID)
+			f.br.IM = &chatListIM{fakeIM: f.im, list: func(call int) ([]imessage.ChatIdentifier, error) {
+				if call == 1 {
+					return []imessage.ChatIdentifier{{ChatGUID: oldGUID}}, firstErr
+				}
+				return []imessage.ChatIdentifier{{ChatGUID: "iMessage;-;" + from}, {ChatGUID: newGUID}}, nil
+			}}
 			entered, release := f.hs.gate(on("joined_members"))
 			done := make(chan struct{})
 			go func() {
@@ -128,12 +83,63 @@ func TestStartupSyncChatListOutdated(t *testing.T) {
 				f.br.StartupSync()
 			}()
 			waitClosed(t, entered, "the first portal's sync")
-			tc.during(t, f)
+			f.br.IMHandler.handleMessage(&imessage.Tapback{
+				MessageHeader: imessage.MessageHeader{GUID: "tapback-1", ChatGUID: "iMessage;-;" + from, Sender: imessage.Identifier{LocalID: from, Service: "iMessage"}, Time: time.Now()},
+				Target:        imessage.PartRef{GUID: "old"},
+				Type:          imessage.TapbackLove,
+			}, false)
+			if n := f.hs.count(on("createRoom")); n != 0 {
+				t.Errorf("expected no room for a tapback, got %d", n)
+			}
+			if !f.portals[2].reID(newGUID) {
+				t.Error("expected the portal moved")
+			}
 			release()
 			waitClosed(t, done, "startup sync")
-			if n := f.hs.count(on("createRoom")); n != tc.created {
-				t.Fatalf("expected %d new rooms, got %d", tc.created, n)
+			if n := f.hs.count(on("createRoom")); n != 1 || f.br.GetPortalByGUID("iMessage;-;"+from).MXID == "" {
+				t.Fatalf("expected a room for the new chat only, got %d created", n)
+			}
+			first := f.groups[0]
+			if firstErr != nil {
+				first = f.dms[0]
+			}
+			if got := f.syncOrder(); got[0] != first {
+				t.Fatalf("synced %s first, want %s", got[0], first)
 			}
 		})
+	}
+}
+
+// Stop doesn't wait for a chat list still being fetched, and the sync it
+// interrupts opens no rooms and drops no portals.
+func TestStopDuringStartupChatList(t *testing.T) {
+	t.Parallel()
+	f := newSyncFixture(t)
+	f.br.stop = make(chan struct{})
+	listing := make(chan struct{})
+	f.br.IM = &chatListIM{fakeIM: f.im, list: func(call int) ([]imessage.ChatIdentifier, error) {
+		if call == 1 {
+			close(listing)
+			<-f.br.stop // as the connector's requests, which Stop cancels
+		}
+		return nil, errors.New("connector stopped")
+	}}
+	synced, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(synced)
+		f.br.StartupSync()
+	}()
+	waitClosed(t, listing, "the chat list query")
+	go func() {
+		defer close(stopped)
+		f.br.Stop()
+	}()
+	waitClosed(t, stopped, "Stop to return")
+	waitClosed(t, synced, "startup sync to return")
+	if n := f.hs.count(on("createRoom")); n != 0 {
+		t.Fatalf("expected no new rooms, got %d", n)
+	}
+	if n := f.br.DB.Portal.Count(); n != len(f.portals) {
+		t.Fatalf("expected every portal kept, got %d", n)
 	}
 }

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -207,5 +209,50 @@ func TestChatsWithMessagesAfterNewestFirst(t *testing.T) {
 	}
 	if want := []string{first, second, third}; !slices.Equal(got, want) {
 		t.Fatalf("chats %v, want %v", got, want)
+	}
+}
+
+// Startup sync waits for the chat list, so Stop and a lost connection must end
+// the query with an error instead of leaving it hanging.
+func TestChatListQueryInterrupted(t *testing.T) {
+	t.Parallel()
+	for name, interrupt := range map[string]func(bb *blueBubbles, dropConns func()){
+		"stopped":         func(bb *blueBubbles, _ func()) { bb.Stop() },
+		"connection lost": func(_ *blueBubbles, dropConns func()) { dropConns() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			querying, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Errorf("reading the query: %v", err)
+				}
+				once.Do(func() { close(querying) })
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+			bb, bridge := newTestConnector(t)
+			bridge.cfg.BlueBubblesURL = server.URL
+			failed := make(chan error, 1)
+			go func() {
+				_, err := bb.GetChatsWithMessagesAfter(time.Now().Add(-time.Hour))
+				failed <- err
+			}()
+			<-querying
+			interrupt(bb, server.CloseClientConnections)
+			select {
+			case err := <-failed:
+				if err == nil {
+					t.Fatal("expected an error, not an empty chat list")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the query is still waiting")
+			}
+		})
 	}
 }

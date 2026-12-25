@@ -335,13 +335,15 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 	forceUpdateBridgeInfo := br.sendStatusUpdateInfo ||
 		br.DB.KV.Get(database.KVBridgeInfoVersion) != database.ExpectedBridgeInfoVersion
 	bridgeInfoUpdated := true
+	alreadySynced := make(map[string]bool)
 	portals := br.GetAllPortals()
-	chats, chatsErr := br.recentChats()
-	if chatsErr != nil {
-		br.ZLog.Warn().Err(chatsErr).Msg("Failed to get chat list, syncing portals in stored order")
+	// This list only decides the order. New chats come from a second one after
+	// the loop, since chats can change or become active while it runs.
+	if chats, err := br.recentChats(); err != nil {
+		br.ZLog.Warn().Err(err).Msg("Failed to get chat list, syncing portals in stored order")
+	} else {
+		br.sortByActivity(portals, chats)
 	}
-	listed := br.sortByActivity(portals, chats)
-	synced := make(map[*Portal]bool, len(portals))
 	for _, portal := range portals {
 		deleted, joined := portal.CleanupIfEmpty(true)
 		if deleted || portal.MXID == "" {
@@ -351,7 +353,7 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			members[portal.MXID] = joined
 		}
 		portal.sync(true, members)
-		synced[portal] = true
+		alreadySynced[portal.GUID] = true
 		if forceUpdateBridgeInfo {
 			// Sync may rename the room in the background (applyMeta), which
 			// holds roomCreateLock while it writes the name (#42).
@@ -372,37 +374,25 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			br.ZLog.Warn().Msg("Failed to update bridge info in some rooms, will retry on next start")
 		}
 	}
-	if chatsErr != nil {
-		if chats, chatsErr = br.recentChats(); chatsErr != nil {
-			br.ZLog.Error().Err(chatsErr).Msg("Failed to get chat list to backfill")
-			return members
-		}
+	chats, err := br.recentChats()
+	if err != nil {
+		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
+		return members
 	}
-	br.syncNewChats(chats, listed, synced, members)
-	br.ZLog.Info().Msg("Startup sync complete")
-	return members
-}
-
-// syncNewChats syncs the portals of chats that aren't in synced, creating rooms
-// for new ones. listed holds the portals chats had when they were listed.
-func (br *IMBridge) syncNewChats(chats []imessage.ChatIdentifier, listed map[string]*Portal, synced map[*Portal]bool, members joinedMembersSnapshot) {
 	for _, chat := range chats {
-		// The list is as old as this sync, so a chat's portal may have changed
-		// GUID since: looking up the listed one would open a second room.
-		if portal := listed[chat.ChatGUID]; portal != nil && (synced[portal] || portal.redirectTarget.Load() != nil) {
+		if alreadySynced[chat.ChatGUID] {
 			continue
 		}
+		alreadySynced[chat.ChatGUID] = true
 		portal := br.GetPortalByGUID(chat.ChatGUID)
-		if synced[portal] {
-			continue
-		}
-		synced[portal] = true
 		if portal.ThreadID == "" {
 			portal.ThreadID = chat.ThreadID
 		}
 		portal.log.Infoln("Syncing portal (startup sync, new portal)")
 		portal.sync(true, members)
 	}
+	br.ZLog.Info().Msg("Startup sync complete")
+	return members
 }
 
 // recentChats lists the chats active within initial_sync_max_age, newest first.
@@ -411,26 +401,20 @@ func (br *IMBridge) recentChats() ([]imessage.ChatIdentifier, error) {
 }
 
 // sortByActivity moves the portals of chats to the front of portals, in the
-// order of chats, and keeps the order of the rest. It returns the portal each
-// listed GUID belongs to, including GUIDs merged into another chat's portal.
-func (br *IMBridge) sortByActivity(portals []*Portal, chats []imessage.ChatIdentifier) map[string]*Portal {
-	listed := make(map[string]*Portal, len(chats))
+// order of chats, and keeps the order of the rest.
+func (br *IMBridge) sortByActivity(portals []*Portal, chats []imessage.ChatIdentifier) {
 	rank := make(map[*Portal]int, len(chats))
-	// GetAllPortals cached every portal in portals under all of its GUIDs.
+	// GetAllPortals cached every portal under all of its GUIDs, including
+	// those merged into it.
 	br.portalsLock.Lock()
 	for i, chat := range chats {
 		portal := br.portalsByGUID[chat.ChatGUID]
-		if portal == nil {
-			continue
-		}
-		listed[chat.ChatGUID] = portal
-		if _, ok := rank[portal]; !ok {
+		if _, ok := rank[portal]; portal != nil && !ok {
 			rank[portal] = i - len(chats)
 		}
 	}
 	br.portalsLock.Unlock()
 	slices.SortStableFunc(portals, func(a, b *Portal) int { return rank[a] - rank[b] })
-	return listed
 }
 
 func (br *IMBridge) PeriodicSync() {
