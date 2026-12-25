@@ -99,9 +99,9 @@ func (bb *blueBubbles) queryMessagePage(query MessageQueryRequest, chatRoute boo
 }
 
 // historyQueryWith is the related data needed to bridge history. The handle
-// is always included. attributedBody carries Fitness reply breadcrumbs.
-// messageSummaryInfo is left out: BlueBubbles fills in text from it either
-// way, and the bridge doesn't read it.
+// is always included. attributedBody carries Fitness reply breadcrumbs, and
+// which attachments a message shows. messageSummaryInfo is left out:
+// BlueBubbles fills in text from it either way, and the bridge doesn't read it.
 func historyQueryWith() []MessageQueryWith {
 	return []MessageQueryWith{
 		MessageQueryWithChat,
