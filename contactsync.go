@@ -46,6 +46,9 @@ func (br *IMBridge) syncContactProfiles(members joinedMembersSnapshot) {
 
 	matched := make(map[id.UserID]*Puppet)
 	for _, puppet := range br.GetAllPuppets() {
+		if br.stopping() {
+			return
+		}
 		if imessage.StripSMSFilterSuffix(puppet.ID) != puppet.ID {
 			// Replaced by the plain ghost, which may match the same contact.
 			continue

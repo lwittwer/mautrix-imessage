@@ -373,13 +373,25 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 			br.ZLog.Warn().Msg("Failed to update bridge info in some rooms, will retry on next start")
 		}
 	}
+	br.syncNewChats(alreadySynced, members)
+	return members
+}
+
+// syncNewChats is the part of StartupSync for recent chats without a portal.
+func (br *IMBridge) syncNewChats(alreadySynced map[string]bool, members joinedMembersSnapshot) {
+	if br.stopping() {
+		return
+	}
 	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-daysToDuration(br.Config.Bridge.Backfill.InitialSyncMaxAge)))
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
-		return members
+		return
 	}
 	for _, chat := range chats {
-		if alreadySynced[chat.ChatGUID] || br.stopping() {
+		if br.stopping() {
+			return
+		}
+		if alreadySynced[chat.ChatGUID] {
 			continue
 		}
 		alreadySynced[chat.ChatGUID] = true
@@ -391,7 +403,6 @@ func (br *IMBridge) StartupSync() joinedMembersSnapshot {
 		portal.sync(true, members)
 	}
 	br.ZLog.Info().Msg("Startup sync complete")
-	return members
 }
 
 func (br *IMBridge) PeriodicSync() {

@@ -236,6 +236,7 @@ func (f *fakeIM) GetMessagesWithLimit(string, int) ([]imessage.Message, error) {
 }
 
 func (f *fakeIM) GetChatsWithMessagesAfter(time.Time) ([]imessage.ChatIdentifier, error) {
+	f.call("GetChatsWithMessagesAfter")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.chats, nil
