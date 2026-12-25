@@ -240,8 +240,11 @@ func (portal *Portal) reIDLocked(newGUID string, paused bool) reIDOutcome {
 	delete(br.portalsByGUID, oldGUID)
 	retry := portal.getTapbackRetry()
 	portal.setTapbackRetry(nil)
+	resume := portal.getBackfillResume()
+	portal.setBackfillResume(nil)
 	portal.GUID = newGUID
 	portal.setTapbackRetry(retry)
+	portal.setBackfillResume(resume)
 	portal.Identifier = imessage.ParseIdentifier(newGUID)
 	portal.zlog, portal.log = portalLoggers(br, newGUID)
 	br.portalsByGUID[newGUID] = portal
@@ -519,9 +522,14 @@ type Portal struct {
 	loopPause    chan chan struct{}
 	loopResume   chan struct{}
 	backfillLock sync.Mutex
-	// startupResume is the newest message stored before startup, until the
-	// first backfill has used it. Guarded by backfillLock.
-	startupResume *database.Message
+	// startupResume is the newest message stored before startup or before the
+	// room was created, until a backfill from there succeeds. Its timestamp is
+	// 0 if there was none. backfillResumeSaved is whether it is also in the
+	// database, which it is once a live message is stored after it. Changing
+	// either takes br.portalsLock, and startupResume also takes backfillLock:
+	// a new room's backfill may start without the loop being parked.
+	startupResume       *database.Message
+	backfillResumeSaved bool
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -1538,6 +1546,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		// We still hold roomCreateLock. Don't wait for an in-flight event
 		// while creating the room.
 		portal.pauseLoop(false)
+		portal.setStartupResume(&database.Message{})
 	}
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
@@ -1584,16 +1593,27 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		}
 	}
 	if doBackfill {
-		go func() {
-			portal.log.Debugln("Starting initial backfill")
-			portal.forwardBackfill()
-			portal.log.Debugln("Unlocking backfill (create)")
-			portal.resumeLoop()
-		}()
+		portal.startInitialBackfill()
 	}
 	portal.log.Debugln("Finished creating Matrix room")
 
 	return nil
+}
+
+// startInitialBackfill backfills a new room in the background, then resumes the
+// loop. If the bridge is stopping, the next start does the backfill instead.
+func (portal *Portal) startInitialBackfill() {
+	if !portal.bridge.beginBackground() {
+		portal.resumeLoop()
+		return
+	}
+	go func() {
+		defer portal.bridge.background.Done()
+		portal.log.Debugln("Starting initial backfill")
+		portal.forwardBackfill()
+		portal.log.Debugln("Unlocking backfill (create)")
+		portal.resumeLoop()
+	}()
 }
 
 func (portal *Portal) addToSpace(user *User) {
@@ -2023,7 +2043,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 			dbMessage.GUID = resp.GUID
 			dbMessage.MXID = evt.ID
 			dbMessage.Timestamp = resp.Time.UnixMilli()
-			dbMessage.Insert(nil)
+			portal.insertMessage(dbMessage)
 		}
 		portal.log.Debugln("Handled Matrix message", evt.ID, "->", resp.GUID)
 	} else {
@@ -2469,7 +2489,7 @@ func (portal *Portal) isDuplicate(dbMessage *database.Message, msg *imessage.Tex
 		}
 		dbMessage.MXID = dedup.EventID
 		dbMessage.Timestamp = msg.Time.UnixMilli()
-		dbMessage.Insert(nil)
+		portal.insertMessage(dbMessage)
 		portal.sendDeliveryReceipt(dbMessage.MXID, true)
 		return true
 	}
@@ -2859,7 +2879,7 @@ func (portal *Portal) sendParts(guid string, parts []*ConvertedMessage, intent *
 		if dbMessage != nil {
 			dbMessage.MXID = resp.EventID
 			dbMessage.Part = index
-			dbMessage.Insert(nil)
+			portal.insertMessage(dbMessage)
 		}
 	}
 	return allSucceeded
@@ -2959,6 +2979,14 @@ func (portal *Portal) newDBMessage(msg *imessage.MessageHeader) *database.Messag
 	dbMessage.GUID = msg.GUID
 	dbMessage.Timestamp = msg.Time.UnixMilli()
 	return dbMessage
+}
+
+// insertMessage stores a live message. If the chat's backfill is still pending,
+// it saves where to resume first: the next start would otherwise resume from
+// this message and skip what was missed before it.
+func (portal *Portal) insertMessage(dbMessage *database.Message) {
+	portal.persistStartupResume()
+	dbMessage.Insert(nil)
 }
 
 // finishNewMessage sends receipts for a newly bridged message.
@@ -3066,7 +3094,7 @@ func (portal *Portal) handleIMGroupChange(msg *imessage.MessageHeader, apply fun
 	}
 	dbMessage := portal.newDBMessage(msg)
 	dbMessage.MXID = *eventID
-	dbMessage.Insert(nil)
+	portal.insertMessage(dbMessage)
 	portal.finishNewMessage(msg, *eventID)
 }
 
@@ -3215,6 +3243,7 @@ func (portal *Portal) Delete() {
 func (portal *Portal) unlockedDelete() {
 	portal.Portal.Delete()
 	portal.setTapbackRetry(nil)
+	portal.setBackfillResume(nil)
 	portal.unlockedRemoveFromCacheAndStop()
 }
 

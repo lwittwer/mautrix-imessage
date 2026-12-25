@@ -232,6 +232,9 @@ func (f *fakeIM) GetMessagesWithLimit(string, int) ([]imessage.Message, error) {
 	f.call("GetMessagesWithLimit")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
 	return append([]imessage.Message(nil), f.history...), nil
 }
 
