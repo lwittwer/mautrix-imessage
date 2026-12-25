@@ -170,11 +170,24 @@ func (bb *blueBubbles) preferQueriedChat(raw Message, queried Chat) Message {
 	return raw
 }
 
+// historyICloudWaitAge is how old a message in history must be for its missing
+// files not to be waited for. Files of a new message may still be arriving, and
+// so may those of a message sent hours ago if the Mac was asleep or offline
+// since, so allow a day.
+const historyICloudWaitAge = 24 * time.Hour
+
 // convertChatQueryMessages converts newest-first query results to oldest-first messages.
 func (bb *blueBubbles) convertChatQueryMessages(chatID string, messages []Message) []imessage.Message {
 	resp := make([]imessage.Message, 0, len(messages))
 	for _, msg := range messages {
 		msg = bb.preferQueriedChat(msg, Chat{GUID: chatID})
+		if time.Since(time.UnixMilli(msg.DateCreated)) > historyICloudWaitAge {
+			// Files are downloaded one by one with the portal paused, so each
+			// wait would hold up the whole backfill.
+			for i := range msg.Attachments {
+				msg.Attachments[i].onlyIfOnMac = true
+			}
+		}
 		converted, err := bb.convertMessage(msg, asNew)
 		if errors.Is(err, errNotBridged) {
 			bb.log.Debug().Err(err).Str("guid", msg.GUID).Msg("Not bridging message")
