@@ -163,24 +163,47 @@ func TestReadReceiptsCoalesce(t *testing.T) {
 	}
 }
 
-func TestReadReceiptQueueIsBounded(t *testing.T) {
+// Marking many chats read at once sends a receipt for every one of them, in
+// order, even while the first is still in flight.
+func TestReadReceiptsForManyChats(t *testing.T) {
 	t.Parallel()
-	bb, _ := newTestConnector(t)
+	const chats = 200
+	f := newFakeBB(t)
+	started, release, lastDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	bb, _ := f.connector()
 	bb.usingPrivateAPI.Store(true)
-	for i := range readReceiptQueueSize {
+	want := make([]string, chats)
+	for i := range chats {
+		want[i] = readPath(fmt.Sprintf("iMessage;-;chat-%d", i))
+		f.on("POST "+want[i], reply(nil))
+	}
+	f.on("POST "+want[0], readRoute(started, release))
+	f.on("POST "+want[chats-1], readRoute(lastDone, nil))
+	go bb.readReceiptLoop()
+	t.Cleanup(bb.Stop)
+
+	for i := range chats {
 		if err := bb.SendReadReceipt(fmt.Sprintf("iMessage;-;chat-%d", i), "m1"); err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			waitFor(t, started, "the first receipt")
+		}
 	}
-	stale := time.Now().Add(-time.Minute)
-	bb.readReceiptPending["iMessage;-;chat-0"] = stale
-	// A full queue still coalesces existing chats, and drops new ones.
-	if err := errors.Join(bb.SendReadReceipt("iMessage;-;chat-0", "m2"), bb.SendReadReceipt("iMessage;-;chat-overflow", "m3")); err != nil {
-		t.Fatal(err)
+	bb.readReceiptMu.Lock()
+	queued := len(bb.readReceiptOrder)
+	bb.readReceiptMu.Unlock()
+	close(release)
+	if queued != chats-1 {
+		t.Fatalf("queued %d receipts behind the first, want %d", queued, chats-1)
 	}
-	_, overflow := bb.readReceiptPending["iMessage;-;chat-overflow"]
-	if len(bb.readReceiptOrder) != readReceiptQueueSize || overflow || !bb.readReceiptPending["iMessage;-;chat-0"].After(stale) {
-		t.Fatalf("queue of %d, overflow kept %v", len(bb.readReceiptOrder), overflow)
+	waitFor(t, lastDone, "the last receipt")
+	var sent []string
+	for _, req := range f.log("POST", "/api/v1/chat/") {
+		sent = append(sent, req.Path)
+	}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("sent %d receipts %v, want every chat once in order", len(sent), sent)
 	}
 }
 
