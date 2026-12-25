@@ -40,12 +40,8 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate boo
 		if !paginate || len(res.Data) == 0 || page.Limit <= 0 || next >= page.Total {
 			return all, nil
 		}
-		limit := int64(maxQueryPage)
-		if query.Max > 0 {
-			limit = min(int64(query.Max), maxQueryPage)
-		}
 		query.Offset = int(next)
-		query.Limit = int(min(limit, page.Total-next))
+		query.Limit = int(min(maxQueryPage, page.Total-next))
 	}
 }
 
@@ -204,18 +200,37 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([
 	return bb.convertChatQueryMessages(chatID, messages), nil
 }
 
+// GetMessagesWithLimit fetches chatID's newest limit messages, in as many pages
+// as that takes. If a page fails, it returns only the error: older messages
+// aren't fetched once newer ones are bridged.
 func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessage.Message, error) {
-	messages, err := bb.queryChatMessages(MessageQueryRequest{
+	query := MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    min(limit, maxQueryPage),
-		Max:      limit,
 		With:     historyQueryWith(),
 		Sort:     MessageQuerySortDesc,
-	}, false)
-	if err != nil {
-		return nil, err
 	}
-	return bb.convertChatQueryMessages(chatID, messages), nil
+	var messages []Message
+	seen := make(map[string]struct{})
+	for len(messages) < limit {
+		page, err := bb.queryChatMessages(query, false)
+		if err != nil {
+			return nil, err
+		}
+		// A message arriving between pages moves the older ones to later
+		// offsets, so the next page repeats some.
+		added := slices.DeleteFunc(page, func(m Message) bool { _, dup := seen[m.GUID]; return dup })
+		for _, m := range added {
+			seen[m.GUID] = struct{}{}
+		}
+		messages = append(messages, added...)
+		// A page with nothing new means the server ignores the offset.
+		if len(page) < query.Limit || len(added) == 0 {
+			break
+		}
+		query.Offset += len(page)
+	}
+	return bb.convertChatQueryMessages(chatID, messages[:min(len(messages), limit)]), nil
 }
 
 // getMessageWith is the related data getMessage asks GET

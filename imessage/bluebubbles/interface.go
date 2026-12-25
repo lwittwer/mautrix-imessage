@@ -72,8 +72,6 @@ type MessageQueryRequest struct {
 	// every listed attachment can take BlueBubbles minutes, and the bridge
 	// only needs the listing. Downloads still get converted files.
 	ConvertAttachments bool `json:"convertAttachments"`
-	// Max caps the total across pages (0: no cap). The bridge only.
-	Max int `json:"-"`
 }
 
 // MessageQueryWith names related data for POST /api/v1/message/query. Its

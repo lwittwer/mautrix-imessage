@@ -1,9 +1,12 @@
 package bluebubbles
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -381,9 +384,6 @@ func TestBackfillQueries(t *testing.T) {
 		if body["chatGuid"] != dm || body["sort"] != "DESC" {
 			t.Errorf("query %d: chatGuid %v sort %v", i, body["chatGuid"], body["sort"])
 		}
-		if _, ok := body["max"]; ok {
-			t.Errorf("query %d: bridge-only max sent to BlueBubbles", i)
-		}
 		var with []string
 		for _, w := range body["with"].([]any) {
 			with = append(with, w.(string))
@@ -403,6 +403,119 @@ func TestBackfillQueries(t *testing.T) {
 	}
 	if second["after"] != float64(1700000000000) {
 		t.Errorf("GetMessagesSinceDate query: after %v", second["after"])
+	}
+}
+
+// chatHistory is a chat with count messages, h-1 the oldest, that answers
+// message queries by offset. Before each page after the first, arrivals more
+// messages come in.
+type chatHistory struct {
+	count, arrivals int
+	queries         []MessageQueryRequest
+}
+
+func (h *chatHistory) page(offset, limit int) (int, any) {
+	if len(h.queries) > 0 {
+		h.count += h.arrivals
+	}
+	h.queries = append(h.queries, MessageQueryRequest{Offset: offset, Limit: limit})
+	var messages []Message
+	for n := h.count - offset; n > 0 && len(messages) < limit; n-- {
+		messages = append(messages, Message{GUID: fmt.Sprintf("h-%d", n), DateCreated: 1700000000000 + int64(n), Text: "hi", Handle: Handle{Address: "+15551234567", Service: "iMessage"}})
+	}
+	return http.StatusOK, page(messages, int64(len(messages)), int64(h.count), int64(limit), int64(offset))
+}
+
+// Initial backfill gets the chat's newest messages up to its limit, oldest
+// first and each once, however many pages that takes. Limits that fit on one
+// page take one request.
+func TestInitialBackfillLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                   string
+		limit, count, arrivals int
+		chatRoute              bool
+		wantLimits             []int
+		want                   int
+	}{
+		{name: "small", limit: 100, count: 3000, wantLimits: []int{100}, want: 100},
+		{name: "one page", limit: 1000, count: 3000, wantLimits: []int{1000}, want: 1000},
+		{name: "one page of a short chat", limit: 1000, count: 30, wantLimits: []int{1000}, want: 30},
+		{name: "several pages", limit: 2500, count: 9000, wantLimits: []int{1000, 1000, 1000}, want: 2500},
+		{name: "chat shorter than the limit", limit: 5000, count: 1200, wantLimits: []int{1000, 1000}, want: 1200},
+		{name: "messages arriving between pages", limit: 3000, count: 9000, arrivals: 3, wantLimits: []int{1000, 1000, 1000, 1000}, want: 3000},
+		{name: "chat route", limit: 2500, count: 9000, chatRoute: true, wantLimits: []int{1000, 1000, 1000}, want: 2500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeBB(t)
+			h := &chatHistory{count: tc.count, arrivals: tc.arrivals}
+			if tc.chatRoute {
+				f.onChatMessages(dm, fail(http.StatusNotFound, "Not Found"))
+				f.on("GET /api/v1/chat/"+dm+"/message", func(req *bbRequest) (int, any) {
+					offset, offsetErr := strconv.Atoi(req.Query.Get("offset"))
+					limit, limitErr := strconv.Atoi(req.Query.Get("limit"))
+					if err := errors.Join(offsetErr, limitErr); err != nil {
+						return http.StatusBadRequest, err.Error()
+					}
+					return h.page(offset, limit)
+				})
+			} else {
+				f.onChatMessages(dm, func(req *bbRequest) (int, any) {
+					var query MessageQueryRequest
+					req.decode(t, &query)
+					return h.page(query.Offset, query.Limit)
+				})
+			}
+			bb, _ := f.connector()
+			msgs, err := bb.GetMessagesWithLimit(dm, tc.limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var limits []int
+			for _, q := range h.queries {
+				limits = append(limits, q.Limit)
+			}
+			if !slices.Equal(limits, tc.wantLimits) {
+				t.Errorf("page limits %v, want %v", limits, tc.wantLimits)
+			}
+			if len(msgs) != tc.want {
+				t.Fatalf("got %d messages, want %d", len(msgs), tc.want)
+			}
+			for i, msg := range msgs {
+				if want := fmt.Sprintf("h-%d", tc.count-tc.want+1+i); msg.Header().GUID != want {
+					t.Fatalf("message %d is %s, want %s", i, msg.Header().GUID, want)
+				}
+			}
+		})
+	}
+}
+
+// A page failing partway fails the whole initial backfill, and a server that
+// ignores the offset doesn't keep it going forever.
+func TestInitialBackfillBadPages(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	const broken, stuck = "iMessage;-;+15550000001", "iMessage;-;+15550000002"
+	f.onChatMessages(broken, func(req *bbRequest) (int, any) {
+		var query MessageQueryRequest
+		req.decode(t, &query)
+		if query.Offset > 0 {
+			return http.StatusInternalServerError, "database is locked"
+		}
+		return (&chatHistory{count: 9000}).page(0, query.Limit)
+	})
+	f.onChatMessages(stuck, func(req *bbRequest) (int, any) {
+		var query MessageQueryRequest
+		req.decode(t, &query)
+		return (&chatHistory{count: 9000}).page(0, query.Limit)
+	})
+	bb, _ := f.connector()
+	if msgs, err := bb.GetMessagesWithLimit(broken, 2500); err == nil || len(msgs) != 0 {
+		t.Errorf("a failed second page gave %d messages, %v", len(msgs), err)
+	}
+	if msgs, err := bb.GetMessagesWithLimit(stuck, 2500); err != nil || len(msgs) != maxQueryPage {
+		t.Errorf("a server ignoring the offset gave %d messages, %v", len(msgs), err)
 	}
 }
 
