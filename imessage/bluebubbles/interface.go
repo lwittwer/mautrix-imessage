@@ -210,6 +210,9 @@ type Attachment struct {
 	// duplicate marks the redundant row of an RCS attachment, which isn't
 	// bridged. See collapseRCSDuplicate.
 	duplicate bool
+	// alternate is another copy of the same file, to download if this one
+	// fails.
+	alternate *Attachment
 }
 
 // transferStateFinished is the TransferState of a file that is on the Mac.

@@ -285,6 +285,14 @@ func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download b
 			continue
 		}
 		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, bbAttachment)
+		if alternate := bbAttachment.alternate; err != nil && alternate != nil {
+			bb.log.Warn().Err(err).Str("attachmentGUID", bbAttachment.GUID).Str("alternateGUID", alternate.GUID).
+				Msg("Failed to download attachment, trying its other copy")
+			// If this fails too, the first error is the one to report.
+			if other, altErr := bb.downloadAttachment(alternate.GUID, alternate); altErr == nil {
+				downloaded, err = other, nil
+			}
+		}
 		if err != nil {
 			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}

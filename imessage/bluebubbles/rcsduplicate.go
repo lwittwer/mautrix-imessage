@@ -37,6 +37,9 @@ func referencedAttachments(raw Message) []string {
 // If the sizes differ, the shown row is usually a downscaled copy of the
 // other, so with both files on the Mac the larger one is kept. With neither
 // there, the pair is left alone: which one can still be fetched is unknown.
+//
+// With both files on the Mac, the dropped row becomes the kept row's
+// alternate, in case the kept one can't be downloaded after all.
 func collapseRCSDuplicate(raw Message) []Attachment {
 	service := raw.Handle.Service
 	if service == "" && len(raw.Chats) > 0 {
@@ -73,6 +76,11 @@ func collapseRCSDuplicate(raw Message) []Attachment {
 	out := slices.Clone(raw.Attachments)
 	if keepOther {
 		out[shown], out[other] = out[other], out[shown]
+	}
+	if shownOnMac && otherOnMac {
+		alternate := out[other]
+		alternate.onlyIfOnMac = true
+		out[shown].alternate = &alternate
 	}
 	out[other].duplicate = true
 	return out

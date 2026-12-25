@@ -3,6 +3,7 @@ package bluebubbles
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"testing"
@@ -158,6 +159,73 @@ func TestHistoryBridgesRCSPhotoOnce(t *testing.T) {
 				t.Errorf("%d requests for the dropped row", n)
 			}
 		})
+	}
+}
+
+// If the preferred copy can't be downloaded although both files are on the Mac,
+// the other is bridged in its place, without waiting for iCloud. If neither can
+// be, there is one failure notice.
+func TestRCSPhotoFallsBackToOtherCopy(t *testing.T) {
+	const shown, other = "/api/v1/attachment/at_0_M", "/api/v1/attachment/at_1_M"
+	notFound := fail(http.StatusNotFound, "missing")
+	for _, tc := range []struct {
+		name      string
+		edit      func(*Message)
+		broken    []string
+		want      string // "" for a failed download
+		preferred string
+		alternate string
+	}{
+		{"shown copy fails", nil, []string{shown + "/download"}, "at_1_M", shown, other},
+		{"shown copy's info fails", nil, []string{shown}, "at_1_M", shown, other},
+		{"shown row listed last", swapRows, []string{shown + "/download"}, "at_1_M", shown, other},
+		{"larger copy fails", resizeRow, []string{other + "/download"}, "at_0_M", other, shown},
+		{"both fail", nil, []string{shown + "/download", other + "/download"}, "", shown, other},
+	} {
+		// Recent messages wait for iCloud, but only for the preferred copy.
+		for _, age := range []time.Duration{time.Hour, 48 * time.Hour} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, age), func(t *testing.T) {
+				raw := rcsPhoto(t, 5, 5)
+				raw.DateCreated = time.Now().Add(-age).UnixMilli()
+				if tc.edit != nil {
+					tc.edit(&raw)
+				}
+				f, bb, _ := rcsFake(t, raw)
+				for _, path := range tc.broken {
+					f.on("GET "+path, notFound)
+				}
+				f.onChatMessages(rcsDM, reply([]Message{raw}))
+				history, err := bb.GetMessagesWithLimit(rcsDM, 50)
+				if err != nil || len(history) != 1 {
+					t.Fatalf("got %d messages, %v", len(history), err)
+				}
+				text := history[0].(*imessage.Text)
+				t.Cleanup(func() { imessage.RemoveTempFiles(text) })
+				if len(text.Attachments) != 1 {
+					t.Fatalf("got %d attachments, want 1", len(text.Attachments))
+				}
+				if tc.want == "" {
+					if _, ok := text.Attachments[0].(*imessage.FailedDownload); !ok {
+						t.Errorf("got %T, want a failed download", text.Attachments[0])
+					}
+				} else if data, err := os.ReadFile(localPath(t, text.Attachments[0])); err != nil || string(data) != tc.want {
+					t.Errorf("bridged %q (%v), want %q", data, err, tc.want)
+				}
+				wantForce := ""
+				if age > 24*time.Hour {
+					wantForce = "false"
+				}
+				for _, req := range f.log(http.MethodGet, tc.preferred+"/download") {
+					if got := req.Query.Get("force"); got != wantForce {
+						t.Errorf("preferred copy requested with force=%q, want %q", got, wantForce)
+					}
+				}
+				reqs := f.log(http.MethodGet, tc.alternate+"/download")
+				if len(reqs) != 1 || reqs[0].Query.Get("force") != "false" {
+					t.Errorf("want one download of the other copy with force=false, got %+v", reqs)
+				}
+			})
+		}
 	}
 }
 
