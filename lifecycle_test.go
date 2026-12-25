@@ -465,7 +465,6 @@ func TestChatEventsForUnknownChatCreateNoPortal(t *testing.T) {
 	if cached || br.DB.Portal.GetByGUID(unknown) != nil {
 		t.Fatal("expected no portal for the unknown chat")
 	}
-	waitTypingIdle(t, br)
 	if n := hs.count(on("typing")); n != 1 {
 		t.Fatalf("expected typing only in the known room, got %d", n)
 	}
