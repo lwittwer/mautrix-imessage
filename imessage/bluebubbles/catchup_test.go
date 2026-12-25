@@ -137,9 +137,7 @@ func TestCatchUpFindsOldEditsAndRetractions(t *testing.T) {
 		Text: "full edited text", Handle: handle("+15554445555"), Chats: []Chat{{GUID: "iMessage;-;+15554445555"}},
 	}}, 1, 1, 1, 0)))
 	bb, _ := f.connector()
-	if err := bb.runReconnectCatchUp(since); err != nil {
-		t.Fatal(err)
-	}
+	bb.runReconnectCatchUp(since)
 
 	got := map[string]imessage.Message{}
 	for msg, ok := recvMessage(bb, nil); ok; msg, ok = recvMessage(bb, nil) {
@@ -461,4 +459,29 @@ func TestBackfillEmptyChatDoesNotFallBack(t *testing.T) {
 	if n := f.count("GET", "/api/v1/chat/"); n != 0 {
 		t.Fatalf("expected no chat route fallback for an empty chat, got %d", n)
 	}
+}
+
+// If a catch-up fails partway, the next one starts where it did, though the
+// connection dropped again much later. After a success, it doesn't.
+func TestCatchUpResumesUnfinishedOne(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	missed := Message{
+		GUID: "missed", DateCreated: now.Add(-time.Hour).UnixMilli(), Text: "missed",
+		Handle: Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+	}
+	f.on("POST /api/v1/chat/query", reply(page([]Chat{{GUID: dm, LastMessage: &missed}}, 1, 1, 1000, 0)))
+	f.onChatMessages(dm, fail(http.StatusBadGateway, "down"))
+	bb, _ := f.connector()
+	bb.runReconnectCatchUp(now.Add(-2 * time.Hour))
+	noMessage(t, bb, "expected the first catch-up to fail")
+
+	f.onChatMessages(dm, reply(page([]Message{missed}, 1, 1, 100, 0)))
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	if msg := mustRecvMessage[*imessage.Text](t, bb); msg.GUID != "missed" {
+		t.Fatalf("got %s", msg.GUID)
+	}
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	noMessage(t, bb, "expected the third catch-up to start from its own disconnect")
 }

@@ -1,7 +1,6 @@
 package bluebubbles
 
 import (
-	"context"
 	"slices"
 	"time"
 
@@ -50,112 +49,20 @@ func (bb *blueBubbles) getChatsWithActivityAfter(since, editLookback time.Time) 
 	return active, nil
 }
 
-// catchUpMaxTries is how many catch-ups in a row may fail while the connection
-// stays up before the messages they missed are given up on. Without a limit, a
-// chat BlueBubbles can never list would make every later catch-up start from
-// the first failure.
-const catchUpMaxTries = 5
-
-// catchUpRoomPoll is how often catch-up checks whether the buffer has room.
-const catchUpRoomPoll = 50 * time.Millisecond
-
-// noteMissedSince makes the next catch-up start no later than since.
-func (bb *blueBubbles) noteMissedSince(since time.Time) {
-	bb.catchUpSinceMu.Lock()
-	defer bb.catchUpSinceMu.Unlock()
-	if bb.catchUpSince.IsZero() || since.Before(bb.catchUpSince) {
-		bb.catchUpSince = since
-	}
-}
-
-// takeMissedSince returns where to start a catch-up, or zero if none is
-// needed. Anything missed from now on is for the next one.
-func (bb *blueBubbles) takeMissedSince() time.Time {
-	bb.catchUpSinceMu.Lock()
-	defer bb.catchUpSinceMu.Unlock()
-	since := bb.catchUpSince
-	bb.catchUpSince = time.Time{}
-	return since
-}
-
-// waitForRoom waits until at most half of the event buffer is used. Catch-up
-// leaves the other half to live events, which are dropped if they don't fit.
-func (bb *blueBubbles) waitForRoom(ctx context.Context) error {
-	for len(bb.events) >= cap(bb.events)/2 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(catchUpRoomPoll):
-		}
-	}
-	return ctx.Err()
-}
-
-// requestCatchUp asks catchUpLoop to replay what was missed since since.
-func (bb *blueBubbles) requestCatchUp(since time.Time) {
-	bb.noteMissedSince(since)
-	select {
-	case bb.catchUpWake <- struct{}{}:
-	default:
-	}
-}
-
-// catchUpLoop runs the requested catch-ups one at a time. The start of one that
-// didn't reach every chat is kept for the next, so a connection that drops
-// again during a catch-up doesn't lose the chats it hadn't reached.
-func (bb *blueBubbles) catchUpLoop() {
-	ctx := bb.context()
-	var retry <-chan time.Time
-	tries := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-bb.catchUpWake:
-		case <-retry:
-		}
-		// After dropped events, first let the bridge handle the queued ones.
-		if bb.waitForRoom(ctx) != nil {
-			return
-		}
-		since := bb.takeMissedSince()
-		if since.IsZero() {
-			continue
-		}
-		retry = nil
-		connection := bb.reconnectCount.Load()
-		err := bb.runReconnectCatchUp(since)
-		switch {
-		case ctx.Err() != nil:
-			return
-		case err == nil:
-			tries = 0
-		case !bb.wsConnected.Load() || bb.reconnectCount.Load() != connection:
-			// The connection dropped again, so the failure says nothing about
-			// the chats. Reconnecting starts the next catch-up.
-			bb.noteMissedSince(since)
-		case tries+1 >= catchUpMaxTries:
-			bb.log.Error().Err(err).Time("since", since).Int("tries", tries+1).Msg("Giving up on reconnect catch-up sync, some messages may be missing")
-			tries = 0
-		default:
-			bb.noteMissedSince(since)
-			delay := bb.catchUpRetryDelay << tries
-			tries++
-			bb.log.Info().Time("since", since).Dur("delay", delay).Int("tries", tries).Msg("Will retry reconnect catch-up sync")
-			retry = time.After(delay)
-		}
-	}
-}
-
-// runReconnectCatchUp replays what was missed since since. It returns an error
-// if that may be incomplete.
-func (bb *blueBubbles) runReconnectCatchUp(since time.Time) error {
+func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	bb.catchUpMu.Lock()
 	defer bb.catchUpMu.Unlock()
 
-	ctx := bb.context()
-	if err := ctx.Err(); err != nil {
-		return err
+	if bb.context().Err() != nil {
+		return
+	}
+
+	// A catch-up that fails, such as when the connection drops again, leaves
+	// its start for the next one. If one chat keeps failing, give up after a day.
+	if bb.unfinishedSince.IsZero() || time.Since(bb.unfinishedAt) > 24*time.Hour {
+		bb.unfinishedSince, bb.unfinishedAt = since, time.Now()
+	} else if bb.unfinishedSince.Before(since) {
+		since = bb.unfinishedSince
 	}
 
 	editLookback := since.Add(-defaultEditRetractLookback)
@@ -169,14 +76,14 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) error {
 		bb.lastCatchUpMsgs = 0
 		bb.lastCatchUpErr = err.Error()
 		bb.healthMu.Unlock()
-		return err
+		return
 	}
 
 	totalEnqueued := 0
 	var firstErr error
 	for _, chat := range chats {
-		if err := ctx.Err(); err != nil {
-			return err
+		if bb.context().Err() != nil {
+			return
 		}
 		enqueued, chatErr := bb.catchUpChat(chat, since, editLookback)
 		if chatErr != nil {
@@ -187,6 +94,10 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) error {
 			continue
 		}
 		totalEnqueued += enqueued
+	}
+
+	if firstErr == nil {
+		bb.unfinishedSince = time.Time{}
 	}
 
 	bb.healthMu.Lock()
@@ -201,16 +112,12 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) error {
 	bb.healthMu.Unlock()
 
 	bb.log.Info().Int("chats", len(chats)).Int("messages", totalEnqueued).Time("since", since).Msg("Finished reconnect catch-up sync")
-	return firstErr
 }
 
 func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (int, error) {
-	ctx := bb.context()
 	chatID := chat.GUID
 	sinceMs := since.UnixMilli()
 	after := editLookback.UnixMilli()
-	bb.replayingChat.Store(&chatID)
-	defer bb.replayingChat.Store(nil)
 	rawMessages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
 		Limit:    100,
@@ -233,22 +140,9 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		seenGUIDs[guid] = struct{}{}
 	}
 
-	// Only the last of the changes that replace each other counts. Replaying an
-	// earlier one would put back a tapback, or a group name or photo, that its
-	// already bridged successor replaced.
-	last := make(map[changeSlot]string)
-	for _, raw := range candidates {
-		if slot, ok := bb.changeSlot(raw); ok {
-			last[slot] = raw.GUID
-		}
-	}
-
 	enqueued := 0
 	for _, raw := range candidates {
-		if slot, ok := bb.changeSlot(raw); ok && last[slot] != raw.GUID {
-			continue
-		}
-		if err := bb.waitForRoom(ctx); err != nil {
+		if err := bb.context().Err(); err != nil {
 			return enqueued, err
 		}
 		_, seen := seenGUIDs[raw.GUID]
@@ -267,33 +161,12 @@ func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (in
 		select {
 		case bb.events <- imessage.MessageEvent{Message: msg}:
 			enqueued++
-		case <-ctx.Done():
+		case <-bb.context().Done():
 			imessage.RemoveTempFiles(msg)
-			return enqueued, ctx.Err()
+			return enqueued, bb.context().Err()
 		}
 	}
 	return enqueued, nil
-}
-
-// changeSlot is what a change replaces: the chat's name or photo (itemType),
-// or its sender's tapback on a message part.
-type changeSlot struct {
-	itemType int
-	target   imessage.PartRef
-	isFromMe bool
-	sender   string
-}
-
-// changeSlot returns raw's slot, or false if raw doesn't replace anything.
-func (bb *blueBubbles) changeSlot(raw Message) (changeSlot, bool) {
-	if raw.ItemType == itemTypeName || raw.ItemType == itemTypeAvatar {
-		return changeSlot{itemType: raw.ItemType}, true
-	}
-	tapback := bb.convertTapback(raw, imessage.MessageHeader{})
-	if tapback == nil {
-		return changeSlot{}, false
-	}
-	return changeSlot{target: tapback.Target, isFromMe: raw.IsFromMe, sender: raw.Handle.Address}, true
 }
 
 // catchUpCandidates orders rawMessages (newest first) oldest first, so replies
