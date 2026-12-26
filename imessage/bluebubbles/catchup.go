@@ -57,6 +57,17 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		return
 	}
 
+	// A catch-up that fails, such as when the connection drops again, leaves
+	// its start for the next one. If one chat keeps failing, give up after a day.
+	if bb.unfinishedSince.IsZero() || time.Since(bb.unfinishedAt) > 24*time.Hour {
+		bb.unfinishedSince, bb.unfinishedAt = since, time.Now()
+	} else if bb.unfinishedSince.Before(since) {
+		since = bb.unfinishedSince
+	} else {
+		bb.unfinishedSince = since
+	}
+
+	startReconnect := bb.reconnectCount.Load()
 	editLookback := since.Add(-defaultEditRetractLookback)
 	bb.log.Info().Time("since", since).Time("editLookback", editLookback).Msg("Starting reconnect catch-up sync")
 	chats, err := bb.getChatsWithActivityAfter(since, editLookback)
@@ -83,9 +94,20 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 			if firstErr == nil {
 				firstErr = chatErr
 			}
+			// Once the websocket has dropped or reconnected, timing out on the
+			// other chats only holds catchUpMu and bbRequestLock, and the next
+			// catch-up starts from unfinishedSince anyway. While connected, one
+			// failing chat mustn't starve the rest.
+			if bb.disconnectedAt.Load() != 0 || bb.reconnectCount.Load() != startReconnect {
+				break
+			}
 			continue
 		}
 		totalEnqueued += enqueued
+	}
+
+	if firstErr == nil {
+		bb.unfinishedSince = time.Time{}
 	}
 
 	bb.healthMu.Lock()
