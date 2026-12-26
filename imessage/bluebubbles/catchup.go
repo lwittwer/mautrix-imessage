@@ -67,6 +67,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		bb.unfinishedSince = since
 	}
 
+	startReconnect := bb.reconnectCount.Load()
 	editLookback := since.Add(-defaultEditRetractLookback)
 	bb.log.Info().Time("since", since).Time("editLookback", editLookback).Msg("Starting reconnect catch-up sync")
 	chats, err := bb.getChatsWithActivityAfter(since, editLookback)
@@ -92,6 +93,13 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 			bb.log.Warn().Err(chatErr).Str("chatGUID", chat.GUID).Msg("Reconnect catch-up sync failed for chat")
 			if firstErr == nil {
 				firstErr = chatErr
+			}
+			// Once the websocket has dropped or reconnected, timing out on the
+			// other chats only holds catchUpMu and bbRequestLock, and the next
+			// catch-up starts from unfinishedSince anyway. While connected, one
+			// failing chat mustn't starve the rest.
+			if bb.disconnectedAt.Load() != 0 || bb.reconnectCount.Load() != startReconnect {
+				break
 			}
 			continue
 		}
