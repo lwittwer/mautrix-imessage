@@ -63,6 +63,8 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		bb.unfinishedSince, bb.unfinishedAt = since, time.Now()
 	} else if bb.unfinishedSince.Before(since) {
 		since = bb.unfinishedSince
+	} else {
+		bb.unfinishedSince = since
 	}
 
 	editLookback := since.Add(-defaultEditRetractLookback)

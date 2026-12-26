@@ -485,3 +485,33 @@ func TestCatchUpResumesUnfinishedOne(t *testing.T) {
 	bb.runReconnectCatchUp(now.Add(-time.Minute))
 	noMessage(t, bb, "expected the third catch-up to start from its own disconnect")
 }
+
+// If a catch-up that starts earlier than the unfinished one also fails, the
+// next one starts at the earlier time, and the day to give up isn't extended.
+func TestCatchUpKeepsEarlierUnfinishedStart(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	missed := Message{
+		GUID: "missed", DateCreated: now.Add(-time.Hour).UnixMilli(), Text: "missed",
+		Handle: Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+	}
+	// Recent enough that every catch-up queries the chat.
+	last := Message{GUID: "last", DateCreated: now.UnixMilli()}
+	f.on("POST /api/v1/chat/query", reply(page([]Chat{{GUID: dm, LastMessage: &last}}, 1, 1, 1000, 0)))
+	f.onChatMessages(dm, fail(http.StatusBadGateway, "down"))
+	bb, _ := f.connector()
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	failedAt := bb.unfinishedAt
+	bb.runReconnectCatchUp(now.Add(-2 * time.Hour))
+	noMessage(t, bb, "expected the first two catch-ups to fail")
+	if !bb.unfinishedAt.Equal(failedAt) {
+		t.Fatalf("first failure time moved from %s to %s", failedAt, bb.unfinishedAt)
+	}
+
+	f.onChatMessages(dm, reply(page([]Message{missed}, 1, 1, 100, 0)))
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	if msg := mustRecvMessage[*imessage.Text](t, bb); msg.GUID != "missed" {
+		t.Fatalf("got %s", msg.GUID)
+	}
+}
