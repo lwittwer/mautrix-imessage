@@ -123,6 +123,8 @@ type blueBubbles struct {
 	catchUpMu             sync.Mutex
 	unfinishedSince       time.Time // where the last catch-up started, if it failed
 	unfinishedAt          time.Time // when it first failed
+	prevFailedSince       time.Time // the last failed catch-up's own start, if it went back to unfinishedSince
+	prevFailedAt          time.Time // when that one ran
 	catchUpOverlap        time.Duration
 	catchUpChatScanWindow time.Duration
 

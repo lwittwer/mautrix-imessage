@@ -49,6 +49,34 @@ func (bb *blueBubbles) getChatsWithActivityAfter(since, editLookback time.Time) 
 	return active, nil
 }
 
+// catchUpWindow returns where a catch-up for a disconnect at since starts. One
+// that fails, such as when the connection drops again, leaves its start for the
+// next one. If one chat keeps failing, that start is given up after a day, for
+// the last failed catch-up's own since if that failed within the day. The
+// caller holds catchUpMu.
+func (bb *blueBubbles) catchUpWindow(since, now time.Time) time.Time {
+	dayAgo := now.Add(-24 * time.Hour)
+	if !bb.unfinishedSince.IsZero() && bb.unfinishedAt.Before(dayAgo) {
+		if !bb.prevFailedSince.IsZero() && !bb.prevFailedAt.Before(dayAgo) {
+			bb.unfinishedSince, bb.unfinishedAt = bb.prevFailedSince, bb.prevFailedAt
+		} else {
+			bb.unfinishedSince = time.Time{}
+		}
+		bb.prevFailedSince = time.Time{}
+	}
+
+	switch {
+	case bb.unfinishedSince.IsZero():
+		bb.unfinishedSince, bb.unfinishedAt = since, now
+	case bb.unfinishedSince.Before(since):
+		bb.prevFailedSince, bb.prevFailedAt = since, now
+		since = bb.unfinishedSince
+	default:
+		bb.unfinishedSince = since
+	}
+	return since
+}
+
 func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	bb.catchUpMu.Lock()
 	defer bb.catchUpMu.Unlock()
@@ -57,23 +85,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		return
 	}
 
-	// A catch-up that fails, such as when the connection drops again, leaves
-	// its start for the next one. If one chat keeps failing for a day, give up
-	// on what's older than that, but not on a more recent outage.
-	now := time.Now()
-	if dayAgo := now.Add(-24 * time.Hour); bb.unfinishedSince.IsZero() {
-		bb.unfinishedSince, bb.unfinishedAt = since, now
-	} else if bb.unfinishedAt.Before(dayAgo) {
-		if dayAgo.Before(since) {
-			since = dayAgo
-		}
-		bb.unfinishedSince, bb.unfinishedAt = since, now
-	} else if bb.unfinishedSince.Before(since) {
-		since = bb.unfinishedSince
-	} else {
-		bb.unfinishedSince = since
-	}
-
+	since = bb.catchUpWindow(since, time.Now())
 	startReconnect := bb.reconnectCount.Load()
 	editLookback := since.Add(-defaultEditRetractLookback)
 	bb.log.Info().Time("since", since).Time("editLookback", editLookback).Msg("Starting reconnect catch-up sync")
@@ -115,7 +127,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	}
 
 	if firstErr == nil {
-		bb.unfinishedSince = time.Time{}
+		bb.unfinishedSince, bb.prevFailedSince = time.Time{}, time.Time{}
 	}
 
 	bb.healthMu.Lock()

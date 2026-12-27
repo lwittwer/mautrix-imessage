@@ -627,3 +627,24 @@ func TestCatchUpGivesUpAfterADay(t *testing.T) {
 	}
 	noMessage(t, bb, "expected nothing else")
 }
+
+// A failure from days ago doesn't make the next catch-up go back further than
+// its own disconnect.
+func TestCatchUpForgetsOldFailure(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	older := Message{
+		GUID: "older", DateCreated: now.Add(-10 * time.Hour).UnixMilli(), Text: "older",
+		Handle: Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+	}
+	last := Message{GUID: "last", DateCreated: now.UnixMilli()}
+	f.on("POST /api/v1/chat/query", reply(page([]Chat{{GUID: dm, LastMessage: &last}}, 1, 1, 1000, 0)))
+	f.onChatMessages(dm, reply(page([]Message{older}, 1, 1, 100, 0)))
+	bb, _ := f.connector()
+	threeDaysAgo := now.Add(-72 * time.Hour)
+	bb.unfinishedSince, bb.unfinishedAt = threeDaysAgo.Add(-time.Hour), threeDaysAgo
+	bb.prevFailedSince, bb.prevFailedAt = threeDaysAgo.Add(-time.Minute), threeDaysAgo
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	noMessage(t, bb, "expected catch-up to start from its own disconnect")
+}
