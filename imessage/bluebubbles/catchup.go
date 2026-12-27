@@ -49,6 +49,34 @@ func (bb *blueBubbles) getChatsWithActivityAfter(since, editLookback time.Time) 
 	return active, nil
 }
 
+// catchUpWindow returns where a catch-up for a disconnect at since starts. One
+// that fails, such as when the connection drops again, leaves its start for the
+// next one. If one chat keeps failing, that start is given up after a day, for
+// the last failed catch-up's own since if that failed within the day. The
+// caller holds catchUpMu.
+func (bb *blueBubbles) catchUpWindow(since, now time.Time) time.Time {
+	dayAgo := now.Add(-24 * time.Hour)
+	if !bb.unfinishedSince.IsZero() && bb.unfinishedAt.Before(dayAgo) {
+		if !bb.prevFailedSince.IsZero() && !bb.prevFailedAt.Before(dayAgo) {
+			bb.unfinishedSince, bb.unfinishedAt = bb.prevFailedSince, bb.prevFailedAt
+		} else {
+			bb.unfinishedSince = time.Time{}
+		}
+		bb.prevFailedSince = time.Time{}
+	}
+
+	switch {
+	case bb.unfinishedSince.IsZero():
+		bb.unfinishedSince, bb.unfinishedAt = since, now
+	case bb.unfinishedSince.Before(since):
+		bb.prevFailedSince, bb.prevFailedAt = since, now
+		since = bb.unfinishedSince
+	default:
+		bb.unfinishedSince = since
+	}
+	return since
+}
+
 func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	bb.catchUpMu.Lock()
 	defer bb.catchUpMu.Unlock()
@@ -57,6 +85,8 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		return
 	}
 
+	since = bb.catchUpWindow(since, time.Now())
+	startReconnect := bb.reconnectCount.Load()
 	editLookback := since.Add(-defaultEditRetractLookback)
 	bb.log.Info().Time("since", since).Time("editLookback", editLookback).Msg("Starting reconnect catch-up sync")
 	chats, err := bb.getChatsWithActivityAfter(since, editLookback)
@@ -71,26 +101,38 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		return
 	}
 
-	totalEnqueued := 0
+	attempted, totalEnqueued := 0, 0
 	var firstErr error
 	for _, chat := range chats {
 		if bb.context().Err() != nil {
 			return
 		}
+		attempted++
 		enqueued, chatErr := bb.catchUpChat(chat, since, editLookback)
 		if chatErr != nil {
 			bb.log.Warn().Err(chatErr).Str("chatGUID", chat.GUID).Msg("Reconnect catch-up sync failed for chat")
 			if firstErr == nil {
 				firstErr = chatErr
 			}
+			// Once the websocket has dropped or reconnected, timing out on the
+			// other chats only holds catchUpMu and bbRequestLock, and the next
+			// catch-up starts from unfinishedSince anyway. While connected, one
+			// failing chat mustn't starve the rest.
+			if bb.disconnectedAt.Load() != 0 || bb.reconnectCount.Load() != startReconnect {
+				break
+			}
 			continue
 		}
 		totalEnqueued += enqueued
 	}
 
+	if firstErr == nil {
+		bb.unfinishedSince, bb.prevFailedSince = time.Time{}, time.Time{}
+	}
+
 	bb.healthMu.Lock()
 	bb.lastCatchUpAt = time.Now()
-	bb.lastCatchUpChats = len(chats)
+	bb.lastCatchUpChats = attempted
 	bb.lastCatchUpMsgs = totalEnqueued
 	if firstErr != nil {
 		bb.lastCatchUpErr = firstErr.Error()
@@ -99,7 +141,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	}
 	bb.healthMu.Unlock()
 
-	bb.log.Info().Int("chats", len(chats)).Int("messages", totalEnqueued).Time("since", since).Msg("Finished reconnect catch-up sync")
+	bb.log.Info().Int("chats", attempted).Int("messages", totalEnqueued).Time("since", since).Msg("Finished reconnect catch-up sync")
 }
 
 func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (int, error) {
