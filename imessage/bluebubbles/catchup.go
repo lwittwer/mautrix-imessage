@@ -58,9 +58,16 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	}
 
 	// A catch-up that fails, such as when the connection drops again, leaves
-	// its start for the next one. If one chat keeps failing, give up after a day.
-	if bb.unfinishedSince.IsZero() || time.Since(bb.unfinishedAt) > 24*time.Hour {
-		bb.unfinishedSince, bb.unfinishedAt = since, time.Now()
+	// its start for the next one. If one chat keeps failing for a day, give up
+	// on what's older than that, but not on a more recent outage.
+	now := time.Now()
+	if dayAgo := now.Add(-24 * time.Hour); bb.unfinishedSince.IsZero() {
+		bb.unfinishedSince, bb.unfinishedAt = since, now
+	} else if bb.unfinishedAt.Before(dayAgo) {
+		if dayAgo.Before(since) {
+			since = dayAgo
+		}
+		bb.unfinishedSince, bb.unfinishedAt = since, now
 	} else if bb.unfinishedSince.Before(since) {
 		since = bb.unfinishedSince
 	} else {
@@ -82,12 +89,13 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 		return
 	}
 
-	totalEnqueued := 0
+	attempted, totalEnqueued := 0, 0
 	var firstErr error
 	for _, chat := range chats {
 		if bb.context().Err() != nil {
 			return
 		}
+		attempted++
 		enqueued, chatErr := bb.catchUpChat(chat, since, editLookback)
 		if chatErr != nil {
 			bb.log.Warn().Err(chatErr).Str("chatGUID", chat.GUID).Msg("Reconnect catch-up sync failed for chat")
@@ -112,7 +120,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 
 	bb.healthMu.Lock()
 	bb.lastCatchUpAt = time.Now()
-	bb.lastCatchUpChats = len(chats)
+	bb.lastCatchUpChats = attempted
 	bb.lastCatchUpMsgs = totalEnqueued
 	if firstErr != nil {
 		bb.lastCatchUpErr = firstErr.Error()
@@ -121,7 +129,7 @@ func (bb *blueBubbles) runReconnectCatchUp(since time.Time) {
 	}
 	bb.healthMu.Unlock()
 
-	bb.log.Info().Int("chats", len(chats)).Int("messages", totalEnqueued).Time("since", since).Msg("Finished reconnect catch-up sync")
+	bb.log.Info().Int("chats", attempted).Int("messages", totalEnqueued).Time("since", since).Msg("Finished reconnect catch-up sync")
 }
 
 func (bb *blueBubbles) catchUpChat(chat Chat, since, editLookback time.Time) (int, error) {

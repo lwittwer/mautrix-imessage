@@ -566,6 +566,13 @@ func TestCatchUpStopsWhenConnectionDrops(t *testing.T) {
 			} else if msg := mustRecvMessage[*imessage.Text](t, bb); msg.GUID != "second" {
 				t.Fatalf("got %s", msg.GUID)
 			}
+			wantChats := 2
+			if tc.stops {
+				wantChats = 1
+			}
+			if bb.lastCatchUpChats != wantChats {
+				t.Fatalf("health reports %d chats, want %d", bb.lastCatchUpChats, wantChats)
+			}
 			if !bb.unfinishedSince.Equal(since) {
 				t.Fatalf("unfinishedSince is %s, want %s", bb.unfinishedSince, since)
 			}
@@ -584,4 +591,39 @@ func TestCatchUpStopsWhenConnectionDrops(t *testing.T) {
 			}
 		})
 	}
+}
+
+// After a day of failures, catch-up gives up on what's older than a day, but
+// still bridges what a more recent outage missed.
+func TestCatchUpGivesUpAfterADay(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	now := time.Now()
+	missedAt := func(guid string, ago time.Duration) Message {
+		return Message{
+			GUID: guid, DateCreated: now.Add(-ago).UnixMilli(), Text: guid,
+			Handle: Handle{Address: "+15551234567", Service: "iMessage"}, Chats: []Chat{{GUID: dm}},
+		}
+	}
+	old, recent := missedAt("old", 25*time.Hour), missedAt("recent", time.Hour)
+	last := Message{GUID: "last", DateCreated: now.UnixMilli()}
+	f.on("POST /api/v1/chat/query", reply(page([]Chat{{GUID: dm, LastMessage: &last}}, 1, 1, 1000, 0)))
+	f.onChatMessages(dm, fail(http.StatusBadGateway, "down"))
+	bb, _ := f.connector()
+
+	// Just before the day is up, a catch-up of the last two hours fails too.
+	bb.unfinishedSince, bb.unfinishedAt = now.Add(-26*time.Hour), now.Add(-24*time.Hour+time.Minute)
+	bb.runReconnectCatchUp(now.Add(-2 * time.Hour))
+	noMessage(t, bb, "expected the catch-up before the day is up to fail")
+	if want := now.Add(-26 * time.Hour); !bb.unfinishedSince.Equal(want) {
+		t.Fatalf("unfinishedSince is %s before the day is up, want %s", bb.unfinishedSince, want)
+	}
+
+	bb.unfinishedAt = bb.unfinishedAt.Add(-2 * time.Minute) // two minutes pass
+	f.onChatMessages(dm, reply(page([]Message{recent, old}, 2, 2, 100, 0)))
+	bb.runReconnectCatchUp(now.Add(-time.Minute))
+	if msg := mustRecvMessage[*imessage.Text](t, bb); msg.GUID != "recent" {
+		t.Fatalf("got %s, want recent", msg.GUID)
+	}
+	noMessage(t, bb, "expected nothing else")
 }
