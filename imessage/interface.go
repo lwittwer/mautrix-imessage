@@ -170,8 +170,7 @@ func SendFilePrepare(filename string, data []byte) (dir, filePath string, err er
 	}
 	filePath = filepath.Join(dir, filename)
 	if err = os.WriteFile(filePath, data, tempFilePermissions); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", "", fmt.Errorf("failed to write data to temp file: %w", err)
+		return "", "", errors.Join(fmt.Errorf("failed to write data to temp file: %w", err), os.RemoveAll(dir))
 	}
 	return dir, filePath, nil
 }
