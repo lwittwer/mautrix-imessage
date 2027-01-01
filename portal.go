@@ -528,11 +528,11 @@ type Portal struct {
 	// database, which it is once a live message is stored after it. Changing
 	// either takes br.portalsLock, and startupResume also takes backfillLock:
 	// a new room's backfill may start without the loop being parked. The
-	// exception is triggerHandled, which explains itself.
+	// exception is updateTrigger, which explains itself.
 	startupResume       *database.Message
 	backfillResumeSaved bool
-	// trigger is set if a live message created the room in this run. It is
-	// guarded by br.portalsLock.
+	// trigger is the live message that created the room, until it and
+	// everything queued behind it is handled. It is guarded by br.portalsLock.
 	trigger *roomTrigger
 
 	sendMu         sync.RWMutex
@@ -1109,7 +1109,6 @@ func (portal *Portal) handleMessageLoop() {
 			case imessage.MessageEvent:
 				thing = "iMessage"
 				portal.HandleiMessage(evt.Message)
-				portal.triggerHandled(evt.Message.Header().GUID)
 			case *imessage.ReadReceipt:
 				thing = "read receipt"
 				portal.HandleiMessageReadReceipt(evt)
@@ -1119,6 +1118,7 @@ func (portal *Portal) handleMessageLoop() {
 			case *imessage.TypingNotification, *imessage.ChatInfo:
 				thing = "unexpected event"
 			}
+			portal.updateTrigger(evt)
 		case resume := <-portal.loopPause:
 			thing = "loop pause"
 			start = time.Now()

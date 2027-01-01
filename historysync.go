@@ -198,27 +198,35 @@ func (portal *Portal) setTrigger(msg *imessage.MessageHeader, backfilled bool) {
 func (portal *Portal) pendingTrigger() *roomTrigger {
 	portal.bridge.portalsLock.Lock()
 	defer portal.bridge.portalsLock.Unlock()
-	if portal.trigger == nil || (portal.trigger.handled && len(portal.Events) == 0) {
-		return nil
+	if portal.trigger != nil && portal.trigger.handled && len(portal.Events) == 0 {
+		portal.trigger = nil
 	}
 	return portal.trigger
 }
 
-// triggerHandled notes that the loop has handled message guid. If that created
-// the room and the history before it is done, nothing is left to resume.
+// updateTrigger updates the trigger after the loop has handled evt. Once the
+// trigger is handled and the history before it is done, nothing is left to
+// resume. Once the queue is empty too, the trigger is forgotten, so that
+// later events don't keep a catch-up from running.
 //
 // The loop can't take backfillLock, but it doesn't need to: once the history is
 // done, another backfill only starts with the loop parked.
-func (portal *Portal) triggerHandled(guid string) {
+func (portal *Portal) updateTrigger(evt imessage.Event) {
 	portal.bridge.portalsLock.Lock()
 	defer portal.bridge.portalsLock.Unlock()
 	trigger := portal.trigger
-	if trigger == nil || trigger.handled || trigger.message.GUID != guid {
+	if trigger == nil {
 		return
 	}
-	trigger.handled = true
-	if trigger.backfilled {
-		portal.unlockedSetStartupResume(nil)
+	msg, ok := evt.(imessage.MessageEvent)
+	if ok && !trigger.handled && msg.Message.Header().GUID == trigger.message.GUID {
+		trigger.handled = true
+		if trigger.backfilled {
+			portal.unlockedSetStartupResume(nil)
+		}
+	}
+	if trigger.handled && trigger.backfilled && len(portal.Events) == 0 {
+		portal.trigger = nil
 	}
 }
 
@@ -414,20 +422,27 @@ func (portal *Portal) setStartupResume(resume *database.Message) {
 }
 
 // finishStartupResume clears the pending resume point after a backfill. If the
-// live message that created the room is still queued, triggerHandled clears it
-// instead. Otherwise a message from Matrix could be stored first, and if the
-// bridge then ended, the next start would resume after the queued one. The
-// caller holds backfillLock.
+// live message that created the room is still queued, it moves the resume point
+// to just before that message instead, and updateTrigger clears it. Otherwise a
+// message from Matrix could be stored first, and if the bridge then ended, the
+// next start would resume after the queued one. The caller holds backfillLock.
 func (portal *Portal) finishStartupResume() {
 	portal.bridge.portalsLock.Lock()
 	defer portal.bridge.portalsLock.Unlock()
-	if portal.trigger != nil {
-		portal.trigger.backfilled = true
-		if !portal.trigger.handled {
-			return
-		}
+	if portal.trigger == nil {
+		portal.unlockedSetStartupResume(nil)
+		return
 	}
-	portal.unlockedSetStartupResume(nil)
+	portal.trigger.backfilled = true
+	if portal.trigger.handled {
+		portal.unlockedSetStartupResume(nil)
+		return
+	}
+	// Catch-up starts 1 ms after the resume point, so it includes the message.
+	portal.startupResume = &database.Message{Timestamp: max(portal.trigger.message.Time.UnixMilli()-1, 0)}
+	if portal.backfillResumeSaved && !portal.stopped.Load() {
+		portal.setBackfillResume(portal.startupResume)
+	}
 }
 
 // unlockedSetStartupResume is setStartupResume with br.portalsLock held.

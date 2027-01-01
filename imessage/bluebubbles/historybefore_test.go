@@ -62,13 +62,18 @@ func TestHistoryBeforeMessage(t *testing.T) {
 				if chatRoute {
 					f.onChatMessages(dm, fail(http.StatusNotFound, "Not Found"))
 					f.on("GET /api/v1/chat/"+dm+"/message", func(req *bbRequest) (int, any) {
-						return serveBefore(t, req.Query.Get("before"), tc.limit, tc.messages)
+						limit, err := strconv.Atoi(req.Query.Get("limit"))
+						if err != nil || limit != tc.limit || req.Query.Get("sort") != "DESC" {
+							t.Errorf("unexpected query %v", req.Query)
+							return http.StatusBadRequest, "bad query"
+						}
+						return serveBefore(t, req.Query.Get("before"), limit, tc.messages)
 					})
 				} else {
 					f.onChatMessages(dm, func(req *bbRequest) (int, any) {
 						var query MessageQueryRequest
 						req.decode(t, &query)
-						if query.Before == nil || query.Limit != tc.limit {
+						if query.Before == nil || query.Limit != tc.limit || query.Sort != MessageQuerySortDesc {
 							t.Errorf("unexpected query %s", req.Body)
 							return http.StatusBadRequest, "bad query"
 						}

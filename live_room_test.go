@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -245,23 +246,16 @@ func TestStartupSyncBeforeLiveTrigger(t *testing.T) {
 			expectTimeline(t, hs, portal.MXID, want[:len(want)-2]...)
 
 			// Nor does it swallow the second message once the first is handled.
+			// The loop picks between its queue and a pause at random, so handle
+			// the first message as it does while it is parked.
 			resume := pausePortalLoop(t, portal)
-			sending, release := hs.gate(on("send", event.EventMessage.Type))
-			enqueueMessage(t, portal, first)
+			defer resume()
 			enqueueMessage(t, portal, second)
+			portal.HandleiMessage(first)
+			portal.updateTrigger(imessage.MessageEvent{Message: first})
+			portal.forwardBackfill()
+			expectTimeline(t, hs, portal.MXID, want[:len(want)-1]...)
 			resume()
-			waitClosed(t, sending, "the first live message")
-			synced := make(chan struct{})
-			go func() { defer close(synced); portal.sync(true, nil) }()
-			waitUntil(t, func() bool {
-				if portal.backfillLock.TryLock() {
-					portal.backfillLock.Unlock()
-					return false
-				}
-				return true
-			}, "startup sync to wait for the loop")
-			release()
-			waitClosed(t, synced, "startup sync")
 			waitUntil(t, func() bool { return stored(br, resumeChat, "second") }, "the second live message")
 			expectTimeline(t, hs, portal.MXID, want...)
 			expectLive(t, hs, "first", "second")
@@ -272,59 +266,132 @@ func TestStartupSyncBeforeLiveTrigger(t *testing.T) {
 			if n := im.callCount("GetMessagesBefore"); n != wantFetches {
 				t.Errorf("fetched the older history %d times, want %d", n, wantFetches)
 			}
-			if n := im.callCount("GetMessagesWithLimit"); n != 0 {
-				t.Errorf("fetched the history without a cutoff %d times", n)
+			for _, method := range []string{"GetMessagesWithLimit", "GetMessagesSinceDate"} {
+				if n := im.callCount(method); n != 0 {
+					t.Errorf("called %s, which has no cutoff, %d times", method, n)
+				}
 			}
 		})
 	}
 }
 
-// Once the live messages are handled, catch-up works in the room as in others.
+// Once the live messages are handled, catch-up works in the room as in others,
+// even with a new event queued.
 func TestCatchUpAfterLiveTrigger(t *testing.T) {
 	t.Parallel()
-	br, im, hs := newLiveRoomBridge(t)
-	live := agoText(resumeChat, "live", time.Second)
-	br.IMHandler.HandleMessage(live)
-	waitUntil(t, func() bool { return stored(br, resumeChat, "live") }, "the live message")
-	im.setHistory(live, agoText(resumeChat, "missed", 0))
-	portal := br.GetPortalByGUID(resumeChat)
-	portal.sync(true, nil)
-	expectTimeline(t, hs, portal.MXID, "live", "missed")
+	for name, behind := range map[string]imessage.Event{
+		"alone":          nil,
+		"message behind": imessage.MessageEvent{Message: agoText(resumeChat, "behind", 2*time.Second)},
+		"receipt behind": &imessage.ReadReceipt{ChatGUID: resumeChat, ReadUpTo: "unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := newLiveRoomBridge(t)
+			live := agoText(resumeChat, "live", 3*time.Second)
+			portal := br.GetPortalByGUID(resumeChat)
+			if err := portal.createMatrixRoomForMessage(live.Header()); err != nil {
+				t.Fatal(err)
+			}
+			waitBackfilled(t, portal)
+			resume := pausePortalLoop(t, portal)
+			defer resume()
+			enqueueMessage(t, portal, live)
+			if behind != nil {
+				portal.enqueue(behind, time.Second)
+			}
+			resume()
+			waitUntil(t, func() bool { return len(portal.Events) == 0 }, "the queue to drain")
+
+			// What startup sync does once it has parked the loop.
+			resume = pausePortalLoop(t, portal)
+			defer resume()
+			want := append(timeline(hs, portal.MXID), "missed")
+			next := agoText(resumeChat, "next", 0)
+			enqueueMessage(t, portal, next)
+			im.setHistory(live, agoText(resumeChat, "missed", time.Second))
+			portal.forwardBackfill()
+			expectTimeline(t, hs, portal.MXID, want...)
+		})
+	}
 }
 
 // If the bridge ends after the initial backfill but before the message that
-// created the room is stored, the next start bridges it, even if a message from
-// Matrix was stored meanwhile.
+// created the room is stored, the next start bridges it. That holds even if a
+// message from Matrix was stored meanwhile, and more messages than the initial
+// limit arrived before the next start.
 func TestInterruptedLiveTriggerIsRecovered(t *testing.T) {
 	t.Parallel()
-	for _, withHistory := range []bool{false, true} {
-		for _, matrixFirst := range []bool{false, true} {
-			t.Run(fmt.Sprintf("history=%v matrix=%v", withHistory, matrixFirst), func(t *testing.T) {
-				t.Parallel()
-				br, im, hs := newLiveRoomBridge(t)
-				live := agoText(resumeChat, "live", time.Second)
-				history, want := []imessage.Message{live}, []string{"live"}
-				if withHistory {
-					history, want = append(readHistory(resumeChat), live), []string{"old", love, "live"}
-				}
-				im.setHistory(history...)
-				portal := br.GetPortalByGUID(resumeChat)
-				if err := portal.createMatrixRoomForMessage(live.Header()); err != nil {
-					t.Fatal(err)
-				}
-				waitBackfilled(t, portal)
-				if matrixFirst {
-					portal.ReceiveMatrixEvent(nil, matrixText("$out", portal.MXID, "reply"))
-					waitUntil(t, func() bool { return stored(br, resumeChat, "sent-1") }, "the Matrix message")
-					expectResumeRow(t, br, "before the live message", "0")
-				}
-				stopTestBridge(t, br)
+	for _, tc := range []struct {
+		name                            string
+		withHistory, matrixFirst, burst bool
+	}{
+		{"no history", false, false, false},
+		{"history", true, false, false},
+		{"no history, Matrix message", false, true, false},
+		{"history, Matrix message", true, true, false},
+		{"no history, Matrix message, offline burst", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			br, im, hs := newLiveRoomBridge(t)
+			live := agoText(resumeChat, "live", time.Second)
+			history, want := []imessage.Message{live}, []string{"live"}
+			if tc.withHistory {
+				history, want = append(readHistory(resumeChat), live), []string{"old", love, "live"}
+			}
+			im.setHistory(history...)
+			portal := br.GetPortalByGUID(resumeChat)
+			if err := portal.createMatrixRoomForMessage(live.Header()); err != nil {
+				t.Fatal(err)
+			}
+			waitBackfilled(t, portal)
+			if tc.matrixFirst {
+				portal.ReceiveMatrixEvent(nil, matrixText("$out", portal.MXID, "reply"))
+				waitUntil(t, func() bool { return stored(br, resumeChat, "sent-1") }, "the Matrix message")
+				expectResumeRow(t, br, "before the live message", strconv.FormatInt(live.Time.UnixMilli()-1, 10))
+			}
+			stopTestBridge(t, br)
 
-				setJoined(hs, portal.MXID, testUser, map[string]any{"membership": "join"})
-				next, _ := startRun(t, br, hs, history...)
-				waitUntil(t, func() bool { return stored(next, resumeChat, "live") && len(resumeRows(t, next)) == 0 }, "the live message")
-				expectTimeline(t, hs, portal.MXID, want...)
-			})
-		}
+			limit := 100
+			if tc.burst {
+				limit = 2
+				for i := range limit + 1 {
+					guid := fmt.Sprintf("burst-%d", i)
+					// Newer than the Matrix message.
+					history = append(history, agoText(resumeChat, guid, -time.Duration(i+1)*time.Second))
+					want = append(want, guid)
+				}
+			}
+			setJoined(hs, portal.MXID, testUser, map[string]any{"membership": "join"})
+			next, nextIM := startRunWithLimit(t, br, hs, limit, history...)
+			waitUntil(t, func() bool { return nextIM.callCount("GetChatsWithMessagesAfter") > 0 }, "startup sync to finish")
+			expectTimeline(t, hs, portal.MXID, want...)
+			if rows := resumeRows(t, next); len(rows) != 0 {
+				t.Errorf("left resume points %v", rows)
+			}
+		})
 	}
+}
+
+// A resume point saved before the history was done moves along with it.
+func TestSavedResumeMovesToLiveTrigger(t *testing.T) {
+	t.Parallel()
+	br, im, _ := newLiveRoomBridge(t)
+	im.historyErr = errors.New("simulated failure")
+	live := agoText(resumeChat, "live", time.Second)
+	portal := br.GetPortalByGUID(resumeChat)
+	if err := portal.createMatrixRoomForMessage(live.Header()); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { return im.callCount("GetMessagesBefore") == 1 }, "the failed backfill")
+	portal.ReceiveMatrixEvent(nil, matrixText("$out", portal.MXID, "reply"))
+	waitUntil(t, func() bool { return stored(br, resumeChat, "sent-1") }, "the Matrix message")
+	expectResumeRow(t, br, "after the failed backfill", "0")
+	im.mu.Lock()
+	im.historyErr = nil
+	im.mu.Unlock()
+	portal.sync(true, nil)
+	expectResumeRow(t, br, "after the retry", strconv.FormatInt(live.Time.UnixMilli()-1, 10))
+	enqueueMessage(t, portal, live)
+	waitUntil(t, func() bool { return len(resumeRows(t, br)) == 0 }, "the resume point to be cleared")
 }
