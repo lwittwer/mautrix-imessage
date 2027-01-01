@@ -57,10 +57,12 @@ type API interface {
 	Capabilities() Capabilities
 	Health() ConnectorHealth
 
-	// GetMessagesSinceDate and GetMessagesWithLimit return history oldest
-	// first. Edited messages come back as Text with EditedAt set.
+	// GetMessagesSinceDate, GetMessagesWithLimit and GetMessagesBefore return
+	// history oldest first. Edited messages come back as Text with EditedAt set.
 	GetMessagesSinceDate(chatID string, minDate time.Time) ([]Message, error)
 	GetMessagesWithLimit(chatID string, limit int) ([]Message, error)
+	// GetMessagesBefore returns the newest messages older than msg, up to limit.
+	GetMessagesBefore(chatID string, msg *MessageHeader, limit int) ([]Message, error)
 	GetChatsWithMessagesAfter(minDate time.Time) ([]ChatIdentifier, error)
 	GetChatInfo(chatID string) (*ChatInfo, error)
 	// GetGroupAvatar returns nil if the group has no avatar.

@@ -61,6 +61,14 @@ func (portal *Portal) forwardBackfill() {
 		}
 	}()
 
+	trigger := portal.pendingTrigger()
+	if trigger != nil && trigger.backfilled {
+		// Startup sync got here before the loop handled what is queued. There is
+		// nothing else to fetch.
+		portal.log.Debugln("Not backfilling: the live messages that created the room are still queued")
+		return
+	}
+
 	var messages []imessage.Message
 	var err error
 	retry := portal.getTapbackRetry()
@@ -73,7 +81,7 @@ func (portal *Portal) forwardBackfill() {
 	}
 	initial := lastMessage == nil && portal.BackfillStartTS == 0
 	if initial {
-		messages, lastMessage, err = portal.fetchInitialBackfill()
+		messages, lastMessage, err = portal.fetchInitialBackfill(trigger)
 	}
 	if lastMessage != nil {
 		start = lastMessage.Time().Add(1 * time.Millisecond)
@@ -104,6 +112,7 @@ func (portal *Portal) forwardBackfill() {
 		portal.log.Errorln("Failed to fetch messages for backfilling:", err)
 		return
 	}
+	messages = trigger.dropLive(messages)
 	// Restore confirmed sends before selection applies any later removals.
 	portal.retryTapbackSaves(retry)
 	texts, tapbacks := portal.selectBackfill(messages, retry)
@@ -121,7 +130,7 @@ func (portal *Portal) forwardBackfill() {
 		if len(retry) > 0 {
 			portal.saveTapbackRetry(retry.retained(start))
 		}
-		portal.setStartupResume(nil)
+		portal.finishStartupResume()
 		return
 	}
 	portal.sendBackfill(texts, tapbacks, retry, start)
@@ -131,11 +140,19 @@ func (portal *Portal) forwardBackfill() {
 // If live messages were stored before an interrupted initial backfill, the
 // limit may not reach back to them. It then returns the first of them instead,
 // to catch up from there without a gap.
-func (portal *Portal) fetchInitialBackfill() ([]imessage.Message, *database.Message, error) {
+//
+// If trigger is set, it fetches the newest messages older than that instead.
+// Everything newer comes live, so that leaves no gap.
+func (portal *Portal) fetchInitialBackfill(trigger *roomTrigger) ([]imessage.Message, *database.Message, error) {
 	limit := portal.bridge.Config.Bridge.Backfill.InitialLimit
 	if limit <= 0 {
 		portal.log.Debugln("No initial backfill: initial limit is 0")
 		return nil, portal.bridge.DB.Message.GetFirstInChat(portal.GUID), nil
+	}
+	if trigger != nil {
+		portal.log.Debugfln("Fetching up to %d messages before %s for initial backfill", limit, trigger.message.GUID)
+		messages, err := portal.bridge.IM.GetMessagesBefore(portal.GUID, &trigger.message, limit)
+		return messages, nil, err
 	}
 	portal.log.Debugfln("Fetching up to %d messages for initial backfill", limit)
 	messages, err := portal.bridge.IM.GetMessagesWithLimit(portal.GUID, limit)
@@ -150,6 +167,75 @@ func (portal *Portal) fetchInitialBackfill() ([]imessage.Message, *database.Mess
 		imessage.RemoveTempFiles(msg)
 	}
 	return nil, first, nil
+}
+
+// roomTrigger is the live message that a room was created for. Until the loop
+// has handled it, a backfill must leave it and anything newer alone: whatever a
+// backfill bridges is sent without a notification, and then skipped as a
+// duplicate when its turn in the queue comes.
+type roomTrigger struct {
+	message imessage.MessageHeader
+	// backfilled is whether the history before message is done. Changing it
+	// also takes backfillLock.
+	backfilled bool
+	// handled is whether the loop has handled message, bridged or not.
+	handled bool
+}
+
+// setTrigger notes the live message that the room is being created for, if any.
+func (portal *Portal) setTrigger(msg *imessage.MessageHeader, backfilled bool) {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	portal.trigger = nil
+	if msg != nil {
+		portal.trigger = &roomTrigger{message: *msg, backfilled: backfilled}
+	}
+}
+
+// pendingTrigger returns the live message that the room was created for, until
+// it and everything queued behind it is handled. After that the room is
+// like any other. The caller holds backfillLock.
+func (portal *Portal) pendingTrigger() *roomTrigger {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if portal.trigger == nil || (portal.trigger.handled && len(portal.Events) == 0) {
+		return nil
+	}
+	return portal.trigger
+}
+
+// triggerHandled notes that the loop has handled message guid. If that created
+// the room and the history before it is done, nothing is left to resume.
+//
+// The loop can't take backfillLock, but it doesn't need to: once the history is
+// done, another backfill only starts with the loop parked.
+func (portal *Portal) triggerHandled(guid string) {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	trigger := portal.trigger
+	if trigger == nil || trigger.handled || trigger.message.GUID != guid {
+		return
+	}
+	trigger.handled = true
+	if trigger.backfilled {
+		portal.unlockedSetStartupResume(nil)
+	}
+}
+
+// dropLive removes the messages that will be handled live. The connector
+// already left them out of an initial backfill.
+func (trigger *roomTrigger) dropLive(messages []imessage.Message) []imessage.Message {
+	if trigger == nil {
+		return messages
+	}
+	return slices.DeleteFunc(messages, func(msg imessage.Message) bool {
+		header := msg.Header()
+		if header.GUID != trigger.message.GUID && header.Time.UnixMilli() < trigger.message.Time.UnixMilli() {
+			return false
+		}
+		imessage.RemoveTempFiles(msg)
+		return true
+	})
 }
 
 // dropTextsBefore removes the texts that a fetch widened to retry tapbacks
@@ -324,6 +410,28 @@ func (portal *Portal) loadStartupResume() {
 func (portal *Portal) setStartupResume(resume *database.Message) {
 	portal.bridge.portalsLock.Lock()
 	defer portal.bridge.portalsLock.Unlock()
+	portal.unlockedSetStartupResume(resume)
+}
+
+// finishStartupResume clears the pending resume point after a backfill. If the
+// live message that created the room is still queued, triggerHandled clears it
+// instead. Otherwise a message from Matrix could be stored first, and if the
+// bridge then ended, the next start would resume after the queued one. The
+// caller holds backfillLock.
+func (portal *Portal) finishStartupResume() {
+	portal.bridge.portalsLock.Lock()
+	defer portal.bridge.portalsLock.Unlock()
+	if portal.trigger != nil {
+		portal.trigger.backfilled = true
+		if !portal.trigger.handled {
+			return
+		}
+	}
+	portal.unlockedSetStartupResume(nil)
+}
+
+// unlockedSetStartupResume is setStartupResume with br.portalsLock held.
+func (portal *Portal) unlockedSetStartupResume(resume *database.Message) {
 	portal.startupResume = resume
 	// Deleting the portal already removed the row, and its GUID may be reused.
 	if portal.backfillResumeSaved && !portal.stopped.Load() {
@@ -861,7 +969,7 @@ func (portal *Portal) sendBackfill(texts []*imessage.Text, tapbacks []*imessage.
 		}
 	}
 
-	portal.setStartupResume(nil) // failed tapbacks have their own retry
+	portal.finishStartupResume() // failed tapbacks have their own retry
 
 	// Resolve reactions only after their target texts have been saved.
 	if len(tapbacks) > 0 {

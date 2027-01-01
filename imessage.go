@@ -135,7 +135,7 @@ func (imh *iMessageHandler) handleMessage(msg imessage.Message, retried bool) {
 			return
 		}
 		portal.log.Infoln("Creating Matrix room to handle message")
-		err := portal.CreateMatrixRoom(nil, nil)
+		err := portal.createMatrixRoomForMessage(header)
 		if err != nil {
 			imh.log.Warnfln("Failed to create Matrix room to handle message: %v", err)
 			imh.dropMessage(msg)
@@ -189,7 +189,7 @@ func (imh *iMessageHandler) enqueueInRedirectTarget(target *Portal, msg imessage
 		if !startsRoom(msg) {
 			return false
 		}
-		if err := target.CreateMatrixRoom(nil, nil); err != nil {
+		if err := target.createMatrixRoomForMessage(msg.Header()); err != nil {
 			imh.log.Warnfln("Failed to create Matrix room for redirect target %s: %v", target.GUID, err)
 			return false
 		}

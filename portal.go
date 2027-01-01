@@ -527,9 +527,13 @@ type Portal struct {
 	// 0 if there was none. backfillResumeSaved is whether it is also in the
 	// database, which it is once a live message is stored after it. Changing
 	// either takes br.portalsLock, and startupResume also takes backfillLock:
-	// a new room's backfill may start without the loop being parked.
+	// a new room's backfill may start without the loop being parked. The
+	// exception is triggerHandled, which explains itself.
 	startupResume       *database.Message
 	backfillResumeSaved bool
+	// trigger is set if a live message created the room in this run. It is
+	// guarded by br.portalsLock.
+	trigger *roomTrigger
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -1105,6 +1109,7 @@ func (portal *Portal) handleMessageLoop() {
 			case imessage.MessageEvent:
 				thing = "iMessage"
 				portal.HandleiMessage(evt.Message)
+				portal.triggerHandled(evt.Message.Header().GUID)
 			case *imessage.ReadReceipt:
 				thing = "read receipt"
 				portal.HandleiMessageReadReceipt(evt)
@@ -1491,6 +1496,17 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
+	return portal.createMatrixRoom(chatInfo, profileOverride, nil)
+}
+
+// createMatrixRoomForMessage creates the room for a live message, which the
+// caller then queues. The initial backfill stops before that message, so that
+// it and any later ones are bridged, and notified about, as live messages.
+func (portal *Portal) createMatrixRoomForMessage(msg *imessage.MessageHeader) error {
+	return portal.createMatrixRoom(nil, nil, msg)
+}
+
+func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride, liveMessage *imessage.MessageHeader) error {
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
 	if len(portal.MXID) > 0 {
@@ -1548,6 +1564,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		portal.pauseLoop(false)
 		portal.setStartupResume(&database.Message{})
 	}
+	portal.setTrigger(liveMessage, !doBackfill)
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
 	portal.Update(nil)
