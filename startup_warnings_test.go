@@ -12,6 +12,7 @@ import (
 	"maunium.net/go/mautrix/bridge/bridgeconfig"
 
 	"go.mau.fi/mautrix-imessage/config"
+	"go.mau.fi/mautrix-imessage/imessage/bluebubbles"
 )
 
 func TestLogStartupConfigWarnings(t *testing.T) {
@@ -55,6 +56,30 @@ func TestLogStartupConfigWarnings(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%+v: warned about %v, want %v", tc, got, tc.want)
+		}
+	}
+}
+
+func TestInitialLimitAboveMaximumWarns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		enable bool
+		limit  int
+		warns  bool
+	}{
+		{true, bluebubbles.MaxInitialBackfillLimit, false},
+		{true, bluebubbles.MaxInitialBackfillLimit + 1, true},
+		{false, bluebubbles.MaxInitialBackfillLimit + 1, false},
+	} {
+		cfg := &config.Config{}
+		cfg.Bridge.Backfill.Enable = tc.enable
+		cfg.Bridge.Backfill.InitialLimit = tc.limit
+
+		var buf bytes.Buffer
+		zlog := zerolog.New(&buf)
+		logStartupConfigWarnings(&zlog, cfg)
+		if got := strings.Contains(buf.String(), "bridge.backfill.initial_limit"); got != tc.warns {
+			t.Errorf("%+v: warned = %v, want %v: %s", tc, got, tc.warns, buf.String())
 		}
 	}
 }

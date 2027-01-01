@@ -201,6 +201,13 @@ func logStartupConfigWarnings(zlog *zerolog.Logger, cfg *config.Config) {
 			Str("option", "imessage.bluebubbles_custom_emoji_reactions").
 			Msg("bluebubbles_custom_emoji_reactions is enabled; older BlueBubbles servers only accept the 6 classic tapbacks on /api/v1/message/react, so verify server support before relying on custom emoji reactions")
 	}
+	if cfg.Bridge.Backfill.Enable && cfg.Bridge.Backfill.InitialLimit > bluebubbles.MaxInitialBackfillLimit {
+		zlog.Warn().
+			Str("option", "bridge.backfill.initial_limit").
+			Int("value", cfg.Bridge.Backfill.InitialLimit).
+			Int("maximum", bluebubbles.MaxInitialBackfillLimit).
+			Msg("initial_limit is above the maximum; only the newest messages up to the maximum will be backfilled into new rooms")
+	}
 	if cfg.BaseConfig == nil || cfg.Homeserver.Software != bridgeconfig.SoftwareHungry {
 		return
 	}

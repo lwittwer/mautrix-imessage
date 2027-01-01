@@ -14,6 +14,10 @@ import (
 // maxQueryPage is the largest page BlueBubbles serves for message and chat queries.
 const maxQueryPage = 1000
 
+// MaxInitialBackfillLimit is the most messages an initial backfill fetches,
+// because it only asks for one page.
+const MaxInitialBackfillLimit = maxQueryPage
+
 // queryChatMessages fetches query's page of messages and, when paginate is
 // set, every later page too.
 func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, paginate bool) ([]Message, error) {
@@ -222,7 +226,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time) ([
 func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessage.Message, error) {
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
-		Limit:    min(limit, maxQueryPage),
+		Limit:    min(limit, MaxInitialBackfillLimit),
 		Max:      limit,
 		With:     historyQueryWith(),
 		Sort:     MessageQuerySortDesc,
