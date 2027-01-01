@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	log "maunium.net/go/maulogger/v2"
@@ -34,6 +35,12 @@ type iMessageHandler struct {
 	log    log.Logger
 	stop   chan struct{}
 	typing chan typingUpdate
+
+	// typingWorker tracks typingLoop, and stopLock keeps it from starting
+	// once Stop has. It isn't in bridge.background, which is for jobs that
+	// finish on their own.
+	typingWorker sync.WaitGroup
+	stopLock     sync.Mutex
 }
 
 // typingUpdate is a typing notification resolved to its room. It holds no
@@ -55,7 +62,7 @@ func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
 
 func (imh *iMessageHandler) Start() {
 	events := imh.bridge.IM.Events()
-	imh.bridge.goBackground(imh.typingLoop)
+	imh.startTypingLoop()
 	for {
 		select {
 		case evt := <-events:
@@ -265,6 +272,18 @@ func (imh *iMessageHandler) enqueueTyping(notif *imessage.TypingNotification) {
 	}
 }
 
+// startTypingLoop runs typingLoop so that Stop waits for it, unless Stop has
+// already started.
+func (imh *iMessageHandler) startTypingLoop() {
+	imh.stopLock.Lock()
+	defer imh.stopLock.Unlock()
+	select {
+	case <-imh.stop:
+	default:
+		imh.typingWorker.Go(imh.typingLoop)
+	}
+}
+
 // typingLoop sends typing notifications apart from the event loop, so that a
 // slow request doesn't hold up messages. One loop keeps them in order.
 func (imh *iMessageHandler) typingLoop() {
@@ -338,6 +357,11 @@ func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
 	}
 }
 
+// Stop stops the event loop and waits for the typing worker. The bridge's
+// stop channel must already be closed, which cancels the request in flight.
 func (imh *iMessageHandler) Stop() {
+	imh.stopLock.Lock()
 	close(imh.stop)
+	imh.stopLock.Unlock()
+	imh.typingWorker.Wait()
 }
