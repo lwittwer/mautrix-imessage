@@ -57,10 +57,12 @@ type API interface {
 	Capabilities() Capabilities
 	Health() ConnectorHealth
 
-	// GetMessagesSinceDate and GetMessagesWithLimit return history oldest
-	// first. Edited messages come back as Text with EditedAt set.
+	// GetMessagesSinceDate, GetMessagesWithLimit and GetMessagesBefore return
+	// history oldest first. Edited messages come back as Text with EditedAt set.
 	GetMessagesSinceDate(chatID string, minDate time.Time) ([]Message, error)
 	GetMessagesWithLimit(chatID string, limit int) ([]Message, error)
+	// GetMessagesBefore returns the newest messages older than msg, up to limit.
+	GetMessagesBefore(chatID string, msg *MessageHeader, limit int) ([]Message, error)
 	GetChatsWithMessagesAfter(minDate time.Time) ([]ChatIdentifier, error)
 	GetChatInfo(chatID string) (*ChatInfo, error)
 	// GetGroupAvatar returns nil if the group has no avatar.
@@ -158,14 +160,19 @@ const (
 	tempDirPermissions  os.FileMode = 0700
 )
 
+// SendFilePrepare writes data to a file called filename in a new temp dir,
+// which the caller must remove. filename must be a plain name, not a path.
 func SendFilePrepare(filename string, data []byte) (dir, filePath string, err error) {
+	if filename == "" || filename == "." || filename == ".." || filename == string(filepath.Separator) || filepath.Base(filename) != filename {
+		return "", "", fmt.Errorf("invalid file name %q", filename)
+	}
 	dir, err = TempDir("mautrix-imessage-upload")
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create temp dir: %w", err)
 	}
 	filePath = filepath.Join(dir, filename)
 	if err = os.WriteFile(filePath, data, tempFilePermissions); err != nil {
-		return "", "", fmt.Errorf("failed to write data to temp file: %w", err)
+		return "", "", errors.Join(fmt.Errorf("failed to write data to temp file: %w", err), os.RemoveAll(dir))
 	}
 	return dir, filePath, nil
 }

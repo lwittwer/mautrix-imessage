@@ -527,9 +527,13 @@ type Portal struct {
 	// 0 if there was none. backfillResumeSaved is whether it is also in the
 	// database, which it is once a live message is stored after it. Changing
 	// either takes br.portalsLock, and startupResume also takes backfillLock:
-	// a new room's backfill may start without the loop being parked.
+	// a new room's backfill may start without the loop being parked. The
+	// exception is updateTrigger, which explains itself.
 	startupResume       *database.Message
 	backfillResumeSaved bool
+	// trigger is the live message that created the room, until it and
+	// everything queued behind it is handled. It is guarded by br.portalsLock.
+	trigger *roomTrigger
 
 	sendMu         sync.RWMutex
 	stopped        atomic.Bool
@@ -1114,6 +1118,7 @@ func (portal *Portal) handleMessageLoop() {
 			case *imessage.TypingNotification, *imessage.ChatInfo:
 				thing = "unexpected event"
 			}
+			portal.updateTrigger(evt)
 		case resume := <-portal.loopPause:
 			thing = "loop pause"
 			start = time.Now()
@@ -1491,6 +1496,17 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
+	return portal.createMatrixRoom(chatInfo, profileOverride, nil)
+}
+
+// createMatrixRoomForMessage creates the room for a live message, which the
+// caller then queues. The initial backfill stops before that message, so that
+// it and any later ones are bridged, and notified about, as live messages.
+func (portal *Portal) createMatrixRoomForMessage(msg *imessage.MessageHeader) error {
+	return portal.createMatrixRoom(nil, nil, msg)
+}
+
+func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride, liveMessage *imessage.MessageHeader) error {
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
 	if len(portal.MXID) > 0 {
@@ -1548,6 +1564,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		portal.pauseLoop(false)
 		portal.setStartupResume(&database.Message{})
 	}
+	portal.setTrigger(liveMessage, !doBackfill)
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
 	portal.Update(nil)
@@ -2127,8 +2144,9 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	if filename == "" {
-		filename = "file"
+	filename = filepath.Base(filename) // a name like ../x mustn't leave the temp dir
+	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
+		filename = "file" // the name was empty or had no file part
 	}
 	detectedMime := mimetype.Detect(data)
 	mimeType := detectedMime.String()

@@ -242,6 +242,21 @@ func (f *fakeIM) GetMessagesWithLimit(_ string, limit int) ([]imessage.Message, 
 	return messages[max(0, len(messages)-limit):], nil
 }
 
+// GetMessagesBefore returns the newest messages older than msg, oldest first.
+func (f *fakeIM) GetMessagesBefore(_ string, msg *imessage.MessageHeader, limit int) ([]imessage.Message, error) {
+	f.call("GetMessagesBefore")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	messages := slices.DeleteFunc(slices.Clone(f.history), func(m imessage.Message) bool {
+		return m.Header().GUID == msg.GUID || m.Header().Time.UnixMilli() >= msg.Time.UnixMilli()
+	})
+	slices.SortStableFunc(messages, func(a, b imessage.Message) int { return a.Header().Time.Compare(b.Header().Time) })
+	return messages[max(0, len(messages)-limit):], nil
+}
+
 func (f *fakeIM) GetChatsWithMessagesAfter(time.Time) ([]imessage.ChatIdentifier, error) {
 	f.call("GetChatsWithMessagesAfter")
 	f.mu.Lock()
