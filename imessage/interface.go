@@ -20,8 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -78,7 +76,7 @@ type API interface {
 	CreateGroup(guids []string, initialMessage string) (*CreateGroupResponse, error)
 
 	SendMessage(chatID, text string, replyTo string, replyToPart int) (*SendResponse, error)
-	SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool) (*SendResponse, error)
+	SendFile(chatID, text, filename string, data []byte, replyTo string, replyToPart int, mimeType string, voiceMemo bool) (*SendResponse, error)
 	SendTapback(chatID, targetGUID string, targetPart int, tapback TapbackType, remove bool) (*SendResponse, error)
 	SendCustomEmojiTapback(chatID, targetGUID string, targetPart int, emoji string, remove bool) (*SendResponse, error)
 	// UnsendMessage unsends one part of a message. wholeMessage reports
@@ -153,34 +151,4 @@ func (pc *PlatformConfig) Validate() error {
 		return errors.New("imessage.bluebubbles_url must include a host")
 	}
 	return nil
-}
-
-const (
-	tempFilePermissions os.FileMode = 0640
-	tempDirPermissions  os.FileMode = 0700
-)
-
-// SendFilePrepare writes data to a file called filename in a new temp dir,
-// which the caller must remove. filename must be a plain name, not a path.
-func SendFilePrepare(filename string, data []byte) (dir, filePath string, err error) {
-	if filename == "" || filename == "." || filename == ".." || filename == string(filepath.Separator) || filepath.Base(filename) != filename {
-		return "", "", fmt.Errorf("invalid file name %q", filename)
-	}
-	dir, err = TempDir("mautrix-imessage-upload")
-	if err != nil {
-		return "", "", fmt.Errorf("failed to create temp dir: %w", err)
-	}
-	filePath = filepath.Join(dir, filename)
-	if err = os.WriteFile(filePath, data, tempFilePermissions); err != nil {
-		return "", "", errors.Join(fmt.Errorf("failed to write data to temp file: %w", err), os.RemoveAll(dir))
-	}
-	return dir, filePath, nil
-}
-
-func TempDir(name string) (string, error) {
-	path, err := os.MkdirTemp("", name)
-	if err != nil {
-		return "", err
-	}
-	return path, os.Chmod(path, tempDirPermissions)
 }

@@ -240,9 +240,8 @@ func TestErrorsDoNotLeakPassword(t *testing.T) {
 	fb := newFakeBridge("http://127.0.0.1:1", secret)
 	bb := New(fb).(*blueBubbles)
 	bb.usingPrivateAPI.Store(true)
-	file := writeTestFile(t, "test.txt", []byte("hello"))
 	_, sendErr := bb.SendMessage(dm, "hi", "", 0)
-	_, fileErr := bb.SendFile(dm, "", "test.txt", file, "", 0, "text/plain", false)
+	_, fileErr := bb.SendFile(dm, "", "test.txt", []byte("hello"), "", 0, "text/plain", false)
 	_, downloadErr := bb.downloadAttachment("att-1", nil)
 	_, wsErr := bb.connectToWebSocket()
 	for name, err := range map[string]error{"contacts": bb.RefreshContactList(), "send": sendErr, "file": fileErr, "download": downloadErr, "websocket": wsErr} {

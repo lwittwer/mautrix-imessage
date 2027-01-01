@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -61,8 +62,7 @@ func TestAnalyzeAudioPCM(t *testing.T) {
 }
 
 // Files sent from Matrix without an extension get one from their content,
-// since Messages.app relies on it. Any directory in the name is dropped,
-// and the temp file is removed after sending.
+// since Messages.app relies on it. Any directory in the name is dropped.
 func TestOutgoingMediaExtensionInference(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -100,15 +100,8 @@ func TestOutgoingMediaExtensionInference(t *testing.T) {
 			t.Fatalf("%q: expected a file send", tc.in)
 		}
 		got := sent[i]
-		if got.FileName != tc.out || filepath.Base(got.Path) != tc.out || got.MimeType != tc.wantMimeType || len(got.Data) == 0 {
-			t.Errorf("%q: sent %q at %q as %s (%d bytes), want %q as %s", tc.in, got.FileName, filepath.Base(got.Path), got.MimeType, len(got.Data), tc.out, tc.wantMimeType)
-		}
-		dir := filepath.Dir(got.Path)
-		if !strings.HasPrefix(filepath.Base(dir), "mautrix-imessage-upload") {
-			t.Errorf("%q: %s is not directly inside an upload temp dir", tc.in, got.Path)
-		}
-		if !fileGone(got.Path) || !fileGone(dir) {
-			t.Errorf("%q: %s was not removed", tc.in, dir)
+		if got.FileName != tc.out || got.MimeType != tc.wantMimeType || !bytes.Equal(got.Data, tc.data) {
+			t.Errorf("%q: sent %q as %s (%d bytes), want %q as %s (%d bytes)", tc.in, got.FileName, got.MimeType, len(got.Data), tc.out, tc.wantMimeType, len(tc.data))
 		}
 	}
 }

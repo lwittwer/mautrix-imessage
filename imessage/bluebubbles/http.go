@@ -192,8 +192,20 @@ func (bb *blueBubbles) newRequest(r apiRequest) (*http.Request, error) {
 	return req, nil
 }
 
+// multipartPartOverhead is more than the boundary and headers of one part
+// take, not counting the field and file names.
+const multipartPartOverhead = 256
+
 func (f form) encode() (*bytes.Buffer, string, error) {
+	// Reserve the whole body up front: if even the closing boundary didn't
+	// fit, the buffer would double and copy the file again. Escaping makes a
+	// name at most three times longer.
+	size := len(f.file) + 3*(len(f.fileKey)+len(f.fileName)) + 2*multipartPartOverhead
+	for key, value := range f.fields {
+		size += 3*len(key) + len(value) + multipartPartOverhead
+	}
 	var buf bytes.Buffer
+	buf.Grow(size)
 	w := multipart.NewWriter(&buf)
 	for key, value := range f.fields {
 		if err := w.WriteField(key, value); err != nil {

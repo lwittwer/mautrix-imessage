@@ -1,7 +1,10 @@
 package bluebubbles
 
 import (
+	"bytes"
 	"errors"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -15,7 +18,6 @@ func TestSendFile(t *testing.T) {
 	f := newFakeBB(t)
 	f.on("POST /api/v1/message/attachment", reply(Message{GUID: "att-msg-1", DateCreated: 1700000000000}))
 	bb, _ := f.connector()
-	path := writeTestFile(t, "upload.tmp", []byte("png-bytes"))
 
 	f.on("POST /api/v1/message/text", reply(Message{GUID: "caption-msg-1", DateCreated: 1700000000000}))
 	cases := []struct {
@@ -24,7 +26,7 @@ func TestSendFile(t *testing.T) {
 	}{{false, ""}, {true, "look at this"}, {false, "plain caption"}}
 	for _, tc := range cases {
 		bb.usingPrivateAPI.Store(tc.privateAPI)
-		resp, err := bb.SendFile(dm, tc.caption, "vacation.png", path, "", 0, "image/png", false)
+		resp, err := bb.SendFile(dm, tc.caption, "vacation.png", []byte("png-bytes"), "", 0, "image/png", false)
 		if err != nil || resp.ChatGUID != dm || resp.Service != "iMessage" {
 			t.Fatalf("%+v: %+v, %v", tc, resp, err)
 		}
@@ -36,6 +38,8 @@ func TestSendFile(t *testing.T) {
 	for i, req := range sent {
 		if files := req.Form.File["attachment"]; len(files) != 1 || files[0].Filename != "vacation.png" {
 			t.Errorf("upload %d: expected the real filename, got %+v", i, files)
+		} else if got := readFormFile(t, files[0]); got != "png-bytes" {
+			t.Errorf("upload %d: got content %q", i, got)
 		}
 	}
 	// The caption goes in the subject, which needs the Private API.
@@ -213,5 +217,62 @@ func TestTapbacks(t *testing.T) {
 	sent[len(sent)-1].decode(t, &last)
 	if last.PartIndex != 2 {
 		t.Fatalf("expected part 2, got %d", last.PartIndex)
+	}
+}
+
+func readFormFile(t *testing.T, header *multipart.FileHeader) string {
+	t.Helper()
+	file, err := header.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(file)
+	if err = errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A name with no file part is replaced with a default.
+func TestSendFileDefaultName(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.on("POST /api/v1/message/attachment", reply(Message{GUID: "att-msg-1", DateCreated: 1700000000000}))
+	bb, _ := f.connector()
+	names := []string{"", ".", "..", "/"}
+	for _, name := range names {
+		if _, err := bb.SendFile(dm, "", name, []byte("data"), "", 0, "text/plain", false); err != nil {
+			t.Fatalf("%q: %v", name, err)
+		}
+	}
+	sent := f.log("POST", "/api/v1/message/attachment")
+	if len(sent) != len(names) {
+		t.Fatalf("expected %d uploads, got %d", len(names), len(sent))
+	}
+	for i, req := range sent {
+		if files := req.Form.File["attachment"]; len(files) != 1 || files[0].Filename != "attachment" {
+			t.Errorf("%q: got files %+v", names[i], files)
+		}
+		if got := req.Form.Value["name"]; len(got) != 1 || got[0] != "attachment" {
+			t.Errorf("%q: got name %q", names[i], got)
+		}
+	}
+}
+
+// The upload buffer is sized once, so it never doubles to fit the last bytes,
+// wherever the total length falls within an allocation size class.
+func TestFormEncodeDoesNotRegrow(t *testing.T) {
+	t.Parallel()
+	const base, slack = 64 << 10, 16 << 10
+	fields := map[string]string{"chatGuid": dm, "subject": strings.Repeat("caption ", 100)}
+	for extra := 0; extra < 8<<10; extra += 32 {
+		file := bytes.Repeat([]byte("x"), base+extra)
+		buf, _, err := form{fields: fields, fileKey: "attachment", fileName: strings.Repeat("\r", 200), file: file}.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf.Cap() > len(file)+slack {
+			t.Fatalf("a %d-byte file took a %d-byte buffer", len(file), buf.Cap())
+		}
 	}
 }

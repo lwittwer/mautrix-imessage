@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -2144,7 +2143,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	filename = filepath.Base(filename) // a name like ../x mustn't leave the temp dir
+	filename = filepath.Base(filename) // drop any directory, as in ../x
 	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
 		filename = "file" // the name was empty or had no file part
 	}
@@ -2161,34 +2160,23 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	var dir, filePath string
-	dir, filePath, err = imessage.SendFilePrepare(filename, data)
-	if err != nil {
-		portal.log.Errorfln("failed to prepare to send file: %v", err)
-		return
-	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			portal.log.Warnfln("Failed to remove temp dir %s: %v", dir, err)
-		}
-	}()
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
 	// Only convert when sending to iMessage. SMS/RCS users probably don't want CAF.
 	if portal.effectiveService() == "iMessage" && isMSC3245Voice && strings.HasPrefix(mimeType, "audio/") {
-		filePath, err = convertVoiceMemoToCAF(context.TODO(), filePath)
-		mimeType = "audio/x-caf"
-		isVoiceMemo = true
-		filename = filepath.Base(filePath)
-
+		ext := filepath.Ext(filename)
+		data, err = portal.convertVoiceMemoToCAF(context.TODO(), data, ext)
 		if err != nil {
-			log.Errorfln("Failed to transcode voice message to CAF. Error: %v", err)
+			portal.log.Errorfln("Failed to transcode voice message to CAF. Error: %v", err)
 			return
 		}
+		mimeType = "audio/x-caf"
+		isVoiceMemo = true
+		filename = strings.TrimSuffix(filename, ext) + ".caf"
 	}
 
-	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo)
+	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, data, messageReplyID, messageReplyPart, mimeType, isVoiceMemo)
 	return
 }
 

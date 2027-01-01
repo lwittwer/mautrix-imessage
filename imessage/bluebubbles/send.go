@@ -7,8 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -172,17 +170,11 @@ func (bb *blueBubbles) EditMessage(chatID string, targetGUID string, newText str
 	return buildSendResponse(chatID, msg), nil
 }
 
-func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, _ string, voiceMemo bool) (*imessage.SendResponse, error) {
+func (bb *blueBubbles) SendFile(chatID, text, filename string, data []byte, replyTo string, replyToPart int, _ string, voiceMemo bool) (*imessage.SendResponse, error) {
 	bb.log.Trace().Str("chatID", chatID).Str("filename", filename).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Bool("voiceMemo", voiceMemo).Msg("SendFile")
 
-	data, err := os.ReadFile(pathOnDisk) //nolint:gosec // G304: pathOnDisk is the bridge's own temp file from SendFilePrepare
-	if err != nil {
-		return nil, err
-	}
-	if filename == "" {
-		filename = filepath.Base(pathOnDisk)
-	}
-	if filename == "" || filename == "." || filename == "/" {
+	switch filename {
+	case "", ".", "..", "/":
 		filename = "attachment"
 	}
 
