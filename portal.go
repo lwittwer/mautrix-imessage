@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -1994,6 +1993,7 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 
 	var err error
 	var resp *imessage.SendResponse
+	var dedupKey string // what the echo is matched by if the send times out
 	var wasEdit bool
 
 	if editEventID != "" {
@@ -2016,9 +2016,10 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 		if msg.MsgType == event.MsgEmote {
 			msg.Body = "/me " + msg.Body
 		}
+		dedupKey = msg.Body
 		resp, err = portal.bridge.IM.SendMessage(portal.GUID, msg.Body, messageReplyID, messageReplyPart)
 	} else if len(msg.URL) > 0 || msg.File != nil {
-		resp, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart)
+		resp, dedupKey, err = portal.handleMatrixMedia(msg, evt, messageReplyID, messageReplyPart)
 	}
 
 	if err != nil {
@@ -2032,10 +2033,6 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 			humanReadable = "Timed out waiting for remote server response; message may still be delivered"
 			_, isVoice := evt.Content.Raw["org.matrix.msc3245.voice"]
 			if !wasEdit && !isVoice && !foreignRoom {
-				dedupKey := msg.Body
-				if msg.FileName != "" {
-					dedupKey = msg.FileName
-				}
 				portal.addTimeoutDedup(evt.ID, dedupKey)
 			}
 		}
@@ -2068,10 +2065,11 @@ func (portal *Portal) HandleMatrixMessage(evt *event.Event) {
 	}
 }
 
-func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *event.Event, messageReplyID string, messageReplyPart int) (*imessage.SendResponse, error) {
+// handleMatrixMedia sends a media message. dedupKey is the text or file name
+// that was sent, which its echo will have; it's empty if nothing was sent.
+func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *event.Event, messageReplyID string, messageReplyPart int) (resp *imessage.SendResponse, dedupKey string, err error) {
 	var url id.ContentURI
 	var file *event.EncryptedFileInfo
-	var err error
 	if msg.File != nil {
 		file = msg.File
 		url, err = msg.File.URL.Parse()
@@ -2081,7 +2079,7 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 	if err != nil {
 		portal.sendErrorMessage(evt, fmt.Errorf("malformed attachment URL: %w", err), "malformed attachment URL", true, status.MsgStatusPermFailure)
 		portal.log.Warnfln("Malformed content URI in %s: %v", evt.ID, err)
-		return nil, nil
+		return nil, "", nil
 	}
 	var caption string
 	filename := msg.Body
@@ -2099,7 +2097,7 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 		var mediaURL string
 		mediaURL, err = portal.bridge.createMediaViewerURL(&evt.Content)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create media viewer URL: %w", err)
+			return nil, "", fmt.Errorf("failed to create media viewer URL: %w", err)
 		}
 		if len(caption) > 0 {
 			caption += ": "
@@ -2120,14 +2118,17 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 			hasUsableThumbnail = err == nil && !url.IsEmpty()
 		}
 		if !hasUsableThumbnail {
-			return portal.bridge.IM.SendMessage(portal.GUID, caption, messageReplyID, messageReplyPart)
+			resp, err = portal.bridge.IM.SendMessage(portal.GUID, caption, messageReplyID, messageReplyPart)
+			return resp, caption, err
 		}
 	}
 
 	return portal.handleMatrixMediaDirect(url, file, filename, caption, evt, messageReplyID, messageReplyPart)
 }
 
-func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.EncryptedFileInfo, filename, caption string, evt *event.Event, messageReplyID string, messageReplyPart int) (resp *imessage.SendResponse, err error) {
+// handleMatrixMediaDirect downloads and sends a file. dedupKey is the file name
+// it was sent with, or empty if it wasn't sent.
+func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.EncryptedFileInfo, filename, caption string, evt *event.Event, messageReplyID string, messageReplyPart int) (resp *imessage.SendResponse, dedupKey string, err error) {
 	var data []byte
 	data, err = portal.MainIntent().DownloadBytes(url)
 	if err != nil {
@@ -2144,7 +2145,7 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	filename = filepath.Base(filename) // a name like ../x mustn't leave the temp dir
+	filename = filepath.Base(filename) // drop any directory, as in ../x
 	if filename == "." || filename == ".." || filename == string(filepath.Separator) {
 		filename = "file" // the name was empty or had no file part
 	}
@@ -2161,34 +2162,24 @@ func (portal *Portal) handleMatrixMediaDirect(url id.ContentURI, file *event.Enc
 		}
 	}
 
-	var dir, filePath string
-	dir, filePath, err = imessage.SendFilePrepare(filename, data)
-	if err != nil {
-		portal.log.Errorfln("failed to prepare to send file: %v", err)
-		return
-	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			portal.log.Warnfln("Failed to remove temp dir %s: %v", dir, err)
-		}
-	}()
 	isVoiceMemo := false
 	_, isMSC3245Voice := evt.Content.Raw["org.matrix.msc3245.voice"]
 
 	// Only convert when sending to iMessage. SMS/RCS users probably don't want CAF.
 	if portal.effectiveService() == "iMessage" && isMSC3245Voice && strings.HasPrefix(mimeType, "audio/") {
-		filePath, err = convertVoiceMemoToCAF(context.TODO(), filePath)
-		mimeType = "audio/x-caf"
-		isVoiceMemo = true
-		filename = filepath.Base(filePath)
-
+		ext := filepath.Ext(filename)
+		data, err = portal.convertVoiceMemoToCAF(context.TODO(), data)
 		if err != nil {
-			log.Errorfln("Failed to transcode voice message to CAF. Error: %v", err)
+			portal.log.Errorfln("Failed to transcode voice message to CAF. Error: %v", err)
 			return
 		}
+		mimeType = "audio/x-caf"
+		isVoiceMemo = true
+		filename = strings.TrimSuffix(filename, ext) + ".caf"
 	}
 
-	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, filePath, messageReplyID, messageReplyPart, mimeType, isVoiceMemo)
+	dedupKey = filename
+	resp, err = portal.bridge.IM.SendFile(portal.GUID, caption, filename, data, messageReplyID, messageReplyPart, mimeType, isVoiceMemo)
 	return
 }
 

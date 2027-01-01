@@ -15,31 +15,44 @@ import (
 	"go.mau.fi/util/exmime"
 )
 
-// convertVoiceMemoToCAF converts an audio file to Opus in a CAF container, the
-// format iMessage uses for audio messages, and returns the new file's path.
+// convertVoiceMemoToCAF converts audio data to Opus in a CAF container, the
+// format iMessage uses for audio messages.
 //
 // It uses macOS's afconvert rather than ffmpeg: FFmpeg 8.1 and newer refuse to
 // mux Opus into CAF, and Core Audio reads the formats Matrix clients send voice
 // messages in (Ogg/Opus, M4A/AAC).
-func convertVoiceMemoToCAF(ctx context.Context, inputPath string) (string, error) {
-	// The input's name comes from Matrix and may already end in .caf. Compare
-	// case-insensitively: macOS volumes usually are, so "voice.CAF" and
-	// "voice.caf" are the same file.
-	ext := filepath.Ext(inputPath)
-	cafPath := strings.TrimSuffix(inputPath, ext) + ".caf"
-	if strings.EqualFold(ext, ".caf") {
-		cafPath = strings.TrimSuffix(inputPath, ext) + "-opus.caf"
+func (portal *Portal) convertVoiceMemoToCAF(ctx context.Context, data []byte) ([]byte, error) {
+	tempdir, err := os.MkdirTemp("", "mautrix_afconvert_*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp dir: %w", err)
 	}
+	defer func() {
+		if err := os.RemoveAll(tempdir); err != nil {
+			portal.log.Warnfln("Failed to remove temp dir %s: %v", tempdir, err)
+		}
+	}()
+	// No extension: afconvert detects the format from the content, but fails if
+	// the extension names a different one.
+	inputPath := filepath.Join(tempdir, "input")
+	if err = os.WriteFile(inputPath, data, 0600); err != nil {
+		return nil, fmt.Errorf("failed to write input file: %w", err)
+	}
+	outputPath := filepath.Join(tempdir, "output.caf")
+
 	// Bound the conversion so a malformed file that wedges afconvert can't
 	// block the portal's message handling indefinitely.
 	ctx, cancel := context.WithTimeout(ctx, voiceConvertTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, cafPath)
+	cmd := exec.CommandContext(ctx, "afconvert", "-f", "caff", "-d", "opus", inputPath, outputPath)
 	cmd.WaitDelay = time.Second
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("afconvert error: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
-	return cafPath, nil
+	caf, err := os.ReadFile(outputPath) //nolint:gosec // G304: outputPath is in our own temp dir
+	if err != nil {
+		return nil, fmt.Errorf("failed to read converted file: %w", err)
+	}
+	return caf, nil
 }
 
 // voiceConvertTimeout bounds convertVoiceMemoToCAF. Real voice messages convert

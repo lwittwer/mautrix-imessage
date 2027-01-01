@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
-// TestConvertVoiceMemoToCAF converts the formats Matrix clients send voice
-// messages in, plus inputs whose name collides with the output path. It needs
-// afconvert, so it skips on Linux CI.
+// TestConvertVoiceMemoToCAF sends the formats Matrix clients send voice
+// messages in to an iMessage chat, with file names that are already .caf or
+// have a wrong or unusable extension. It needs afconvert, so it
+// skips on Linux CI. Not parallel: it changes TMPDIR.
 func TestConvertVoiceMemoToCAF(t *testing.T) {
 	if _, err := exec.LookPath("afconvert"); err != nil {
 		t.Skip("afconvert not available")
@@ -26,41 +31,40 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 	wav := testSineWAV()
 	m4a := afconvertBytes(t, wav, "-f", "m4af", "-d", "aac")
 
-	for _, tc := range []struct {
-		name string
-		data []byte
+	br, im, hs := newTestBridge(t)
+	portal := seedPortal(t, br, "iMessage;-;+15551234567", room)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	for i, tc := range []struct {
+		in, out string
+		data    []byte
 	}{
-		{"voice.ogg", ogg},
-		{"voice.m4a", m4a},
-		{"voice.wav", wav},
-		{"voice.caf", wav},
-		{"voice.CAF", wav},
+		{"voice.ogg", "voice.caf", ogg},
+		{"../voice.m4a", "voice.caf", m4a},
+		{"voice.wav", "voice.caf", wav},
+		{"voice.caf", "voice.caf", wav},
+		{"voice.CAF", "voice.caf", wav},
+		{"voice.mp3", "voice.caf", wav},
+		{"voice", "voice.caf", ogg},
+		{"voice.o\x00g", "voice.caf", ogg},
+		{"voice.not an ext", "voice.caf", m4a},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			input := filepath.Join(dir, tc.name)
-			if err := os.WriteFile(input, tc.data, 0o600); err != nil {
+		t.Run(tc.in, func(t *testing.T) {
+			evt := &event.Event{ID: id.EventID(fmt.Sprintf("$voice-%d", i)), Content: event.Content{Raw: map[string]any{"org.matrix.msc3245.voice": map[string]any{}}}}
+			before := len(sentOf[SentFile](im))
+			if _, _, err := portal.handleMatrixMediaDirect(hs.putMedia(tc.data), nil, tc.in, "", evt, "", 0); err != nil {
 				t.Fatal(err)
 			}
-
-			output, err := convertVoiceMemoToCAF(context.Background(), input)
-			if err != nil {
-				t.Fatalf("convertVoiceMemoToCAF failed: %v", err)
+			sent := sentOf[SentFile](im)
+			if len(sent) != before+1 {
+				t.Fatalf("expected one file send, got %d", len(sent)-before)
 			}
-			if output == input || filepath.Ext(output) != ".caf" {
-				t.Fatalf("output path %q, input %q", output, input)
+			got := sent[before]
+			if got.FileName != tc.out || got.MimeType != "audio/x-caf" || !got.Voice {
+				t.Errorf("sent %q as %s (voice %v), want %q as a voice memo", got.FileName, got.MimeType, got.Voice, tc.out)
 			}
-			assertOpusCAF(t, output)
-			if got, err := os.ReadFile(input); err != nil || !bytes.Equal(got, tc.data) {
-				t.Fatalf("input was modified or removed (err %v)", err)
-			}
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(entries) != 2 {
-				t.Fatalf("expected only input and output in temp dir, got %d entries", len(entries))
-			}
+			assertOpusCAF(t, got.Data)
+			assertEmptyDir(t, tmp)
 		})
 	}
 }
@@ -77,13 +81,30 @@ func TestConvertVoiceMemoToCAFTimeout(t *testing.T) {
 	voiceConvertTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { voiceConvertTimeout = orig })
 
+	br, _, _ := newTestBridge(t)
+	portal := seedPortal(t, br, "iMessage;-;+15551234567", room)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
 	start := time.Now()
-	_, err := convertVoiceMemoToCAF(context.Background(), filepath.Join(t.TempDir(), "voice.ogg"))
+	_, err := portal.convertVoiceMemoToCAF(context.Background(), []byte("audio"))
 	if err == nil {
 		t.Fatal("expected an error from the hung afconvert")
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("conversion took %v, want it cut off near the timeout", elapsed)
+	}
+	assertEmptyDir(t, tmp)
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("left %s in the temp dir", entries[0].Name())
 	}
 }
 
@@ -133,13 +154,9 @@ func testSineWAV() []byte {
 	return buf.Bytes()
 }
 
-// assertOpusCAF fails the test unless path is a CAF file with Opus audio.
-func assertOpusCAF(t *testing.T, path string) {
+// assertOpusCAF fails the test unless data is a CAF file with Opus audio.
+func assertOpusCAF(t *testing.T, data []byte) {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("failed to read output: %v", err)
-	}
 	if !bytes.HasPrefix(data, []byte("caff")) {
 		t.Fatalf("output isn't a CAF file (starts with %q)", data[:min(4, len(data))])
 	}

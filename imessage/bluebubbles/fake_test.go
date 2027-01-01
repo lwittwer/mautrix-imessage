@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -521,13 +519,4 @@ func newTestConnector(t *testing.T) (*blueBubbles, *fakeBridge) {
 	t.Helper()
 	fb := newFakeBridge("http://127.0.0.1:1", "secret-pw")
 	return New(fb).(*blueBubbles), fb
-}
-
-func writeTestFile(t *testing.T, name string, data []byte) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

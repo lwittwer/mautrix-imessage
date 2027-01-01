@@ -39,9 +39,7 @@ type SentText struct {
 type SentFile struct {
 	Chat, Text, FileName, MimeType, ReplyTo string
 	Voice                                   bool
-	// Path is where the file was; Data is what it held during the send.
-	Path string
-	Data []byte
+	Data                                    []byte
 }
 
 type SentTapback struct {
@@ -322,12 +320,8 @@ func (f *fakeIM) SendMessage(chat, text, replyTo string, replyToPart int) (*imes
 	return f.record(SentText{Chat: chat, Text: text, ReplyTo: replyTo, ReplyToPart: replyToPart}, chat)
 }
 
-func (f *fakeIM) SendFile(chat, text, filename, path, replyTo string, _ int, mimeType string, voice bool) (*imessage.SendResponse, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return f.record(SentFile{Chat: chat, Text: text, FileName: filename, MimeType: mimeType, ReplyTo: replyTo, Voice: voice, Path: path, Data: data}, chat)
+func (f *fakeIM) SendFile(chat, text, filename string, data []byte, replyTo string, _ int, mimeType string, voice bool) (*imessage.SendResponse, error) {
+	return f.record(SentFile{Chat: chat, Text: text, FileName: filename, MimeType: mimeType, ReplyTo: replyTo, Voice: voice, Data: data}, chat)
 }
 
 func (f *fakeIM) SendTapback(chat, target string, part int, tapback imessage.TapbackType, remove bool) (*imessage.SendResponse, error) {
