@@ -151,7 +151,6 @@ func New(bridge imessage.Bridge) imessage.API {
 		readReceiptTimeout:     defaultReadReceiptTimeout,
 		readReceiptMaxQueueAge: defaultReadReceiptMaxQueueAge,
 		readReceiptPending:     make(map[string]time.Time),
-		readReceiptNotify:      make(chan struct{}, 1),
 
 		reconnectBaseDelay:    defaultReconnectBaseDelay,
 		reconnectMaxDelay:     defaultReconnectMaxDelay,

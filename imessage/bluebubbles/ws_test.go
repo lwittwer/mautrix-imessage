@@ -290,13 +290,14 @@ func TestSendTimeout(t *testing.T) {
 	}
 }
 
-// Health and any-chat lookups skip the request lock, so a long upload
-// doesn't hold them up.
+// Health, any-chat, and read-status lookups skip the request lock, so a long
+// upload doesn't hold them up.
 func TestProbesSkipRequestLock(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
 	f.on("GET /api/v1/server/info", reply(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true}))
 	f.on("GET /api/v1/chat/any;-;+15551112222", reply(&Chat{GUID: "any;-;+15551112222"}))
+	f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, LastMessage: &Message{GUID: "newest"}}))
 	bb, _ := f.connector()
 	bb.bbRequestLock.Lock()
 	defer bb.bbRequestLock.Unlock()
@@ -308,6 +309,10 @@ func TestProbesSkipRequestLock(t *testing.T) {
 		}
 		if got := bb.lookupExistingAnyChat("+15551112222"); got != "any;-;+15551112222" {
 			t.Errorf("unexpected any chat %q", got)
+		}
+		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: dm, Read: true})
+		if rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil); !ok || rr.ReadUpTo != "newest" {
+			t.Errorf("unexpected read receipt %+v (ok=%v)", rr, ok)
 		}
 	}()
 	waitFor(t, done, "probes while the request lock is held")

@@ -122,6 +122,9 @@ func (bb *blueBubbles) chatLastMessageGUID(chatID string) (string, error) {
 		method: http.MethodGet,
 		path:   "/api/v1/chat/" + chatID,
 		query:  map[string]string{"with": "lastMessage"},
+		// Unlocked: called from wsLoop on read-status events, so a slow send
+		// mustn't stall the WebSocket reader.
+		unlocked: true,
 		// Quiet: the caller logs failures with the chat.
 		quiet: true,
 	})

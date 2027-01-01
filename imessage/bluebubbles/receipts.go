@@ -30,9 +30,6 @@ func (bb *blueBubbles) SendReadReceipt(chatID, readUpTo string) error {
 // distinct chat is accepted, to be sent in turn unless its deadline passes first.
 func (bb *blueBubbles) enqueueReadReceipt(chatID string, queueDeadline time.Time) {
 	bb.readReceiptMu.Lock()
-	if bb.readReceiptPending == nil {
-		bb.readReceiptPending = make(map[string]time.Time)
-	}
 	if _, exists := bb.readReceiptPending[chatID]; exists {
 		bb.readReceiptPending[chatID] = queueDeadline
 		bb.readReceiptMu.Unlock()
@@ -43,11 +40,9 @@ func (bb *blueBubbles) enqueueReadReceipt(chatID string, queueDeadline time.Time
 	notify := bb.readReceiptNotify
 	bb.readReceiptMu.Unlock()
 
-	if notify != nil {
-		select {
-		case notify <- struct{}{}:
-		default:
-		}
+	select {
+	case notify <- struct{}{}:
+	default:
 	}
 }
 
@@ -80,14 +75,7 @@ func (bb *blueBubbles) readReceiptLoop() {
 	notify := make(chan struct{}, 1)
 	bb.readReceiptMu.Lock()
 	bb.readReceiptNotify = notify
-	hasPending := len(bb.readReceiptOrder) > 0
 	bb.readReceiptMu.Unlock()
-	if hasPending {
-		select {
-		case notify <- struct{}{}:
-		default:
-		}
-	}
 
 	for {
 		if ctx.Err() != nil {
