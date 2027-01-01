@@ -301,19 +301,29 @@ func TestProbesSkipRequestLock(t *testing.T) {
 	bb, _ := f.connector()
 	bb.bbRequestLock.Lock()
 	defer bb.bbRequestLock.Unlock()
-	done := make(chan struct{})
+	// Results go through a channel, not t.Errorf: a regressed call returns
+	// only after the test has timed out and unlocked bbRequestLock.
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
+		var errs []error
 		if h := bb.Health(); h.ServerVersion != "1.9.7" || h.ServerInfoErr != "" {
-			t.Errorf("unexpected health %+v", h)
+			errs = append(errs, fmt.Errorf("unexpected health %+v", h))
 		}
 		if got := bb.lookupExistingAnyChat("+15551112222"); got != "any;-;+15551112222" {
-			t.Errorf("unexpected any chat %q", got)
+			errs = append(errs, fmt.Errorf("unexpected any chat %q", got))
 		}
 		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: dm, Read: true})
 		if rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil); !ok || rr.ReadUpTo != "newest" {
-			t.Errorf("unexpected read receipt %+v (ok=%v)", rr, ok)
+			errs = append(errs, fmt.Errorf("unexpected read receipt %+v (ok=%v)", rr, ok))
 		}
+		done <- errors.Join(errs...)
 	}()
-	waitFor(t, done, "probes while the request lock is held")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for probes while the request lock is held")
+	}
 }
