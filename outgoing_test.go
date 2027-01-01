@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-imessage/config"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -131,6 +133,69 @@ func TestTimedOutSendDedupIsOneShot(t *testing.T) {
 	portal.HandleiMessage(fromMe("typed-in-messages", "OK"))
 	if row := br.DB.Message.GetByGUID(portal.GUID, "typed-in-messages", 0); bridged() != 2 || row == nil || row.MXID == "$ok" {
 		t.Fatalf("expected the independent message bridged, got %d bridged and %+v", bridged(), row)
+	}
+}
+
+// The late echo of timed-out media is matched by what was sent, which isn't
+// always the Matrix file name: directories are dropped, a missing extension is
+// added, and a file over the media viewer limit becomes a text link.
+func TestTimedOutMediaEchoIsMatched(t *testing.T) {
+	t.Parallel()
+	const large = 1000
+	br, im, hs := newTestBridge(t, func(cfg *config.Config) {
+		cfg.Bridge.MediaViewer.URL = "https://viewer.example.com"
+		cfg.Bridge.MediaViewer.Template = "Full size: %s"
+		cfg.Bridge.MediaViewer.IMMinSize = large
+	})
+	loginDoublePuppet(t, br, hs, "dp-token")
+	portal := seedPortal(t, br, "iMessage;-;+15559001111", room)
+	im.respond = func(Sent) (*imessage.SendResponse, error) { return nil, imessage.ErrSendTimeout }
+
+	for i, tc := range []struct {
+		name, body, fileName string
+		size                 int
+		wantFile             string // empty if a link is sent instead
+	}{
+		{"plain name", "cat.png", "", 1, "cat.png"},
+		{"directory dropped", "AC/DC.png", "", 1, "DC.png"},
+		{"extension added", "photo", "", 1, "photo.png"},
+		{"caption", "look at this", "a/pic", 1, "pic.png"},
+		{"media viewer link", "look at this", "huge.png", large, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evt := matrixText(id.EventID(fmt.Sprintf("$media-%d", i)), room, tc.body)
+			msg := evt.Content.AsMessage()
+			msg.MsgType, msg.FileName = event.MsgImage, tc.fileName
+			msg.URL = hs.putMedia(minimalPNG).CUString()
+			msg.Info = &event.FileInfo{Size: tc.size}
+			portal.HandleMatrixMessage(evt)
+
+			echo := &imessage.Text{MessageHeader: imessage.MessageHeader{
+				GUID: fmt.Sprintf("late-echo-%d", i), ChatGUID: portal.GUID, IsFromMe: true, Time: time.Now(),
+			}}
+			if tc.wantFile != "" {
+				sent := sentOf[SentFile](im)
+				if len(sent) == 0 || sent[len(sent)-1].FileName != tc.wantFile {
+					t.Fatalf("sent files %+v, want the last to be %q", sent, tc.wantFile)
+				}
+				echo.Attachments = []imessage.Attachment{&imessage.LocalFile{
+					FileName: tc.wantFile, MimeType: "image/png", Path: writeTemp(t, tc.wantFile, minimalPNG),
+				}}
+			} else {
+				sent := sentOf[SentText](im)
+				if len(sent) != 1 {
+					t.Fatalf("expected one link sent as text, got %+v", sent)
+				}
+				echo.Body = sent[0].Text
+			}
+			portal.HandleiMessage(echo)
+			if row := br.DB.Message.GetByGUID(portal.GUID, echo.GUID, 0); row == nil || row.MXID != evt.ID {
+				t.Errorf("expected the echo mapped to %s, got %+v", evt.ID, row)
+			}
+			if got := len(hs.events(room, "m.room.message")); got != 0 {
+				t.Errorf("expected no duplicate message, got %d", got)
+			}
+		})
 	}
 }
 

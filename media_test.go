@@ -92,7 +92,7 @@ func TestOutgoingMediaExtensionInference(t *testing.T) {
 	portal := seedPortal(t, br, "iMessage;-;+15551234567", room)
 	for i, tc := range cases {
 		evt := &event.Event{ID: id.EventID(fmt.Sprintf("$media-%d", i)), Content: event.Content{Raw: map[string]any{}}}
-		if _, err := portal.handleMatrixMediaDirect(hs.putMedia(tc.data), nil, tc.in, "", evt, "", 0); err != nil {
+		if _, _, err := portal.handleMatrixMediaDirect(hs.putMedia(tc.data), nil, tc.in, "", evt, "", 0); err != nil {
 			t.Fatalf("%q: %v", tc.in, err)
 		}
 		sent := sentOf[SentFile](im)
@@ -122,7 +122,7 @@ func TestAnyChatServiceSurvivesRestartForVoice(t *testing.T) {
 		t.Fatalf("expected the stored service SMS, got %q", got)
 	}
 	evt := &event.Event{ID: "$voice", Content: event.Content{Raw: map[string]any{"org.matrix.msc3245.voice": map[string]any{}}}}
-	if _, err := portal.handleMatrixMediaDirect(hs.putMedia(oggOpusHeader), nil, "voice.ogg", "", evt, "", 0); err != nil {
+	if _, _, err := portal.handleMatrixMediaDirect(hs.putMedia(oggOpusHeader), nil, "voice.ogg", "", evt, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if sent := sentOf[SentFile](im); len(sent) != 1 || sent[0].Voice || sent[0].MimeType == "audio/x-caf" {

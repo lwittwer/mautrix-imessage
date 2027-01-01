@@ -267,7 +267,7 @@ func TestFormEncodeDoesNotRegrow(t *testing.T) {
 	fields := map[string]string{"chatGuid": dm, "subject": strings.Repeat("caption ", 100)}
 	for extra := 0; extra < 8<<10; extra += 32 {
 		file := bytes.Repeat([]byte("x"), base+extra)
-		buf, _, err := form{fields: fields, fileKey: "attachment", fileName: strings.Repeat("\r", 200), file: file}.encode()
+		buf, _, err := form{fields: fields, fileKey: "attachment", fileName: strings.Repeat("\r", 1000), file: file}.encode()
 		if err != nil {
 			t.Fatal(err)
 		}

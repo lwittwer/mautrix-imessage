@@ -16,13 +16,12 @@ import (
 )
 
 // convertVoiceMemoToCAF converts audio data to Opus in a CAF container, the
-// format iMessage uses for audio messages. inputExt is the extension of the
-// file the data came from, if known.
+// format iMessage uses for audio messages.
 //
 // It uses macOS's afconvert rather than ffmpeg: FFmpeg 8.1 and newer refuse to
 // mux Opus into CAF, and Core Audio reads the formats Matrix clients send voice
 // messages in (Ogg/Opus, M4A/AAC).
-func (portal *Portal) convertVoiceMemoToCAF(ctx context.Context, data []byte, inputExt string) ([]byte, error) {
+func (portal *Portal) convertVoiceMemoToCAF(ctx context.Context, data []byte) ([]byte, error) {
 	tempdir, err := os.MkdirTemp("", "mautrix_afconvert_*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp dir: %w", err)
@@ -32,7 +31,9 @@ func (portal *Portal) convertVoiceMemoToCAF(ctx context.Context, data []byte, in
 			portal.log.Warnfln("Failed to remove temp dir %s: %v", tempdir, err)
 		}
 	}()
-	inputPath := filepath.Join(tempdir, "input"+safeExtension(inputExt))
+	// No extension: afconvert detects the format from the content, but fails if
+	// the extension names a different one.
+	inputPath := filepath.Join(tempdir, "input")
 	if err = os.WriteFile(inputPath, data, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write input file: %w", err)
 	}
@@ -52,21 +53,6 @@ func (portal *Portal) convertVoiceMemoToCAF(ctx context.Context, data []byte, in
 		return nil, fmt.Errorf("failed to read converted file: %w", err)
 	}
 	return caf, nil
-}
-
-// safeExtension returns ext if it is a dot and a few ASCII letters or digits,
-// else "". Extensions come from Matrix file names, so they aren't trusted in
-// paths on disk; afconvert also detects the format from the content.
-func safeExtension(ext string) string {
-	if len(ext) < 2 || len(ext) > 10 || ext[0] != '.' {
-		return ""
-	}
-	for _, c := range ext[1:] {
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
-			return ""
-		}
-	}
-	return ext
 }
 
 // voiceConvertTimeout bounds convertVoiceMemoToCAF. Real voice messages convert

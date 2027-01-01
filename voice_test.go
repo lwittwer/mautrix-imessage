@@ -18,7 +18,7 @@ import (
 
 // TestConvertVoiceMemoToCAF sends the formats Matrix clients send voice
 // messages in to an iMessage chat, with file names that are already .caf or
-// have an extension that isn't safe to use on disk. It needs afconvert, so it
+// have a wrong or unusable extension. It needs afconvert, so it
 // skips on Linux CI. Not parallel: it changes TMPDIR.
 func TestConvertVoiceMemoToCAF(t *testing.T) {
 	if _, err := exec.LookPath("afconvert"); err != nil {
@@ -44,6 +44,7 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 		{"voice.wav", "voice.caf", wav},
 		{"voice.caf", "voice.caf", wav},
 		{"voice.CAF", "voice.caf", wav},
+		{"voice.mp3", "voice.caf", wav},
 		{"voice", "voice.caf", ogg},
 		{"voice.o\x00g", "voice.caf", ogg},
 		{"voice.not an ext", "voice.caf", m4a},
@@ -51,7 +52,7 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 		t.Run(tc.in, func(t *testing.T) {
 			evt := &event.Event{ID: id.EventID(fmt.Sprintf("$voice-%d", i)), Content: event.Content{Raw: map[string]any{"org.matrix.msc3245.voice": map[string]any{}}}}
 			before := len(sentOf[SentFile](im))
-			if _, err := portal.handleMatrixMediaDirect(hs.putMedia(tc.data), nil, tc.in, "", evt, "", 0); err != nil {
+			if _, _, err := portal.handleMatrixMediaDirect(hs.putMedia(tc.data), nil, tc.in, "", evt, "", 0); err != nil {
 				t.Fatal(err)
 			}
 			sent := sentOf[SentFile](im)
@@ -65,18 +66,6 @@ func TestConvertVoiceMemoToCAF(t *testing.T) {
 			assertOpusCAF(t, got.Data)
 			assertEmptyDir(t, tmp)
 		})
-	}
-}
-
-func TestSafeExtension(t *testing.T) {
-	t.Parallel()
-	for in, want := range map[string]string{
-		".ogg": ".ogg", ".M4A": ".M4A", ".mp3": ".mp3",
-		"": "", ".": "", "ogg": "", "./x": "", ".a/b": "", ".a b": "", ".o\x00g": "", ".é": "", ".muchtoolong": "",
-	} {
-		if got := safeExtension(in); got != want {
-			t.Errorf("safeExtension(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -98,7 +87,7 @@ func TestConvertVoiceMemoToCAFTimeout(t *testing.T) {
 	t.Setenv("TMPDIR", tmp)
 
 	start := time.Now()
-	_, err := portal.convertVoiceMemoToCAF(context.Background(), []byte("audio"), ".ogg")
+	_, err := portal.convertVoiceMemoToCAF(context.Background(), []byte("audio"))
 	if err == nil {
 		t.Fatal("expected an error from the hung afconvert")
 	}
