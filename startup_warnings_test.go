@@ -15,6 +15,21 @@ import (
 	"go.mau.fi/mautrix-imessage/imessage/bluebubbles"
 )
 
+// startupWarnings returns the options logStartupConfigWarnings warns about.
+func startupWarnings(cfg *config.Config) []string {
+	var buf bytes.Buffer
+	zlog := zerolog.New(&buf)
+	logStartupConfigWarnings(&zlog, cfg)
+	var options []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var entry struct{ Level, Option string }
+		if line != "" && json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "warn" {
+			options = append(options, entry.Option)
+		}
+	}
+	return options
+}
+
 func TestLogStartupConfigWarnings(t *testing.T) {
 	t.Parallel()
 	const (
@@ -44,16 +59,7 @@ func TestLogStartupConfigWarnings(t *testing.T) {
 		cfg.Bridge.PrivateChatPortalMeta = tc.meta
 		cfg.IMessage.BlueBubblesCustomEmojiReactions = tc.customEmoji
 
-		var buf bytes.Buffer
-		zlog := zerolog.New(&buf)
-		logStartupConfigWarnings(&zlog, cfg)
-		var got []string
-		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
-			var entry struct{ Level, Option string }
-			if line != "" && json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "warn" {
-				got = append(got, entry.Option)
-			}
-		}
+		got := startupWarnings(cfg)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%+v: warned about %v, want %v", tc, got, tc.want)
 		}
@@ -65,21 +71,19 @@ func TestInitialLimitAboveMaximumWarns(t *testing.T) {
 	for _, tc := range []struct {
 		enable bool
 		limit  int
-		warns  bool
+		want   []string
 	}{
-		{true, bluebubbles.MaxInitialBackfillLimit, false},
-		{true, bluebubbles.MaxInitialBackfillLimit + 1, true},
-		{false, bluebubbles.MaxInitialBackfillLimit + 1, false},
+		{true, bluebubbles.MaxInitialBackfillLimit, nil},
+		{true, bluebubbles.MaxInitialBackfillLimit + 1, []string{"bridge.backfill.initial_limit"}},
+		{false, bluebubbles.MaxInitialBackfillLimit + 1, nil},
 	} {
 		cfg := &config.Config{}
 		cfg.Bridge.Backfill.Enable = tc.enable
 		cfg.Bridge.Backfill.InitialLimit = tc.limit
 
-		var buf bytes.Buffer
-		zlog := zerolog.New(&buf)
-		logStartupConfigWarnings(&zlog, cfg)
-		if got := strings.Contains(buf.String(), "bridge.backfill.initial_limit"); got != tc.warns {
-			t.Errorf("%+v: warned = %v, want %v: %s", tc, got, tc.warns, buf.String())
+		got := startupWarnings(cfg)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%+v: warned about %v, want %v", tc, got, tc.want)
 		}
 	}
 }

@@ -244,7 +244,7 @@ func (bb *blueBubbles) GetMessagesBefore(chatID string, msg *imessage.MessageHea
 	before := msg.Time.UnixMilli()
 	messages, err := bb.queryChatMessages(MessageQueryRequest{
 		ChatGUID: chatID,
-		Limit:    min(limit, maxQueryPage),
+		Limit:    min(limit, MaxInitialBackfillLimit),
 		Max:      limit,
 		With:     historyQueryWith(),
 		Before:   &before,
