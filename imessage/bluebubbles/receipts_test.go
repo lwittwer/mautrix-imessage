@@ -163,8 +163,8 @@ func TestReadReceiptsCoalesce(t *testing.T) {
 	}
 }
 
-// Marking many chats read at once sends a receipt for every one of them, in
-// order, even while the first is still in flight.
+// Marking many chats read while the first receipt is still in flight queues
+// every distinct chat, then sends them one at a time in order once it finishes.
 func TestReadReceiptsForManyChats(t *testing.T) {
 	t.Parallel()
 	const chats = 200
@@ -198,6 +198,12 @@ func TestReadReceiptsForManyChats(t *testing.T) {
 		t.Fatalf("queued %d receipts behind the first, want %d", queued, chats-1)
 	}
 	waitFor(t, lastDone, "the last receipt")
+	bb.readReceiptMu.Lock()
+	drained := bb.readReceiptOrder == nil
+	bb.readReceiptMu.Unlock()
+	if !drained {
+		t.Fatal("the drained queue kept its backing array")
+	}
 	var sent []string
 	for _, req := range f.log("POST", "/api/v1/chat/") {
 		sent = append(sent, req.Path)
