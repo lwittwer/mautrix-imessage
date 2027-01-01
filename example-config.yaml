@@ -109,6 +109,7 @@ bridge:
         # Should backfilling be enabled at all?
         enable: true
         # Maximum number of messages to backfill for new portal rooms.
+        # Values above 1000 are treated as 1000.
         initial_limit: 100
         # Maximum age of chats to sync in days.
         initial_sync_max_age: 0.5
