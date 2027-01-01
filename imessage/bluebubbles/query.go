@@ -233,6 +233,31 @@ func (bb *blueBubbles) GetMessagesWithLimit(chatID string, limit int) ([]imessag
 	return bb.convertChatQueryMessages(chatID, messages)
 }
 
+func (bb *blueBubbles) GetMessagesBefore(chatID string, msg *imessage.MessageHeader, limit int) ([]imessage.Message, error) {
+	// BlueBubbles' "before" is inclusive, but compares chat.db's nanoseconds to
+	// this whole millisecond. Subtracting 1 would lose messages from the last
+	// fraction of the millisecond before.
+	before := msg.Time.UnixMilli()
+	messages, err := bb.queryChatMessages(MessageQueryRequest{
+		ChatGUID: chatID,
+		Limit:    min(limit, maxQueryPage),
+		Max:      limit,
+		With:     historyQueryWith(),
+		Before:   &before,
+		Sort:     MessageQuerySortDesc,
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	// Drop msg itself before its attachments are downloaded. Others from the
+	// same millisecond are taken to be newer: a newer one that was kept would
+	// be bridged without a notification, and an older one is very unlikely.
+	messages = slices.DeleteFunc(messages, func(raw Message) bool {
+		return raw.DateCreated >= before || raw.GUID == msg.GUID
+	})
+	return bb.convertChatQueryMessages(chatID, messages)
+}
+
 // getMessageWith is the related data getMessage asks GET
 // /api/v1/message/:guid for, by that route's names.
 const getMessageWith = "chats,attachment,payloadData,attributedBody"
