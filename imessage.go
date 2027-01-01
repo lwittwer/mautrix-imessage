@@ -17,9 +17,15 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"sync"
 	"time"
 
 	log "maunium.net/go/maulogger/v2"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -28,6 +34,21 @@ type iMessageHandler struct {
 	bridge *IMBridge
 	log    log.Logger
 	stop   chan struct{}
+	typing chan typingUpdate
+
+	// typingWorker tracks typingLoop, and stopLock keeps it from starting
+	// once Stop has. It isn't in bridge.background, which is for jobs that
+	// finish on their own.
+	typingWorker sync.WaitGroup
+	stopLock     sync.Mutex
+}
+
+// typingUpdate is a typing notification resolved to its room. It holds no
+// portal, since typingLoop runs while the event loop changes portals.
+type typingUpdate struct {
+	room   id.RoomID
+	intent *appservice.IntentAPI
+	typing bool
 }
 
 func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
@@ -35,11 +56,13 @@ func NewiMessageHandler(bridge *IMBridge) *iMessageHandler {
 		bridge: bridge,
 		log:    bridge.Log.Sub("iMessage"),
 		stop:   make(chan struct{}),
+		typing: make(chan typingUpdate, 32),
 	}
 }
 
 func (imh *iMessageHandler) Start() {
 	events := imh.bridge.IM.Events()
+	imh.startTypingLoop()
 	for {
 		select {
 		case evt := <-events:
@@ -52,7 +75,7 @@ func (imh *iMessageHandler) Start() {
 			case *imessage.SendMessageStatus:
 				imh.routeToPortal(evt.ChatGUID, evt)
 			case *imessage.TypingNotification:
-				imh.HandleTypingNotification(evt)
+				imh.enqueueTyping(evt)
 			case *imessage.ChatInfo:
 				imh.HandleChat(evt)
 			}
@@ -226,18 +249,93 @@ func (imh *iMessageHandler) routeToPortal(chatGUID string, evt imessage.Event) {
 	}
 }
 
-func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
+// resolveTyping looks up the room and ghost for a typing notification. It
+// returns false if the chat has no room.
+func (imh *iMessageHandler) resolveTyping(notif *imessage.TypingNotification) (typingUpdate, bool) {
 	portal := imh.bridge.GetPortalByGUIDIfExists(notif.ChatGUID)
 	if portal == nil || len(portal.MXID) == 0 {
+		return typingUpdate{}, false
+	}
+	return typingUpdate{room: portal.MXID, intent: portal.MainIntent(), typing: notif.Typing}, true
+}
+
+// enqueueTyping hands a typing notification to typingLoop. It never blocks:
+// if the queue is full, the notification is dropped.
+func (imh *iMessageHandler) enqueueTyping(notif *imessage.TypingNotification) {
+	update, ok := imh.resolveTyping(notif)
+	if !ok {
 		return
 	}
-	_, err := portal.MainIntent().UserTyping(portal.MXID, notif.Typing, 60*time.Second)
-	if err != nil {
-		action := "typing"
-		if !notif.Typing {
-			action = "not typing"
+	select {
+	case imh.typing <- update:
+	default: // not worth holding up messages for
+		imh.log.Debugfln("Typing queue is full, dropping typing %t of %s in %s", update.typing, update.intent.UserID, update.room)
+	}
+}
+
+// startTypingLoop runs typingLoop so that Stop waits for it, unless Stop has
+// already started.
+func (imh *iMessageHandler) startTypingLoop() {
+	imh.stopLock.Lock()
+	defer imh.stopLock.Unlock()
+	select {
+	case <-imh.stop:
+	default:
+		imh.typingWorker.Go(imh.typingLoop)
+	}
+}
+
+// typingLoop sends typing notifications apart from the event loop, so that a
+// slow request doesn't hold up messages. One loop keeps them in order.
+func (imh *iMessageHandler) typingLoop() {
+	ctx, cancel := imh.bridge.stopContext()
+	defer cancel()
+	for {
+		select {
+		case update := <-imh.typing:
+			// select picks at random when both are ready, and ctx is
+			// cancelled slightly after Stop starts, so check both.
+			select {
+			case <-imh.stop:
+				return
+			default:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			imh.sendTyping(ctx, update)
+		case <-imh.stop:
+			return
 		}
-		portal.log.Warnfln("Failed to mark %s as %s in %s: %v", portal.MainIntent().UserID, action, portal.MXID, err)
+	}
+}
+
+// HandleTypingNotification sends a typing notification and waits for the
+// homeserver. The event loop uses enqueueTyping instead.
+func (imh *iMessageHandler) HandleTypingNotification(notif *imessage.TypingNotification) {
+	update, ok := imh.resolveTyping(notif)
+	if !ok {
+		return
+	}
+	ctx, cancel := imh.bridge.stopContext()
+	defer cancel()
+	imh.sendTyping(ctx, update)
+}
+
+// sendTyping makes one attempt to send update, giving up after 10 seconds or
+// when ctx is cancelled.
+func (imh *iMessageHandler) sendTyping(ctx context.Context, update typingUpdate) {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := update.intent.MakeFullRequest(mautrix.FullRequest{
+		Method:      http.MethodPut,
+		URL:         update.intent.BuildClientURL("v3", "rooms", update.room, "typing", update.intent.UserID),
+		RequestJSON: mautrix.ReqTyping{Typing: update.typing, Timeout: (60 * time.Second).Milliseconds()},
+		Context:     reqCtx,
+		MaxAttempts: 1, // by the time of a retry it's outdated
+	})
+	if err != nil && ctx.Err() == nil {
+		imh.log.Warnfln("Failed to set typing of %s to %t in %s: %v", update.intent.UserID, update.typing, update.room, err)
 	}
 }
 
@@ -260,6 +358,11 @@ func (imh *iMessageHandler) HandleChat(chat *imessage.ChatInfo) {
 	}
 }
 
+// Stop stops the event loop and waits for the typing worker. The bridge's
+// stop channel must already be closed, which cancels the request in flight.
 func (imh *iMessageHandler) Stop() {
+	imh.stopLock.Lock()
 	close(imh.stop)
+	imh.stopLock.Unlock()
+	imh.typingWorker.Wait()
 }
