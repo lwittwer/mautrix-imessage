@@ -158,13 +158,19 @@ const (
 	tempDirPermissions  os.FileMode = 0700
 )
 
+// SendFilePrepare writes data to a file called filename in a new temp dir,
+// which the caller must remove. filename must be a plain name, not a path.
 func SendFilePrepare(filename string, data []byte) (dir, filePath string, err error) {
+	if filename == "" || filename == "." || filename == ".." || filename == string(filepath.Separator) || filepath.Base(filename) != filename {
+		return "", "", fmt.Errorf("invalid file name %q", filename)
+	}
 	dir, err = TempDir("mautrix-imessage-upload")
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create temp dir: %w", err)
 	}
 	filePath = filepath.Join(dir, filename)
 	if err = os.WriteFile(filePath, data, tempFilePermissions); err != nil {
+		_ = os.RemoveAll(dir)
 		return "", "", fmt.Errorf("failed to write data to temp file: %w", err)
 	}
 	return dir, filePath, nil
