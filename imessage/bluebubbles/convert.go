@@ -219,14 +219,16 @@ func (bb *blueBubbles) convertAvatarChange(raw Message, header imessage.MessageH
 // convertContent converts the text, attachments and rich link of raw.
 func (bb *blueBubbles) convertContent(raw Message, download bool) imessage.MessageContent {
 	content := imessage.MessageContent{Body: bb.textWithBreadcrumb(raw), Subject: raw.Subject}
-	attachments := bb.convertAttachments(raw.Attachments, download)
+	var attachments []imessage.Attachment
 	if parsed := parseRichLinkPayload(raw); parsed != nil {
 		content.RichLink = parsed.richLink
-		attachments = bb.applyRichLinkAttachments(raw, parsed, attachments)
+		attachments = bb.convertRichLinkAttachments(raw.Attachments, parsed, download)
+	} else {
+		attachments = bb.convertAttachments(raw.Attachments, download)
 	}
 	// Rich-link processing above needs the original attachment indices. Only now
-	// remove the nil slots of skipped attachments (also when not downloading, so
-	// edit attachment counts match delivery).
+	// remove the nil slots of skipped and preview attachments (also when not
+	// downloading, so edit attachment counts match delivery).
 	attachments = slices.DeleteFunc(attachments, func(a imessage.Attachment) bool { return a == nil })
 	if len(attachments) > 0 {
 		content.Attachments = attachments
@@ -268,44 +270,50 @@ func (bb *blueBubbles) convertTapback(raw Message, header imessage.MessageHeader
 
 // convertAttachments keeps each attachment at its source part index, even when
 // its download fails, so surviving parts don't shift and attachment-only
-// messages aren't mistaken for retractions. Skipped attachments leave a nil slot
-// until rich-link substitute indices have been resolved.
+// messages aren't mistaken for retractions. Skipped attachments leave a nil slot.
 func (bb *blueBubbles) convertAttachments(bbAttachments []Attachment, download bool) []imessage.Attachment {
-	if len(bbAttachments) == 0 {
-		return nil
-	}
 	out := make([]imessage.Attachment, len(bbAttachments))
 	for i := range bbAttachments {
-		bbAttachment := &bbAttachments[i]
-		if isSkippedAttachment(*bbAttachment) {
-			continue
-		}
-		if !download {
-			out[i] = &imessage.AttachmentStub{FileName: bbAttachment.TransferName, MimeType: bbAttachment.MimeType}
-			continue
-		}
-		if err := bb.context().Err(); err != nil {
-			// Stopping: every further download would fail and log it.
-			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
-			continue
-		}
-		downloaded, err := bb.downloadAttachment(bbAttachment.GUID, bbAttachment)
-		if alternate := bbAttachment.alternate; err != nil && alternate != nil && bb.context().Err() == nil {
-			bb.log.Warn().Err(err).Str("attachmentGUID", bbAttachment.GUID).Str("alternateGUID", alternate.GUID).
-				Msg("Failed to download attachment, trying its other copy")
-			// If this fails too, the first error is the one to report.
-			if other, altErr := bb.downloadAttachment(alternate.GUID, alternate); altErr == nil {
-				downloaded, err = other, nil
-			}
-		}
-		if err != nil {
-			bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
-			out[i] = &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
-			continue
-		}
-		out[i] = downloaded
+		out[i] = bb.convertAttachment(&bbAttachments[i], download)
 	}
 	return out
+}
+
+// convertAttachment returns nil if bbAttachment is skipped.
+func (bb *blueBubbles) convertAttachment(bbAttachment *Attachment, download bool) imessage.Attachment {
+	if isSkippedAttachment(*bbAttachment) {
+		return nil
+	}
+	if !download {
+		return &imessage.AttachmentStub{FileName: bbAttachment.TransferName, MimeType: bbAttachment.MimeType}
+	}
+	if err := bb.context().Err(); err != nil {
+		// Stopping: every further download would fail and log it.
+		return &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
+	}
+	downloaded, err := fetchWithAlternate(bb, bbAttachment, bb.downloadAttachment)
+	if err != nil {
+		return &imessage.FailedDownload{FileName: bbAttachment.TransferName, Err: err.Error()}
+	}
+	return downloaded
+}
+
+// fetchWithAlternate fetches bbAttachment, or its alternate if that fails. It
+// logs the failure if both do.
+func fetchWithAlternate[T any](bb *blueBubbles, bbAttachment *Attachment, fetch func(guid string, metadata *Attachment) (T, error)) (T, error) {
+	fetched, err := fetch(bbAttachment.GUID, bbAttachment)
+	if alternate := bbAttachment.alternate; err != nil && alternate != nil && bb.context().Err() == nil {
+		bb.log.Warn().Err(err).Str("attachmentGUID", bbAttachment.GUID).Str("alternateGUID", alternate.GUID).
+			Msg("Failed to download attachment, trying its other copy")
+		// If this fails too, the first error is the one to report.
+		if other, altErr := fetch(alternate.GUID, alternate); altErr == nil {
+			return other, nil
+		}
+	}
+	if err != nil {
+		bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
+	}
+	return fetched, err
 }
 
 func (bb *blueBubbles) convertBBTapbackToImessageTapback(associatedMessageType, associatedMessageEmoji string) (tbType imessage.TapbackType, customEmoji string) {
@@ -392,10 +400,21 @@ func (bb *blueBubbles) convertBBChatToiMessageChat(bbChat Chat) *imessage.ChatIn
 }
 
 // downloadAttachment saves attachment guid to a temp file. metadata is the
-// attachment as listed on its message, if known; it improves the log when the
-// download fails, and gets the image size from the attachment info if it has
-// none (history listings don't load it).
+// attachment as listed on its message, if known; see attachmentInfo.
 func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*imessage.LocalFile, error) {
+	info, err := bb.attachmentInfo(guid, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return bb.downloadAttachmentData(guid, metadata, info)
+}
+
+// attachmentInfo looks up attachment guid. metadata, if known, improves the
+// log when that fails, and gets the image size from the info if it has none
+// (history listings don't load it).
+func (bb *blueBubbles) attachmentInfo(guid string, metadata *Attachment) (*Attachment, error) {
+	// Like the download, this skips bbRequestLock: incoming messages mustn't
+	// wait behind a slow send.
 	info, err := call[Attachment](bb, apiRequest{method: http.MethodGet, path: "/api/v1/attachment/" + guid, unlocked: true, quiet: true})
 	if err != nil {
 		return nil, bb.downloadFailed(guid, metadata, nil, err, "Failed to get attachment from BlueBubbles")
@@ -403,12 +422,12 @@ func (bb *blueBubbles) downloadAttachment(guid string, metadata *Attachment) (*i
 	if metadata != nil && (metadata.Width == 0 || metadata.Height == 0) {
 		metadata.Width, metadata.Height = info.Data.Width, info.Data.Height
 	}
-	return bb.downloadAttachmentData(guid, metadata, &info.Data)
+	return &info.Data, nil
 }
 
-// downloadAttachmentData downloads attachment guid to a temp file. info, when
-// known, supplies its file name and MIME type.
-func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
+// openAttachmentData starts downloading attachment guid. The caller must close
+// the returned body.
+func (bb *blueBubbles) openAttachmentData(guid string, metadata, info *Attachment) (io.ReadCloser, error) {
 	// By default BlueBubbles (1.9.10+, with the Private API) asks iCloud for a
 	// file that isn't on disk and waits up to 10 minutes for it. force=false
 	// makes it answer at once; versions before 1.9.2 ignore the parameter.
@@ -428,14 +447,24 @@ func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attac
 	if err != nil {
 		return nil, bb.downloadFailed(guid, metadata, info, err, "BlueBubbles attachment download failed")
 	}
-	defer resp.Body.Close()
+	return resp.Body, nil
+}
+
+// downloadAttachmentData downloads attachment guid to a temp file. info, when
+// known, supplies its file name and MIME type.
+func (bb *blueBubbles) downloadAttachmentData(guid string, metadata, info *Attachment) (*imessage.LocalFile, error) {
+	body, err := bb.openAttachmentData(guid, metadata, info)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
 
 	tempFile, err := os.CreateTemp("", "bb-attachment-*")
 	if err != nil {
 		bb.log.Error().Err(err).Str("guid", guid).Msg("Error creating temp file")
 		return nil, err
 	}
-	_, copyErr := io.Copy(tempFile, resp.Body)
+	_, copyErr := io.Copy(tempFile, body)
 	closeErr := tempFile.Close()
 	if copyErr != nil || closeErr != nil {
 		bb.removeTempFile(tempFile.Name())
