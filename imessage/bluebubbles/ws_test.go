@@ -289,14 +289,15 @@ func TestSendTimeout(t *testing.T) {
 	}
 }
 
-// Health, any-chat, and read-status lookups skip the request lock, so a long
-// upload doesn't hold them up.
+// Health, any-chat, read-status and attachment lookups skip the request lock,
+// so a long upload doesn't hold them up.
 func TestProbesSkipRequestLock(t *testing.T) {
 	t.Parallel()
 	f := newFakeBB(t)
 	f.on("GET /api/v1/server/info", reply(ServerInfo{ServerVersion: "1.9.7", PrivateAPI: true}))
 	f.on("GET /api/v1/chat/any;-;+15551112222", reply(&Chat{GUID: "any;-;+15551112222"}))
 	f.on("GET /api/v1/chat/"+dm, reply(&Chat{GUID: dm, LastMessage: &Message{GUID: "newest"}}))
+	f.addAttachment(Attachment{GUID: "att-1", TransferName: "notes.txt"}, []byte("notes"))
 	bb, _ := f.connector()
 	bb.bbRequestLock.Lock()
 	defer bb.bbRequestLock.Unlock()
@@ -314,6 +315,11 @@ func TestProbesSkipRequestLock(t *testing.T) {
 		bb.handleChatReadStatusChanged(MessageReadResponse{ChatGUID: dm, Read: true})
 		if rr, ok := recvEvent[*imessage.ReadReceipt](bb, nil); !ok || rr.ReadUpTo != "newest" {
 			errs = append(errs, fmt.Errorf("unexpected read receipt %+v (ok=%v)", rr, ok))
+		}
+		if file, err := bb.downloadAttachment("att-1", nil); err != nil {
+			errs = append(errs, fmt.Errorf("download attachment: %w", err))
+		} else {
+			file.Remove()
 		}
 		done <- errors.Join(errs...)
 	}()
