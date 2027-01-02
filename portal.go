@@ -1712,7 +1712,7 @@ func (portal *Portal) sendMessage(intent *appservice.IntentAPI, eventType event.
 	return resp, err
 }
 
-// uploadMedia uploads an attachment, logging in again and retrying once if the
+// uploadMedia uploads media, logging in again and retrying once if the
 // double puppet token was invalidated. With async media, the MXC is allocated
 // synchronously and the upload finishes in the background; the background
 // upload retries into the same MXC.
@@ -1720,7 +1720,7 @@ func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqU
 	user := portal.bridge.user
 	if !portal.bridge.Config.Homeserver.AsyncMedia {
 		var mxc id.ContentURI
-		err := user.retryAsDoublePuppet(intent, "uploading attachment", func(intent *appservice.IntentAPI) error {
+		err := user.retryAsDoublePuppet(intent, "uploading media", func(intent *appservice.IntentAPI) error {
 			uploaded, err := intent.UploadMedia(req)
 			if err == nil {
 				mxc = uploaded.ContentURI
@@ -1730,7 +1730,7 @@ func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqU
 		return mxc, err
 	}
 	var created *mautrix.RespCreateMXC
-	err := user.retryAsDoublePuppet(intent, "creating attachment MXC", func(newIntent *appservice.IntentAPI) (err error) {
+	err := user.retryAsDoublePuppet(intent, "creating media MXC", func(newIntent *appservice.IntentAPI) (err error) {
 		intent = newIntent
 		created, err = intent.CreateMXC()
 		return
@@ -1743,12 +1743,12 @@ func (portal *Portal) uploadMedia(intent *appservice.IntentAPI, req mautrix.ReqU
 	// The upload can outlive the event, and reID replaces portal.log (#63).
 	log := portal.log
 	go func() {
-		err := user.retryAsDoublePuppet(intent, "uploading attachment", func(intent *appservice.IntentAPI) error {
+		err := user.retryAsDoublePuppet(intent, "uploading media", func(intent *appservice.IntentAPI) error {
 			_, err := intent.UploadMedia(req)
 			return err
 		})
 		if err != nil {
-			log.Errorfln("Async upload of attachment in %s to %s failed: %v", msgGUID, req.MXC, err)
+			log.Errorfln("Async upload of media in %s to %s failed: %v", msgGUID, req.MXC, err)
 		}
 	}()
 	return created.ContentURI, nil
@@ -2715,7 +2715,7 @@ func (portal *Portal) convertIMText(guid string, msg *imessage.MessageContent) *
 	extraAttrs := map[string]any{}
 	if msg.RichLink != nil {
 		portal.log.Debugfln("Handling rich link in iMessage %s", guid)
-		linkPreview := portal.convertRichLinkToBeeper(msg.RichLink)
+		linkPreview := portal.convertRichLinkToBeeper(guid, msg.RichLink)
 		if linkPreview != nil {
 			extraAttrs["com.beeper.linkpreviews"] = []*BeeperLinkPreview{linkPreview}
 			portal.log.Debugfln("Link preview metadata converted for %s", guid)
