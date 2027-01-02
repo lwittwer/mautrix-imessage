@@ -378,10 +378,12 @@ func readCapped(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-// previewFile is a preview attachment's contents and declared MIME type.
+// previewFile is a preview attachment's contents, MIME type and image size (0
+// if unknown).
 type previewFile struct {
-	data     []byte
-	mimeType string
+	data          []byte
+	mimeType      string
+	width, height int64
 }
 
 // fetchPreviewAttachment downloads attachment guid into memory. metadata is
@@ -390,6 +392,10 @@ func (bb *blueBubbles) fetchPreviewAttachment(guid string, metadata *Attachment)
 	info, err := bb.attachmentInfo(guid, metadata)
 	if err != nil {
 		return previewFile{}, err
+	}
+	// The listing's size may be missing or stale.
+	if info.TotalBytes > maxInlineDataBytes {
+		return previewFile{}, errPreviewAttachmentTooLarge
 	}
 	body, err := bb.openAttachmentData(guid, metadata, info)
 	if err != nil {
@@ -402,7 +408,7 @@ func (bb *blueBubbles) fetchPreviewAttachment(guid string, metadata *Attachment)
 	} else if err != nil {
 		return previewFile{}, bb.downloadFailed(guid, metadata, info, err, "Error reading rich link preview attachment")
 	}
-	return previewFile{data: data, mimeType: info.MimeType}, nil
+	return previewFile{data: data, mimeType: info.MimeType, width: metadata.Width, height: metadata.Height}, nil
 }
 
 // readPreviewFile reads a preview attachment that was already downloaded.
@@ -418,13 +424,13 @@ func readPreviewFile(file *imessage.LocalFile) (previewFile, error) {
 
 // loadPreviewImage returns the image in preview attachment bbAtt, from file if
 // it was already downloaded. It returns no data unless it is a readable image.
-func (bb *blueBubbles) loadPreviewImage(bbAtt *Attachment, file *imessage.LocalFile) ([]byte, string) {
+func (bb *blueBubbles) loadPreviewImage(bbAtt *Attachment, file *imessage.LocalFile) previewFile {
 	if isSkippedAttachment(*bbAtt) || bb.context().Err() != nil {
-		return nil, ""
+		return previewFile{}
 	}
 	if bbAtt.TotalBytes > maxInlineDataBytes {
 		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Str("attachmentGUID", bbAtt.GUID).Msg("Skipping oversized rich link preview attachment")
-		return nil, ""
+		return previewFile{}
 	}
 	var preview previewFile
 	var err error
@@ -433,34 +439,36 @@ func (bb *blueBubbles) loadPreviewImage(bbAtt *Attachment, file *imessage.LocalF
 		preview, err = fetchWithAlternate(bb, bbAtt, bb.fetchPreviewAttachment)
 	} else if preview, err = readPreviewFile(file); err != nil {
 		bb.log.Warn().Err(err).Str("attachmentGUID", bbAtt.GUID).Msg("Failed to read rich link preview attachment")
+	} else {
+		preview.width, preview.height = bbAtt.Width, bbAtt.Height
 	}
 	if err != nil {
-		return nil, ""
+		return previewFile{}
 	}
 	declaredMime := preview.mimeType
 	if declaredMime == "" {
 		declaredMime = bbAtt.MimeType
 	}
-	mimeType := detectPreviewImageMimeType(declaredMime, preview.data)
-	if mimeType == "" {
-		return nil, ""
+	preview.mimeType = detectPreviewImageMimeType(declaredMime, preview.data)
+	if preview.mimeType == "" {
+		return previewFile{}
 	}
-	return preview.data, mimeType
+	return preview
 }
 
-// setImageData makes data the link's image, keeping metadata the payload gave.
-func (p *parsedRichLink) setImageData(data []byte, mimeType string, width, height int64) {
+// setImageData makes preview the link's image, keeping metadata the payload gave.
+func (p *parsedRichLink) setImageData(preview previewFile) {
 	image := p.richLink.Image
 	if image == nil {
 		image = &imessage.RichLinkAsset{}
 		p.richLink.Image = image
 	}
-	image.Source = &imessage.RichLinkAssetSource{Data: data}
+	image.Source = &imessage.RichLinkAssetSource{Data: preview.data}
 	if normalizeImageMimeType(image.MimeType) == "" {
-		image.MimeType = mimeType
+		image.MimeType = preview.mimeType
 	}
-	if image.Size == nil && width > 0 && height > 0 {
-		image.Size = &imessage.RichLinkAssetSize{Width: float64(width), Height: float64(height)}
+	if image.Size == nil && preview.width > 0 && preview.height > 0 {
+		image.Size = &imessage.RichLinkAssetSize{Width: float64(preview.width), Height: float64(preview.height)}
 	}
 }
 
@@ -499,9 +507,8 @@ func (bb *blueBubbles) convertRichLinkAttachments(bbAttachments []Attachment, pa
 		if !use || !download {
 			return
 		}
-		bbAtt := &bbAttachments[idx]
-		if data, mimeType := bb.loadPreviewImage(bbAtt, file); len(data) > 0 {
-			parsed.setImageData(data, mimeType, bbAtt.Width, bbAtt.Height)
+		if preview := bb.loadPreviewImage(&bbAttachments[idx], file); len(preview.data) > 0 {
+			parsed.setImageData(preview)
 		}
 	}
 

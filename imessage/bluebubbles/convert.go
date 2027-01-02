@@ -310,7 +310,10 @@ func fetchWithAlternate[T any](bb *blueBubbles, bbAttachment *Attachment, fetch 
 			return other, nil
 		}
 	}
-	if err != nil {
+	if errors.Is(err, errPreviewAttachmentTooLarge) {
+		// The size cap is intentional, not a failure.
+		bb.log.Warn().Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Skipping oversized rich link preview attachment")
+	} else if err != nil {
 		bb.log.Err(err).Str("attachmentGUID", bbAttachment.GUID).Msg("Failed to download attachment")
 	}
 	return fetched, err

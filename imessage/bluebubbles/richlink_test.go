@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+
 	"go.mau.fi/mautrix-imessage/imessage"
 )
 
@@ -865,6 +867,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 func TestRichLinkPreviewRequests(t *testing.T) {
 	// Not parallel: it sets TMPDIR.
 	hero, other := makeTestPNG(t, 64, 32), makeTestPNG(t, 32, 64)
+	huge := append(bytes.Clone(hero), make([]byte, maxInlineDataBytes)...)
 	preview := func(guid string) Attachment {
 		return Attachment{GUID: guid, TransferName: guid + ".pluginPayloadAttachment", HideAttachment: true, TotalBytes: 100}
 	}
@@ -885,6 +888,8 @@ func TestRichLinkPreviewRequests(t *testing.T) {
 	infoOnly := func(guid string) []string { return get(guid)[:1] }
 	visible := Attachment{GUID: "visible", TransferName: "notes.txt", TotalBytes: 5}
 	unmarked := Attachment{GUID: "unmarked", TotalBytes: 100}
+	unsized := preview("hugeinfo")
+	unsized.TotalBytes, unsized.totalBytesMissing = 0, true
 	inline := map[string]any{"richLinkImageAttachmentSubstituteIndex": 0, "data": map[string]any{"type": "Buffer", "data": []any{1, 2, 3}}}
 
 	for _, tc := range []struct {
@@ -960,6 +965,13 @@ func TestRichLinkPreviewRequests(t *testing.T) {
 			image:       hero,
 		},
 		{
+			name:        "only the attachment info says the primary is oversized",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{unsized, preview("hero")},
+			requests:    [][]string{infoOnly("hugeinfo"), get("hero")},
+			image:       hero,
+		},
+		{
 			name:        "other copy of the primary",
 			payload:     map[string]any{"image": sub(0)},
 			attachments: []Attachment{withAlternate(preview("faildl"), preview("other")), preview("hero")},
@@ -1009,13 +1021,15 @@ func TestRichLinkPreviewRequests(t *testing.T) {
 			f := newFakeBB(t)
 			for guid, data := range map[string][]byte{
 				"icon": other, "hero": hero, "other": other, "extra": other, "unmarked": hero,
-				"huge": append(bytes.Clone(hero), make([]byte, maxInlineDataBytes)...),
 			} {
 				f.addAttachment(Attachment{GUID: guid, TransferName: guid + ".pluginPayloadAttachment"}, data)
 			}
 			f.addAttachment(Attachment{GUID: "plist", TransferName: "plist.pluginPayloadAttachment", MimeType: "application/octet-stream"}, []byte("bplist00"))
 			f.addAttachment(Attachment{GUID: "faildl", TransferName: "faildl.pluginPayloadAttachment"}, hero)
 			f.addAttachment(visible, []byte("notes"))
+			// The info understates this one's size, so only the download shows it.
+			f.addAttachment(Attachment{GUID: "huge", TransferName: "huge.pluginPayloadAttachment", TotalBytes: 100}, huge)
+			f.addAttachment(Attachment{GUID: "hugeinfo", TransferName: "hugeinfo.pluginPayloadAttachment", TotalBytes: maxInlineDataBytes + 1}, hero)
 			f.on("GET /api/v1/attachment/fail", fail(http.StatusInternalServerError, "failed"))
 			f.on("GET /api/v1/attachment/faildl/download", fail(http.StatusInternalServerError, "failed"))
 			bb, _ := f.connector()
@@ -1058,6 +1072,66 @@ func TestRichLinkPreviewRequests(t *testing.T) {
 				t.Errorf("left temp files %v, %v", left, err)
 			}
 		})
+	}
+}
+
+// previewLink is a rich link whose image is its only attachment.
+func previewLink(t *testing.T, att Attachment) Message {
+	att.TransferName, att.HideAttachment, att.TotalBytes = att.GUID+".pluginPayloadAttachment", true, 100
+	return Message{
+		BalloonBundleID: urlBalloonBundleID,
+		PayloadData:     jsonPayload(t, map[string]any{"URL": "https://example.com"}),
+		Attachments:     []Attachment{att},
+	}
+}
+
+// A preview in an old message doesn't make BlueBubbles wait for iCloud.
+func TestRichLinkPreviewOnlyIfOnMac(t *testing.T) {
+	t.Parallel()
+	for _, onlyIfOnMac := range []bool{false, true} {
+		f := newFakeBB(t)
+		f.addAttachment(Attachment{GUID: "hero"}, makeTestPNG(t, 64, 32))
+		bb, _ := f.connector()
+		bb.convertContent(previewLink(t, Attachment{GUID: "hero", onlyIfOnMac: onlyIfOnMac}), true)
+		reqs := f.log(http.MethodGet, "/api/v1/attachment/hero/download")
+		if len(reqs) != 1 || (reqs[0].Query.Get("force") == "false") != onlyIfOnMac {
+			t.Errorf("onlyIfOnMac=%v: unexpected downloads %+v", onlyIfOnMac, reqs)
+		}
+	}
+}
+
+// The image size is that of the copy that was used.
+func TestRichLinkPreviewAlternateSize(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "copy", Width: 800, Height: 450}, makeTestPNG(t, 64, 32))
+	bb, _ := f.connector()
+	content := bb.convertContent(previewLink(t, Attachment{GUID: "missing", alternate: &Attachment{GUID: "copy"}}), true)
+	if content.RichLink == nil || content.RichLink.Image == nil || content.RichLink.Image.Size == nil ||
+		*content.RichLink.Image.Size != (imessage.RichLinkAssetSize{Width: 800, Height: 450}) {
+		t.Fatalf("expected the other copy's size, got %+v", content.RichLink)
+	}
+}
+
+// Hitting the preview size cap is a warning; a failed download is an error.
+func TestRichLinkPreviewLogLevels(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "hugeinfo", TotalBytes: maxInlineDataBytes + 1}, []byte("x"))
+	f.addAttachment(Attachment{GUID: "huge", TotalBytes: 100}, make([]byte, maxInlineDataBytes+1))
+	f.addAttachment(Attachment{GUID: "faildl", TransferState: transferStateFinished}, nil)
+	f.on("GET /api/v1/attachment/faildl/download", fail(http.StatusInternalServerError, "failed"))
+	for guid, wantError := range map[string]bool{"hugeinfo": false, "huge": false, "faildl": true} {
+		bb, _ := f.connector()
+		var logs bytes.Buffer
+		bb.log = zerolog.New(&logs)
+		bb.convertContent(previewLink(t, Attachment{GUID: guid}), true)
+		if got := strings.Contains(logs.String(), `"level":"error"`); got != wantError {
+			t.Errorf("%s: logged an error = %v, want %v:\n%s", guid, got, wantError, logs.String())
+		}
+		if !wantError && strings.Count(logs.String(), `"level":"warn"`) != 1 {
+			t.Errorf("%s: expected one warning:\n%s", guid, logs.String())
+		}
 	}
 }
 
