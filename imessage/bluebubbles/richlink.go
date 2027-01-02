@@ -340,11 +340,14 @@ func (p *parsedRichLink) applySpecialization(spec map[string]any) bool {
 	return firstNonEmptyString(spec, "siteName", "store", "publisher") != ""
 }
 
-func isRichLinkPreviewAttachment(bbAtt Attachment, converted imessage.Attachment) bool {
+const pluginPayloadSuffix = ".pluginpayloadattachment"
+
+// isListedPreviewAttachment reports whether bbAtt's listing on its message
+// marks it as a preview file rather than a real attachment.
+func isListedPreviewAttachment(bbAtt Attachment) bool {
 	return bbAtt.HideAttachment ||
-		strings.HasSuffix(strings.ToLower(bbAtt.TransferName), ".pluginpayloadattachment") ||
-		strings.Contains(strings.ToLower(bbAtt.UTI), "pluginpayloadattachment") ||
-		(converted != nil && strings.HasSuffix(strings.ToLower(converted.Name()), ".pluginpayloadattachment"))
+		strings.HasSuffix(strings.ToLower(bbAtt.TransferName), pluginPayloadSuffix) ||
+		strings.Contains(strings.ToLower(bbAtt.UTI), "pluginpayloadattachment")
 }
 
 func detectPreviewImageMimeType(declaredMime string, data []byte) string {
@@ -363,13 +366,9 @@ func detectPreviewImageMimeType(declaredMime string, data []byte) string {
 	return ""
 }
 
-func readFileCapped(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: path is the connector's own temp file, size-capped below
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close() //nolint:errcheck // closing a read-only file can't lose data
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+// readCapped reads all of r, or fails if it is longer than maxBytes.
+func readCapped(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -379,103 +378,148 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-// readAndDeletePreviewAttachment reads a downloaded preview image and deletes
-// its temp file. It returns no data unless the file is a readable image.
-func (bb *blueBubbles) readAndDeletePreviewAttachment(bbAtt Attachment, att imessage.Attachment) ([]byte, string) {
-	file, ok := att.(*imessage.LocalFile)
-	if !ok {
-		return nil, ""
+// previewFile is a preview attachment's contents, MIME type and image size (0
+// if unknown).
+type previewFile struct {
+	data          []byte
+	mimeType      string
+	width, height int64
+}
+
+// fetchPreviewAttachment downloads attachment guid into memory. metadata is
+// the attachment as listed on its message.
+func (bb *blueBubbles) fetchPreviewAttachment(guid string, metadata *Attachment) (previewFile, error) {
+	info, err := bb.attachmentInfo(guid, metadata)
+	if err != nil {
+		return previewFile{}, err
 	}
-	defer file.Remove()
+	// The listing's size may be missing or stale.
+	if info.TotalBytes > maxInlineDataBytes {
+		return previewFile{}, errPreviewAttachmentTooLarge
+	}
+	body, err := bb.openAttachmentData(guid, metadata, info)
+	if err != nil {
+		return previewFile{}, err
+	}
+	defer body.Close()
+	data, err := readCapped(body, maxInlineDataBytes)
+	if errors.Is(err, errPreviewAttachmentTooLarge) {
+		return previewFile{}, err
+	} else if err != nil {
+		return previewFile{}, bb.downloadFailed(guid, metadata, info, err, "Error reading rich link preview attachment")
+	}
+	return previewFile{data: data, mimeType: info.MimeType, width: metadata.Width, height: metadata.Height}, nil
+}
+
+// readPreviewFile reads a preview attachment that was already downloaded.
+func readPreviewFile(file *imessage.LocalFile) (previewFile, error) {
+	f, err := os.Open(file.Path)
+	if err != nil {
+		return previewFile{}, err
+	}
+	defer f.Close() //nolint:errcheck // closing a read-only file can't lose data
+	data, err := readCapped(f, maxInlineDataBytes)
+	return previewFile{data: data, mimeType: file.MimeType}, err
+}
+
+// loadPreviewImage returns the image in preview attachment bbAtt, from file if
+// it was already downloaded. It returns no data unless it is a readable image.
+func (bb *blueBubbles) loadPreviewImage(bbAtt *Attachment, file *imessage.LocalFile) previewFile {
+	if isSkippedAttachment(*bbAtt) || bb.context().Err() != nil {
+		return previewFile{}
+	}
 	if bbAtt.TotalBytes > maxInlineDataBytes {
 		bb.log.Warn().Int64("totalBytes", bbAtt.TotalBytes).Str("attachmentGUID", bbAtt.GUID).Msg("Skipping oversized rich link preview attachment")
-		return nil, ""
+		return previewFile{}
 	}
-	data, err := readFileCapped(file.Path, maxInlineDataBytes)
-	if err != nil {
+	var preview previewFile
+	var err error
+	if file == nil {
+		// This logs its own failures.
+		preview, err = fetchWithAlternate(bb, bbAtt, bb.fetchPreviewAttachment)
+	} else if preview, err = readPreviewFile(file); err != nil {
 		bb.log.Warn().Err(err).Str("attachmentGUID", bbAtt.GUID).Msg("Failed to read rich link preview attachment")
-		return nil, ""
+	} else {
+		preview.width, preview.height = bbAtt.Width, bbAtt.Height
 	}
-	declaredMime := file.MimeType
+	if err != nil {
+		return previewFile{}
+	}
+	declaredMime := preview.mimeType
 	if declaredMime == "" {
 		declaredMime = bbAtt.MimeType
 	}
-	mimeType := detectPreviewImageMimeType(declaredMime, data)
-	if mimeType == "" {
-		return nil, ""
+	preview.mimeType = detectPreviewImageMimeType(declaredMime, preview.data)
+	if preview.mimeType == "" {
+		return previewFile{}
 	}
-	return data, mimeType
+	return preview
 }
 
-func deletePreviewAttachment(att imessage.Attachment) {
-	if file, ok := att.(*imessage.LocalFile); ok {
-		file.Remove()
+// setImageData makes preview the link's image, keeping metadata the payload gave.
+func (p *parsedRichLink) setImageData(preview previewFile) {
+	image := p.richLink.Image
+	if image == nil {
+		image = &imessage.RichLinkAsset{}
+		p.richLink.Image = image
+	}
+	image.Source = &imessage.RichLinkAssetSource{Data: preview.data}
+	if normalizeImageMimeType(image.MimeType) == "" {
+		image.MimeType = preview.mimeType
+	}
+	if image.Size == nil && preview.width > 0 && preview.height > 0 {
+		image.Size = &imessage.RichLinkAssetSize{Width: float64(preview.width), Height: float64(preview.height)}
 	}
 }
 
-// applyRichLinkAttachments moves the rich link's preview images out of
-// attachments (indexed like bbMessage.Attachments) into parsed.richLink, so
-// Matrix doesn't get raw .pluginPayloadAttachment files (and CaptionInMessage
-// doesn't merge the link text onto a preview image). It returns the remaining
-// attachments, so a plain rich-link message has its text at part 0.
-func (bb *blueBubbles) applyRichLinkAttachments(bbMessage Message, parsed *parsedRichLink, attachments []imessage.Attachment) []imessage.Attachment {
-	n := min(len(attachments), len(bbMessage.Attachments))
-	if n == 0 {
-		return attachments
+// convertRichLinkAttachments is convertAttachments for a rich link. Preview
+// files become nil slots, so Matrix doesn't get raw .pluginPayloadAttachment
+// files (and CaptionInMessage doesn't merge the link text onto a preview
+// image), and a plain rich-link message has its text at part 0. They are
+// downloaded one at a time, only until one gives parsed.richLink its image.
+func (bb *blueBubbles) convertRichLinkAttachments(bbAttachments []Attachment, parsed *parsedRichLink, download bool) []imessage.Attachment {
+	out := make([]imessage.Attachment, len(bbAttachments))
+	previews := make(map[int]bool) // not consumed yet
+	for i := range bbAttachments {
+		if isListedPreviewAttachment(bbAttachments[i]) {
+			previews[i] = true
+			continue
+		}
+		out[i] = bb.convertAttachment(&bbAttachments[i], download)
+		// The listing may lack a name that the attachment info has.
+		if out[i] != nil && strings.HasSuffix(strings.ToLower(out[i].Name()), pluginPayloadSuffix) {
+			previews[i] = true
+		}
 	}
-	consumed := make(map[int]bool)
-	isPreview := func(idx int) bool {
-		return idx >= 0 && idx < n && !consumed[idx] && isRichLinkPreviewAttachment(bbMessage.Attachments[idx], attachments[idx])
-	}
-	// useImage consumes preview attachment idx, taking it as the link image
-	// when overwrite is set or no image data is known yet. A payload index
-	// never consumes an attachment that isn't a preview.
-	useImage := func(idx int, overwrite bool) {
-		if !isPreview(idx) {
+	// consume removes preview attachment idx, first taking it as the link image
+	// if use is set. A payload index never consumes an attachment that isn't a
+	// preview.
+	consume := func(idx int, use bool) {
+		if !previews[idx] {
 			return
 		}
-		consumed[idx] = true
-		if !overwrite && hasAssetData(parsed.richLink.Image) {
-			deletePreviewAttachment(attachments[idx])
+		delete(previews, idx)
+		file, _ := out[idx].(*imessage.LocalFile)
+		out[idx] = nil
+		if file != nil {
+			defer file.Remove()
+		}
+		if !use || !download {
 			return
 		}
-		bbAtt := bbMessage.Attachments[idx]
-		data, mimeType := bb.readAndDeletePreviewAttachment(bbAtt, attachments[idx])
-		if len(data) == 0 {
-			return
-		}
-		image := parsed.richLink.Image
-		if image == nil {
-			image = &imessage.RichLinkAsset{}
-			parsed.richLink.Image = image
-		}
-		image.Source = &imessage.RichLinkAssetSource{Data: data}
-		if normalizeImageMimeType(image.MimeType) == "" {
-			image.MimeType = mimeType
-		}
-		if image.Size == nil && bbAtt.Width > 0 && bbAtt.Height > 0 {
-			image.Size = &imessage.RichLinkAssetSize{Width: float64(bbAtt.Width), Height: float64(bbAtt.Height)}
+		if preview := bb.loadPreviewImage(&bbAttachments[idx], file); len(preview.data) > 0 {
+			parsed.setImageData(preview)
 		}
 	}
 
-	useImage(parsed.imageSubIdx, true)
+	consume(parsed.imageSubIdx, true)
 	// The site icon isn't bridged, but its attachment is still a preview file.
-	if isPreview(parsed.iconSubIdx) {
-		consumed[parsed.iconSubIdx] = true
-		deletePreviewAttachment(attachments[parsed.iconSubIdx])
-	}
+	consume(parsed.iconSubIdx, false)
 	for _, idx := range parsed.extraImageSubIdxs {
-		useImage(idx, false)
+		consume(idx, !hasAssetData(parsed.richLink.Image))
 	}
-	for i := range n {
-		useImage(i, false)
+	for i := range bbAttachments {
+		consume(i, !hasAssetData(parsed.richLink.Image))
 	}
-
-	remaining := attachments[:0]
-	for i, att := range attachments {
-		if !consumed[i] {
-			remaining = append(remaining, att)
-		}
-	}
-	return remaining
+	return out
 }

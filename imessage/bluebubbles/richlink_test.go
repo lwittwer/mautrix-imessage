@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/rs/zerolog"
 
 	"go.mau.fi/mautrix-imessage/imessage"
 )
@@ -813,7 +816,7 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized preview attachment is skipped and its temp file is still deleted", func(t *testing.T) {
+	t.Run("oversized preview attachment is skipped without downloading it", func(t *testing.T) {
 		bbMsg := Message{
 			GUID:            "rich-msg-oversized",
 			DateCreated:     1700000000000,
@@ -832,12 +835,16 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 			},
 		}
 
+		before := f.count("", "/api/v1/attachment/att-hero")
 		msg := convert[*imessage.Text](t, bb, bbMsg)
 		if len(msg.Attachments) != 0 {
 			t.Fatalf("expected oversized preview attachment to be excluded, got %+v", msg.Attachments)
 		}
 		if msg.RichLink == nil || msg.RichLink.Title != "Huge Preview" {
 			t.Fatalf("expected RichLink metadata to be preserved, got %+v", msg.RichLink)
+		}
+		if n := f.count("", "/api/v1/attachment/att-hero") - before; n != 0 {
+			t.Fatalf("expected no requests for an oversized preview, got %d", n)
 		}
 		if msg.RichLink.Image != nil && msg.RichLink.Image.Source != nil {
 			t.Fatalf("expected oversized preview not to populate Image.Source, got %+v", msg.RichLink.Image.Source)
@@ -855,23 +862,286 @@ func TestConvertBBMessage_RichLinkPluginPayloadAttachments(t *testing.T) {
 	})
 }
 
-func TestReadFileCapped(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "sample.bin")
-	content := []byte("0123456789")
-	if err := os.WriteFile(p, content, 0600); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
+// Only the preview files needed for the link image are requested, and none of
+// them is bridged as an attachment.
+func TestRichLinkPreviewRequests(t *testing.T) {
+	// Not parallel: it sets TMPDIR.
+	hero, other := makeTestPNG(t, 64, 32), makeTestPNG(t, 32, 64)
+	huge := append(bytes.Clone(hero), make([]byte, maxInlineDataBytes)...)
+	preview := func(guid string) Attachment {
+		return Attachment{GUID: guid, TransferName: guid + ".pluginPayloadAttachment", HideAttachment: true, TotalBytes: 100}
 	}
+	sized := func(att Attachment, totalBytes int64) Attachment {
+		att.TotalBytes = totalBytes
+		return att
+	}
+	withAlternate := func(att, alternate Attachment) Attachment {
+		att.alternate = &alternate
+		return att
+	}
+	sub := func(idx int) map[string]any {
+		return map[string]any{"richLinkImageAttachmentSubstituteIndex": idx}
+	}
+	get := func(guid string) []string {
+		return []string{"/api/v1/attachment/" + guid, "/api/v1/attachment/" + guid + "/download"}
+	}
+	infoOnly := func(guid string) []string { return get(guid)[:1] }
+	visible := Attachment{GUID: "visible", TransferName: "notes.txt", TotalBytes: 5}
+	unmarked := Attachment{GUID: "unmarked", TotalBytes: 100}
+	unsized := preview("hugeinfo")
+	unsized.TotalBytes, unsized.totalBytesMissing = 0, true
+	inline := map[string]any{"richLinkImageAttachmentSubstituteIndex": 0, "data": map[string]any{"type": "Buffer", "data": []any{1, 2, 3}}}
 
-	got, err := readFileCapped(p, int64(len(content)))
-	if err != nil {
-		t.Fatalf("expected exact-size file to succeed, got error: %v", err)
-	}
-	if !bytes.Equal(got, content) {
-		t.Fatalf("readFileCapped = %q, want %q", got, content)
-	}
+	for _, tc := range []struct {
+		name        string
+		payload     map[string]any
+		attachments []Attachment
+		noDownload  bool
+		requests    [][]string
+		image       []byte
+		remaining   []string
+	}{
+		{
+			name:        "site icon is never requested",
+			payload:     map[string]any{"icon": sub(0), "image": sub(1)},
+			attachments: []Attachment{preview("icon"), preview("hero")},
+			requests:    [][]string{get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "site icon is not a fallback image",
+			payload:     map[string]any{"icon": sub(0), "image": sub(1)},
+			attachments: []Attachment{preview("icon"), preview("fail")},
+			requests:    [][]string{infoOnly("fail")},
+		},
+		{
+			name:        "icon that is also the image is used",
+			payload:     map[string]any{"icon": sub(0), "image": sub(0)},
+			attachments: []Attachment{preview("hero")},
+			requests:    [][]string{get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "extra images are not requested once the primary succeeds",
+			payload:     map[string]any{"image": sub(2), "images": []any{sub(0)}},
+			attachments: []Attachment{preview("other"), visible, preview("hero"), preview("extra")},
+			requests:    [][]string{get("visible"), get("hero")},
+			image:       hero,
+			remaining:   []string{"notes.txt"},
+		},
+		{
+			name:        "primary info fails",
+			payload:     map[string]any{"image": sub(0), "images": []any{sub(2)}},
+			attachments: []Attachment{preview("fail"), preview("hero"), preview("other")},
+			requests:    [][]string{infoOnly("fail"), get("other")},
+			image:       other,
+		},
+		{
+			name:        "primary download fails",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{preview("faildl"), preview("hero")},
+			requests:    [][]string{get("faildl"), get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "primary is not an image",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{preview("plist"), preview("hero")},
+			requests:    [][]string{get("plist"), get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "primary is oversized",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{sized(preview("other"), maxInlineDataBytes+1), preview("hero")},
+			requests:    [][]string{get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "primary is larger than listed",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{preview("huge"), preview("hero")},
+			requests:    [][]string{get("huge"), get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "only the attachment info says the primary is oversized",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{unsized, preview("hero")},
+			requests:    [][]string{infoOnly("hugeinfo"), get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "other copy of the primary",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{withAlternate(preview("faildl"), preview("other")), preview("hero")},
+			requests:    [][]string{get("faildl"), get("other")},
+			image:       other,
+		},
+		{
+			name:        "primary overwrites inline data",
+			payload:     map[string]any{"image": inline},
+			attachments: []Attachment{preview("hero"), preview("other")},
+			requests:    [][]string{get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "inline data is kept if the primary fails",
+			payload:     map[string]any{"image": inline},
+			attachments: []Attachment{preview("fail"), preview("other")},
+			requests:    [][]string{infoOnly("fail")},
+			image:       []byte{1, 2, 3},
+		},
+		{
+			name:        "empty payload is not requested",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{sized(preview("other"), 0), preview("hero")},
+			requests:    [][]string{get("hero")},
+			image:       hero,
+		},
+		{
+			name:        "only the attachment info names it a preview",
+			payload:     map[string]any{"image": sub(0)},
+			attachments: []Attachment{unmarked, visible},
+			requests:    [][]string{get("unmarked"), get("visible")},
+			image:       hero,
+			remaining:   []string{"notes.txt"},
+		},
+		{
+			name:        "edit without downloads",
+			payload:     map[string]any{"icon": sub(0), "image": sub(1)},
+			attachments: []Attachment{preview("icon"), preview("hero"), visible, sized(preview("other"), 0), preview("extra"), visible},
+			noDownload:  true,
+			remaining:   []string{"notes.txt", "notes.txt"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("TMPDIR", tmpDir)
+			f := newFakeBB(t)
+			for guid, data := range map[string][]byte{
+				"icon": other, "hero": hero, "other": other, "extra": other, "unmarked": hero,
+			} {
+				f.addAttachment(Attachment{GUID: guid, TransferName: guid + ".pluginPayloadAttachment"}, data)
+			}
+			f.addAttachment(Attachment{GUID: "plist", TransferName: "plist.pluginPayloadAttachment", MimeType: "application/octet-stream"}, []byte("bplist00"))
+			f.addAttachment(Attachment{GUID: "faildl", TransferName: "faildl.pluginPayloadAttachment"}, hero)
+			f.addAttachment(visible, []byte("notes"))
+			// The info understates this one's size, so only the download shows it.
+			f.addAttachment(Attachment{GUID: "huge", TransferName: "huge.pluginPayloadAttachment", TotalBytes: 100}, huge)
+			f.addAttachment(Attachment{GUID: "hugeinfo", TransferName: "hugeinfo.pluginPayloadAttachment", TotalBytes: maxInlineDataBytes + 1}, hero)
+			f.on("GET /api/v1/attachment/fail", fail(http.StatusInternalServerError, "failed"))
+			f.on("GET /api/v1/attachment/faildl/download", fail(http.StatusInternalServerError, "failed"))
+			bb, _ := f.connector()
 
-	if _, err := readFileCapped(p, int64(len(content)-1)); !errors.Is(err, errPreviewAttachmentTooLarge) {
+			tc.payload["URL"] = "https://example.com"
+			content := bb.convertContent(Message{
+				BalloonBundleID: urlBalloonBundleID,
+				PayloadData:     jsonPayload(t, tc.payload),
+				Attachments:     tc.attachments,
+			}, !tc.noDownload)
+
+			var got []string
+			for _, req := range f.log(http.MethodGet, "/api/v1/attachment/") {
+				got = append(got, req.Path)
+			}
+			if want := slices.Concat(tc.requests...); !slices.Equal(got, want) {
+				t.Errorf("requested %q, want %q", got, want)
+			}
+			if content.RichLink == nil {
+				t.Fatal("no rich link")
+			}
+			var image []byte
+			if hasAssetData(content.RichLink.Image) {
+				image = content.RichLink.Image.Source.Data
+			}
+			if !bytes.Equal(image, tc.image) {
+				t.Errorf("got a %d byte image, want %d bytes", len(image), len(tc.image))
+			}
+			var remaining []string
+			for _, att := range content.Attachments {
+				remaining = append(remaining, att.Name())
+				if file, ok := att.(*imessage.LocalFile); ok {
+					file.Remove()
+				}
+			}
+			if !slices.Equal(remaining, tc.remaining) {
+				t.Errorf("attachments %q, want %q", remaining, tc.remaining)
+			}
+			if left, err := os.ReadDir(tmpDir); err != nil || len(left) != 0 {
+				t.Errorf("left temp files %v, %v", left, err)
+			}
+		})
+	}
+}
+
+// previewLink is a rich link whose image is its only attachment.
+func previewLink(t *testing.T, att Attachment) Message {
+	att.TransferName, att.HideAttachment, att.TotalBytes = att.GUID+".pluginPayloadAttachment", true, 100
+	return Message{
+		BalloonBundleID: urlBalloonBundleID,
+		PayloadData:     jsonPayload(t, map[string]any{"URL": "https://example.com"}),
+		Attachments:     []Attachment{att},
+	}
+}
+
+// A preview in an old message doesn't make BlueBubbles wait for iCloud.
+func TestRichLinkPreviewOnlyIfOnMac(t *testing.T) {
+	t.Parallel()
+	for _, onlyIfOnMac := range []bool{false, true} {
+		f := newFakeBB(t)
+		f.addAttachment(Attachment{GUID: "hero"}, makeTestPNG(t, 64, 32))
+		bb, _ := f.connector()
+		bb.convertContent(previewLink(t, Attachment{GUID: "hero", onlyIfOnMac: onlyIfOnMac}), true)
+		reqs := f.log(http.MethodGet, "/api/v1/attachment/hero/download")
+		if len(reqs) != 1 || (reqs[0].Query.Get("force") == "false") != onlyIfOnMac {
+			t.Errorf("onlyIfOnMac=%v: unexpected downloads %+v", onlyIfOnMac, reqs)
+		}
+	}
+}
+
+// The image size is that of the copy that was used.
+func TestRichLinkPreviewAlternateSize(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "copy", Width: 800, Height: 450}, makeTestPNG(t, 64, 32))
+	bb, _ := f.connector()
+	content := bb.convertContent(previewLink(t, Attachment{GUID: "missing", alternate: &Attachment{GUID: "copy"}}), true)
+	if content.RichLink == nil || content.RichLink.Image == nil || content.RichLink.Image.Size == nil ||
+		*content.RichLink.Image.Size != (imessage.RichLinkAssetSize{Width: 800, Height: 450}) {
+		t.Fatalf("expected the other copy's size, got %+v", content.RichLink)
+	}
+}
+
+// Hitting the preview size cap is a warning; a failed download is an error.
+func TestRichLinkPreviewLogLevels(t *testing.T) {
+	t.Parallel()
+	f := newFakeBB(t)
+	f.addAttachment(Attachment{GUID: "hugeinfo", TotalBytes: maxInlineDataBytes + 1}, []byte("x"))
+	f.addAttachment(Attachment{GUID: "huge", TotalBytes: 100}, make([]byte, maxInlineDataBytes+1))
+	f.addAttachment(Attachment{GUID: "faildl", TransferState: transferStateFinished}, nil)
+	f.on("GET /api/v1/attachment/faildl/download", fail(http.StatusInternalServerError, "failed"))
+	for guid, wantError := range map[string]bool{"hugeinfo": false, "huge": false, "faildl": true} {
+		bb, _ := f.connector()
+		var logs bytes.Buffer
+		bb.log = zerolog.New(&logs)
+		bb.convertContent(previewLink(t, Attachment{GUID: guid}), true)
+		if got := strings.Contains(logs.String(), `"level":"error"`); got != wantError {
+			t.Errorf("%s: logged an error = %v, want %v:\n%s", guid, got, wantError, logs.String())
+		}
+		if !wantError && strings.Count(logs.String(), `"level":"warn"`) != 1 {
+			t.Errorf("%s: expected one warning:\n%s", guid, logs.String())
+		}
+	}
+}
+
+func TestReadCapped(t *testing.T) {
+	const content = "0123456789"
+	got, err := readCapped(strings.NewReader(content), int64(len(content)))
+	if err != nil || string(got) != content {
+		t.Fatalf("readCapped = %q, %v, want %q", got, err, content)
+	}
+	if _, err := readCapped(strings.NewReader(content), int64(len(content)-1)); !errors.Is(err, errPreviewAttachmentTooLarge) {
 		t.Fatalf("expected errPreviewAttachmentTooLarge, got %v", err)
 	}
 }
